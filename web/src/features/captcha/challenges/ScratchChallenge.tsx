@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { appendTrack, normalizePoint, trackPoint } from "../interaction";
+import { appendTrack, normalizePoint, trackPoint, trySetPointerCapture } from "../interaction";
 import type { CaptchaResponse, CaptchaTrackPoint } from "../protocol";
 import styles from "./ScratchChallenge.module.css";
 
@@ -52,7 +52,7 @@ export function ScratchChallenge({ imageSrc, maskSrc, width = 400, height = 220,
     if (disabled || !maskReady) return;
     activePointer.current = event.pointerId;
     trackRef.current = [];
-    event.currentTarget.setPointerCapture?.(event.pointerId);
+    trySetPointerCapture(event.currentTarget, event.pointerId);
     onInteractionStart();
     append(event, "down");
   };

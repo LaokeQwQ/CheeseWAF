@@ -1,5 +1,5 @@
 import { useCallback, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from 'react';
-import { DEFAULT_TRACK_LIMIT, appendTrack, normalizePoint, trackPoint } from '../interaction';
+import { DEFAULT_TRACK_LIMIT, appendTrack, normalizePoint, trackPoint, tryReleasePointerCapture, trySetPointerCapture } from '../interaction';
 import type { CaptchaResponse, CaptchaTrackPoint } from '../protocol';
 import styles from './CurveDrawChallenge.module.css';
 
@@ -48,7 +48,7 @@ export function CurveDrawChallenge({
     startedAt.current = performance.now();
     track.current = [];
     setDisplayPoints([]);
-    event.currentTarget.setPointerCapture?.(event.pointerId);
+    trySetPointerCapture(event.currentTarget, event.pointerId);
     capture(event, 'down');
     onInteractionStart?.();
   };
@@ -64,7 +64,7 @@ export function CurveDrawChallenge({
     const duration = Math.max(minDurationMs ?? 0, Math.round(performance.now() - startedAt.current));
     const answer = { track: track.current, duration_ms: duration };
     activePointer.current = null;
-    event.currentTarget.releasePointerCapture?.(event.pointerId);
+    tryReleasePointerCapture(event.currentTarget, event.pointerId);
     if (answer.track.length >= 2) void onSubmit(answer);
   };
 
@@ -73,7 +73,7 @@ export function CurveDrawChallenge({
     activePointer.current = null;
     track.current = [];
     setDisplayPoints([]);
-    event.currentTarget.releasePointerCapture?.(event.pointerId);
+    tryReleasePointerCapture(event.currentTarget, event.pointerId);
   };
 
   const keyboardTrackPoint = (type: 'down' | 'move' | 'up') => {

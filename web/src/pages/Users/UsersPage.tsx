@@ -1,3 +1,4 @@
+import type { Translator } from '@/i18n';
 import { useEffect, useMemo, useState, type FormEvent } from 'react';
 import {
   Badge,
@@ -788,7 +789,7 @@ function UserFields({
   errors,
   onChange,
 }: {
-  t: (key: string, options?: Record<string, unknown>) => string;
+  t: Translator;
   includePassword?: boolean;
   passwordOptional?: boolean;
   values: UserDraft;
@@ -846,7 +847,7 @@ function UserCard({
   canRecover2FA,
 }: {
   user: User;
-  t: (key: string, options?: Record<string, unknown>) => string;
+  t: Translator;
   locale?: string;
   onEdit: () => void;
   onSetup2FA: () => void;
@@ -889,7 +890,7 @@ function AuditEntryCard({
   locale,
 }: {
   entry: AuditEntry;
-  t: (key: string, options?: Record<string, unknown>) => string;
+  t: Translator;
   locale?: string;
 }) {
   return (
@@ -924,7 +925,7 @@ function SimplePagination({
   pageSizeOptions?: number[];
   onPageChange: (page: number) => void;
   onPageSizeChange?: (size: number) => void;
-  t: (key: string, options?: Record<string, unknown>) => string;
+  t: Translator;
   simple?: boolean;
 }) {
   const totalPages = Math.max(1, Math.ceil(total / pageSize) || 1);
@@ -973,7 +974,7 @@ function stripIpPort(value: string): string {
   return value;
 }
 
-function roleLabel(role: string, t: (key: string, options?: Record<string, unknown>) => string) {
+function roleLabel(role: string, t: Translator) {
   switch (role) {
     case 'admin':
       return t('users.adminRole');
