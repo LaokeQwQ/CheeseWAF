@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import QRCode from 'qrcode';
 import type { AuditEntry } from '../../types/api';
 import { canDisableUser2FA, canRecoverUser2FA, canSetupUser2FA, pageItems, withStableAuditKeys } from './UsersPage';
 
@@ -60,5 +61,14 @@ describe('two-factor controls', () => {
     expect(canSetupUser2FA(otherWithTwoFA, account)).toBe(false);
     expect(canDisableUser2FA(otherWithTwoFA, account)).toBe(false);
     expect(canRecoverUser2FA(otherWithTwoFA, { ...account, role: 'operator' })).toBe(false);
+  });
+
+  it('renders a valid PNG data URL for TOTP enrollment links', async () => {
+    const dataUrl = await QRCode.toDataURL('otpauth://totp/CheeseWAF:admin?secret=JBSWY3DPEHPK3PXP&issuer=CheeseWAF', {
+      margin: 1,
+      width: 180,
+    });
+    expect(dataUrl).toMatch(/^data:image\/png;base64,[A-Za-z0-9+/=]+$/);
+    expect(dataUrl.length).toBeGreaterThan(100);
   });
 });

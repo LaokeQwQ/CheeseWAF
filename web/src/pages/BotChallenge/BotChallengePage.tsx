@@ -21,7 +21,7 @@ import { Activity, ArrowRight, Bot, CheckCircle2, FlaskConical, Image, RefreshCw
 import { useMemo, useState } from 'react';
 import type { CSSProperties } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router';
 import { currentAccount, hasScope } from '../../authProfile';
 import { buildBotChallengeOverview, fetchBotChallengeMetrics, type BotChallengeRange } from '../../api/botChallenge';
 import { APIRequestError, fetchLogs } from '../../api/client';
