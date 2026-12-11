@@ -2,7 +2,7 @@ import type { Translator } from '@/i18n';
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { Link } from 'react-router-dom';
+import { Link } from 'react-router';
 import { Activity, ChevronRight, Cpu, HardDrive, Maximize2, MemoryStick, Pause, Play, Recycle, RotateCcw, Server, ShieldCheck, Zap } from 'lucide-react';
 import {
   Badge,

@@ -6,22 +6,14 @@
  *  - why the risk is accepted for CheeseWAF today
  *  - the follow-up that removes the allowlist entry
  *
- * SPA (Vite + React 18 + pure shadcn/Radix) does not use React Router RSC / SSR
- * single-fetch action pipelines. The only remaining high finding
- * (GHSA-qwww-vcr4-c8h2) is fixed in react-router 8.3.0, which requires
- * React >=19.2.7 and dropping react-router-dom.
+ * SPA (Vite + React 19 + pure shadcn/Radix) runs on react-router 8.5+, which
+ * drops react-router-dom and resolves GHSA-qwww-vcr4-c8h2. No high/critical
+ * advisories are currently allowlisted.
  */
 import { execFileSync } from "node:child_process";
 
 /** @type {Record<string, { reason: string; followUp: string }>} */
-const ALLOWLIST = {
-  "GHSA-QWWW-VCR4-C8H2": {
-    reason:
-      "RSC-mode CSRF in react-router 7.12–8.2; CheeseWAF admin is a client-only SPA without RSC/SSR actions.",
-    followUp:
-      "Upgrade to React 19.2.7+ and react-router 8.3.0 (design system no longer blocks React 19).",
-  },
-};
+const ALLOWLIST = {};
 
 function runNpmAuditJson() {
   // Prefer PATH resolution without shell to avoid Windows arg concatenation warnings.

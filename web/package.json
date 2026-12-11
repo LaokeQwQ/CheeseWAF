@@ -33,7 +33,7 @@
     "@radix-ui/react-tooltip": "^1.4.4",
     "@tanstack/react-query": "^5.108.7",
     "axios": "^1.22.0",
-    "cap-widget": "0.1.65",
+    "cap-widget": "0.1.66",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "d3-geo": "^3.1.2",
@@ -45,7 +45,7 @@
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "react-i18next": "^18.0.3",
-    "react-router-dom": "^7.18.7",
+    "react-router": "^8.5.4",
     "sonner": "^2.0.8",
     "tailwind-merge": "^3.7.3",
     "three": "^0.187.0",
@@ -71,7 +71,19 @@
     "vitest": "^5.1.2"
   },
   "overrides": {
-    "nanoid": "^3.3.18",
-    "source-map-js": "^1.2.2"
+    "@testing-library/dom": {
+      "aria-query": "^5.3.2",
+      "dom-accessibility-api": "^0.7.1"
+    },
+    "form-data": {
+      "asynckit": "^0.5.0",
+      "mime-types": "^3.0.2"
+    },
+    "qrcode": {
+      "pngjs": "^7.0.0"
+    },
+    "vitest": {
+      "why-is-node-running": "^3.2.3"
+    }
   }
 }
