@@ -1,3 +1,4 @@
+import type { Translator } from '@/i18n';
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
@@ -916,7 +917,7 @@ export default function AIPage() {
   );
 }
 
-function AIProviderOpsCard({ provider, t }: { provider: AIProviderOpsStatus; t: (key: string, options?: Record<string, unknown>) => string }) {
+function AIProviderOpsCard({ provider, t }: { provider: AIProviderOpsStatus; t: Translator }) {
   const model = provider.display_model_name || provider.invocation_model_name || '-';
   const currency = provider.balance?.currency ? `${provider.balance.currency} ` : '';
   const available = provider.balance?.available;
@@ -1056,7 +1057,7 @@ function AnalysisLiveTrace({
   );
 }
 
-function formatAnalysisTraceEvents(trace: AIAssistantTraceEvent[], t: (key: string, options?: Record<string, unknown>) => string) {
+function formatAnalysisTraceEvents(trace: AIAssistantTraceEvent[], t: Translator) {
   const toolDeltaCounts = new Map<string, number>();
   return trace.map((event, index) => {
     if (event.type === 'tool_call_delta') {
@@ -1070,7 +1071,7 @@ function formatAnalysisTraceEvents(trace: AIAssistantTraceEvent[], t: (key: stri
   });
 }
 
-function formatAnalysisTraceEvent(event: AIAssistantTraceEvent, t: (key: string, options?: Record<string, unknown>) => string) {
+function formatAnalysisTraceEvent(event: AIAssistantTraceEvent, t: Translator) {
   switch (event.type) {
     case 'heartbeat':
     case 'reasoning_delta':
@@ -1346,7 +1347,7 @@ function AIModelFormBlock({
   title: string;
   description: string;
   prefix: 'assistant' | 'reasoning';
-  t: (key: string, options?: Record<string, unknown>) => string;
+  t: Translator;
   values: AIFormValues;
   setField: <K extends keyof AIFormValues>(key: K, value: AIFormValues[K]) => void;
   models: AIModelInfo[];

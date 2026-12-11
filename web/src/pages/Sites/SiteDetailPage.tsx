@@ -1,3 +1,4 @@
+import type { Translator } from '@/i18n';
 import {
   Badge,
   Button,
@@ -1065,7 +1066,7 @@ function ACMEWizard({
   onEnvRowsChange: (rows: EnvRow[]) => void;
   onIssue: () => void;
   onRetryProviders: () => void;
-  t: (key: string, options?: Record<string, unknown>) => string;
+  t: Translator;
 }) {
   const acme = site.advanced.certificate.acme;
   const currentStep = Math.max(0, acmeStepOrder.findIndex((step) => {

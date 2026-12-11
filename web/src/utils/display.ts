@@ -1,4 +1,4 @@
-type Translator = (key: string, options?: Record<string, unknown>) => string;
+import type { Translator } from '@/i18n';
 
 const categoryKeys: Record<string, string> = {
   acl: 'securityCategories.acl',

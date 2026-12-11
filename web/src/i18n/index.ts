@@ -3,6 +3,11 @@ import { initReactI18next } from 'react-i18next';
 import zhCN from './locales/zh-CN';
 import type { Language } from '../stores';
 
+export interface Translator {
+  (key: string): string;
+  (key: string, options: Record<string, unknown>): string;
+}
+
 /**
  * Only the default locale (zh-CN) ships in the entry chunk. Every other locale
  * is fetched on demand so the initial bundle does not carry ~198KB of

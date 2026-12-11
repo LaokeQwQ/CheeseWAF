@@ -31,7 +31,7 @@ const stylesSource = readFileSync(join(process.cwd(), 'src/pages/BotChallenge/Bo
 
 const translate = ((key: string, values?: Record<string, unknown>) => (
   values ? `${key}:${JSON.stringify(values)}` : key
-)) as TFunction;
+)) as unknown as TFunction;
 
 const metrics = {
   range: '24h',
