@@ -1221,3 +1221,48 @@ func (f failingOnceTool) Execute(context.Context, map[string]any) (*ToolResult, 
 	}
 	return &ToolResult{Success: true, Output: "retry ok"}, nil
 }
+
+func TestClientRejectsPrivateAPIBaseOnOpenAICompleteByDefault(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Fatalf("private OpenAI API base should be blocked before completion call, got %s", r.URL.Path)
+	}))
+	defer server.Close()
+
+	cfg := config.AIConfig{
+		Enabled:  true,
+		Provider: "openai",
+		APIBase:  server.URL,
+		APIKey:   "test-secret",
+		Model:    "gpt-test",
+	}
+	client := NewClient(cfg, nil)
+	if _, err := client.CompleteWithUsage(context.Background(), []Message{{Role: "user", Content: "ping"}}); err == nil {
+		t.Fatal("expected private OpenAI API base completion to be rejected by default")
+	}
+
+	timeoutClient := NewClientWithTimeout(cfg, 5*time.Second)
+	if _, err := timeoutClient.CompleteWithUsage(context.Background(), []Message{{Role: "user", Content: "ping"}}); err == nil {
+		t.Fatal("expected NewClientWithTimeout private OpenAI API base completion to be rejected by default")
+	}
+}
+
+func TestClientEnforcesOpenAIResponseLimitOnLoopbackHTTP(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"` + strings.Repeat("a", maxAIJSONResponseBytes+1024) + `"}}]}`))
+	}))
+	defer server.Close()
+
+	client := NewClient(config.AIConfig{
+		Enabled:             true,
+		Provider:            "openai",
+		APIBase:             server.URL,
+		APIKey:              "test-secret",
+		Model:               "gpt-test",
+		AllowPrivateAPIBase: true,
+	}, nil)
+	_, err := client.CompleteWithUsage(context.Background(), []Message{{Role: "user", Content: "ping"}})
+	if !errors.Is(err, errAIResponseTooLarge) {
+		t.Fatalf("expected oversized OpenAI loopback response to fail with errAIResponseTooLarge, got %v", err)
+	}
+}

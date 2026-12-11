@@ -10,10 +10,10 @@ import (
 	"sort"
 	"strings"
 
-	openaisdk "github.com/openai/openai-go"
-	openaioption "github.com/openai/openai-go/packages/param"
-	openairesponses "github.com/openai/openai-go/responses"
-	openaishared "github.com/openai/openai-go/shared"
+	openaisdk "github.com/openai/openai-go/v4"
+	openaioption "github.com/openai/openai-go/v4/packages/param"
+	openairesponses "github.com/openai/openai-go/v4/responses"
+	openaishared "github.com/openai/openai-go/v4/shared"
 )
 
 type openAIProtocol uint8
@@ -344,14 +344,18 @@ func openAIResponsePlan(response *openairesponses.Response, provider, model stri
 	plan.TotalTokens = result.Usage.TotalTokens
 	requests := make([]AssistantToolRequest, 0)
 	for _, item := range response.Output {
-		if item.Type != "function_call" || strings.TrimSpace(item.Name) == "" {
+		if item.Type != "function_call" {
 			continue
 		}
-		args, err := decodeOpenAIToolArguments(item.Name, item.Arguments)
+		fnCall := item.AsFunctionCall()
+		if strings.TrimSpace(fnCall.Name) == "" {
+			continue
+		}
+		args, err := decodeOpenAIToolArguments(fnCall.Name, fnCall.Arguments)
 		if err != nil {
 			return plan, err
 		}
-		requests = append(requests, AssistantToolRequest{Name: item.Name, Args: args})
+		requests = append(requests, AssistantToolRequest{Name: fnCall.Name, Args: args})
 	}
 	if len(requests) > 0 {
 		plan.ToolRequests = requests
@@ -593,12 +597,13 @@ func (a *openAIResponseStreamAssembler) acceptOutputItem(index int64, itemID str
 	if item.Type != "function_call" {
 		return
 	}
-	call := a.toolCall(index, firstNonEmpty(item.ID, itemID))
-	if strings.TrimSpace(item.Name) != "" {
-		call.name = item.Name
+	fnCall := item.AsFunctionCall()
+	call := a.toolCall(index, firstNonEmpty(fnCall.ID, itemID))
+	if strings.TrimSpace(fnCall.Name) != "" {
+		call.name = fnCall.Name
 	}
-	if item.Arguments != "" {
-		call.finalArguments = item.Arguments
+	if fnCall.Arguments != "" {
+		call.finalArguments = fnCall.Arguments
 	}
 }
 

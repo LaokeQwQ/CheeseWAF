@@ -28,8 +28,8 @@ vi.mock('react-i18next', async (importOriginal) => {
   };
 });
 
-vi.mock('react-router-dom', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('react-router-dom')>();
+vi.mock('react-router', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react-router')>();
   return { ...actual, useNavigate: () => navigateMock };
 });
 
@@ -346,7 +346,7 @@ describe('SetupPage', () => {
     render(<SetupPage />);
     await waitFor(() => expect(useAppStore.getState().language).toBe('zh-CN'));
 
-    const englishCard = screen.getByText('setup.languageEn').closest('.setup-card-radio');
+    const englishCard = (await screen.findByText('setup.languageEn')).closest('.setup-card-radio');
     expect(englishCard?.getAttribute('role')).toBe('radio');
     expect(englishCard?.getAttribute('tabindex')).toBe('0');
     fireEvent.keyDown(englishCard!, { key: 'Enter' });
