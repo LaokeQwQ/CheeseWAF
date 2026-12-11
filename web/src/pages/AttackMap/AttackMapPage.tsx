@@ -1,3 +1,4 @@
+import type { Translator } from '@/i18n';
 import { Fragment, lazy, Suspense, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
@@ -520,7 +521,7 @@ function AttackRegionCard({
   region: AttackRegion;
   selected: boolean;
   onSelect: () => void;
-  t: (key: string, options?: Record<string, unknown>) => string;
+  t: Translator;
 }) {
   return (
     <article
@@ -583,7 +584,7 @@ function AttackRegionTable({
   selectedRegionKey: string | null;
   onSelectRegion: (key: string) => void;
   loading: boolean;
-  t: (key: string, options?: Record<string, unknown>) => string;
+  t: Translator;
 }) {
   const [page, setPage] = useState(1);
   const [expandedKey, setExpandedKey] = useState<string | null>(null);
@@ -875,7 +876,7 @@ function isChinaRegion(region: AttackRegion) {
   return ['CN', 'HK', 'MO', 'TW'].includes(region.countryCode);
 }
 
-function formatRegionLocation(region: AttackRegion, t: (key: string, options?: Record<string, unknown>) => string) {
+function formatRegionLocation(region: AttackRegion, t: Translator) {
   const country = displayCountry(region.countryCode, t);
   if (region.locationName && region.locationName !== region.countryCode && region.locationName !== 'UNLOCATED') {
     const location = region.locationName
@@ -889,7 +890,7 @@ function formatRegionLocation(region: AttackRegion, t: (key: string, options?: R
   return country;
 }
 
-function formatRegionDetail(region: AttackRegion, t: (key: string, options?: Record<string, unknown>) => string) {
+function formatRegionDetail(region: AttackRegion, t: Translator) {
   const precision = t(`attackMap.precisionLevel.${region.precision}`);
   const accuracy = formatAccuracy(region, t);
   const locationSource = region.locationSource ? ` · ${region.locationSource}` : '';
@@ -897,11 +898,11 @@ function formatRegionDetail(region: AttackRegion, t: (key: string, options?: Rec
   return `${precision} · ${accuracy}${locationSource}${source}`;
 }
 
-function formatRegionTooltip(region: AttackRegion, t: (key: string, options?: Record<string, unknown>) => string) {
+function formatRegionTooltip(region: AttackRegion, t: Translator) {
   return `${formatRegionLocation(region, t)} · ${region.attacks} · ${displayCategory(region.top, t)} · ${t(`attackMap.risk.${region.level}`)} · ${formatRegionDetail(region, t)}`;
 }
 
-function formatAccuracy(region: AttackRegion, t: (key: string, options?: Record<string, unknown>) => string) {
+function formatAccuracy(region: AttackRegion, t: Translator) {
   if (region.accuracyRadiusKm !== null && Number.isFinite(region.accuracyRadiusKm) && region.accuracyRadiusKm > 0) {
     return t('attackMap.accuracyRadius', { value: Math.round(region.accuracyRadiusKm) });
   }

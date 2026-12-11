@@ -1,3 +1,4 @@
+import type { Translator } from '@/i18n';
 import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Badge,
@@ -1260,7 +1261,7 @@ function IntelStatusPanel({
 }: {
   status: IntelOperationStatus;
   compact?: boolean;
-  t: (key: string, options?: Record<string, unknown>) => string;
+  t: Translator;
 }) {
   const items = (status.items || []).slice(0, compact ? 2 : 4);
   return (
@@ -1297,7 +1298,7 @@ function buildCountStatus({
   imported: number;
   total: number;
   items?: Array<Record<string, unknown>>;
-  t: (key: string, options?: Record<string, unknown>) => string;
+  t: Translator;
 }): IntelOperationStatus {
   return {
     tone,
@@ -1407,7 +1408,7 @@ function IPEntryMobileCard({
   onMonitor: () => void;
   onSaveReputation: (score: number) => void;
   onResetReputation: () => void;
-  t: (key: string, options?: Record<string, unknown>) => string;
+  t: Translator;
 }) {
   const list = entry.list === 'whitelist' ? t('ip.whitelist') : entry.list === 'blacklist' ? t('ip.blacklist') : t('common.monitor');
   const stats = statsFor(entry);

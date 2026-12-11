@@ -1,3 +1,4 @@
+import type { Translator } from '@/i18n';
 import { Badge } from '@/components/ui';
 import { useQuery } from '@tanstack/react-query';
 import { CloudDownload, Database, ShieldAlert } from 'lucide-react';
@@ -128,7 +129,7 @@ function UnavailablePanel({
   title: string;
   message: string;
   capabilityReason: string;
-  t: (key: string, options?: Record<string, unknown>) => string;
+  t: Translator;
 }) {
   return (
     <section className="panel updates-runtime-panel">

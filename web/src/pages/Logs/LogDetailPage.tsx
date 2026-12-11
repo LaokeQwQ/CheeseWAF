@@ -1,3 +1,4 @@
+import type { Translator } from '@/i18n';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
@@ -179,7 +180,7 @@ function OpsSignalsCard({
   t,
 }: {
   metadata?: Record<string, unknown>;
-  t: (key: string, options?: Record<string, unknown>) => string;
+  t: Translator;
 }) {
   if (!metadata) {
     return null;
@@ -260,7 +261,7 @@ function AnalysisLiveTrace({
   );
 }
 
-function formatAnalysisTraceEvents(trace: AIAssistantTraceEvent[], t: (key: string, options?: Record<string, unknown>) => string) {
+function formatAnalysisTraceEvents(trace: AIAssistantTraceEvent[], t: Translator) {
   const toolDeltaCounts = new Map<string, number>();
   return trace.map((event) => {
     if (event.type === 'tool_call_delta') {
@@ -273,7 +274,7 @@ function formatAnalysisTraceEvents(trace: AIAssistantTraceEvent[], t: (key: stri
   });
 }
 
-function formatAnalysisTraceEvent(event: AIAssistantTraceEvent, t: (key: string, options?: Record<string, unknown>) => string) {
+function formatAnalysisTraceEvent(event: AIAssistantTraceEvent, t: Translator) {
   switch (event.type) {
     case 'heartbeat':
     case 'reasoning_delta':

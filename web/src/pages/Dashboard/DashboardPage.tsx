@@ -1,3 +1,4 @@
+import type { Translator } from '@/i18n';
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
@@ -777,7 +778,7 @@ function RealtimeLineChart({ points }: { points: Array<{ count: number; label: s
   );
 }
 
-function buildThreatMix(entries: LogEntry[], t: (key: string, options?: Record<string, unknown>) => string) {
+function buildThreatMix(entries: LogEntry[], t: Translator) {
   const counts = new Map<string, number>();
   for (const entry of entries) {
     if (!entry.category) {
@@ -868,7 +869,7 @@ function formatEventTime(value: string) {
   }).format(new Date(time));
 }
 
-function rangeLabel(value: number, customRange: [string, string], t: (key: string, options?: Record<string, unknown>) => string) {
+function rangeLabel(value: number, customRange: [string, string], t: Translator) {
   if (value === customStatsRangeValue) {
     return validCustomRange(customRange)
       ? t('dashboard.customRangeSummary', { range: compactRangeLabel(customRange) })
@@ -918,7 +919,7 @@ function blockRate(blocked: number, requests: number) {
   return Math.min(100, Math.max(0, Math.round((blocked / requests) * 100)));
 }
 
-function eventCategoryLabel(entry: LogEntry, t: (key: string, options?: Record<string, unknown>) => string) {
+function eventCategoryLabel(entry: LogEntry, t: Translator) {
   if (entry.category) {
     return displayCategory(entry.category, t);
   }
@@ -928,7 +929,7 @@ function eventCategoryLabel(entry: LogEntry, t: (key: string, options?: Record<s
   return displayCategory('pass', t);
 }
 
-function eventLocationLabel(entry: LogEntry, t: (key: string, options?: Record<string, unknown>) => string) {
+function eventLocationLabel(entry: LogEntry, t: Translator) {
   return formatLogLocation(entry, t);
 }
 
