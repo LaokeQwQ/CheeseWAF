@@ -1,6 +1,6 @@
 module github.com/LaokeQwQ/CheeseWAF
 
-go 1.26.11
+go 1.26.12
 
 require (
 	github.com/andybalholm/brotli v1.2.8
