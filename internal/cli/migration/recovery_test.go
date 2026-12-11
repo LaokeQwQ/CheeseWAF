@@ -18,8 +18,8 @@ import (
 	setupmigration "github.com/LaokeQwQ/CheeseWAF/internal/setup/migration"
 	"github.com/LaokeQwQ/CheeseWAF/internal/storage"
 	"github.com/spf13/cobra"
+	"go.yaml.in/yaml/v4"
 	"golang.org/x/crypto/bcrypt"
-	"gopkg.in/yaml.v3"
 )
 
 func TestRecoveryRecordRoundTripIsPrivateAndBlocksStartup(t *testing.T) {

@@ -8,7 +8,7 @@ import (
 	"time"
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/config"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 func TestProductionHandoffRoundTripAndConfigBinding(t *testing.T) {

@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/config"
-	"github.com/oschwald/maxminddb-golang"
+	"github.com/oschwald/maxminddb-golang/v2"
 )
 
 type GeoIPPolicy struct {
@@ -188,8 +188,15 @@ func (p *GeoIPPolicy) Lookup(clientIP string) GeoIPLocation {
 		}
 		return location
 	}
+	addr, ok := netip.AddrFromSlice(parsed)
+	if !ok {
+		if hasPrecise {
+			return mergeLocation(location, precise)
+		}
+		return location
+	}
 	var record geoIPRecord
-	if err := p.reader.Lookup(parsed, &record); err != nil {
+	if err := p.reader.Lookup(addr.Unmap()).Decode(&record); err != nil {
 		if hasPrecise {
 			return mergeLocation(location, precise)
 		}

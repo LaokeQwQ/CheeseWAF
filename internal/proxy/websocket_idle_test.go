@@ -14,7 +14,7 @@ import (
 	"testing"
 	"time"
 
-	"nhooyr.io/websocket"
+	"github.com/coder/websocket"
 )
 
 func webSocketIdleTestPair(t *testing.T, ctx context.Context) (peer, bridge *websocket.Conn) {

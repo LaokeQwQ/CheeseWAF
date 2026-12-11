@@ -2,7 +2,7 @@ import type { Translator } from '@/i18n';
 import { useMutation, useQuery } from '@tanstack/react-query';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useNavigate, useParams } from 'react-router';
 import { ArrowLeft, BrainCircuit, ShieldAlert } from 'lucide-react';
 import { Badge, Button, Spinner, toast } from '@/components/ui';
 import { analyzeLogReferenceStream, fetchLogEvent } from '../../api/client';
