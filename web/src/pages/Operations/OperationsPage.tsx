@@ -1,3 +1,4 @@
+import type { Translator } from '@/i18n';
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
@@ -599,7 +600,7 @@ export default function OperationsPage() {
   );
 }
 
-type Translate = (key: string, options?: Record<string, unknown>) => string;
+type Translate = Translator;
 
 function defaultReportTask(t: Translate): ScheduledTask {
   return {
@@ -657,7 +658,7 @@ function formatBytes(value: number) {
   return `${(value / 1024 / 1024 / 1024).toFixed(2)} GB`;
 }
 
-function taskTypeLabel(type: string, t: (key: string, options?: Record<string, unknown>) => string) {
+function taskTypeLabel(type: string, t: Translator) {
   if (type === 'security_report') return t('ops.report');
   if (type === 'cleanup') return t('ops.cleanup');
   if (type === 'backup') return t('ops.backupTask');
@@ -665,7 +666,7 @@ function taskTypeLabel(type: string, t: (key: string, options?: Record<string, u
   return type || '-';
 }
 
-function frequencyLabel(frequency: string, t: (key: string, options?: Record<string, unknown>) => string) {
+function frequencyLabel(frequency: string, t: Translator) {
   switch (frequency) {
     case 'daily':
       return t('ops.daily');
@@ -713,7 +714,7 @@ function normalizeTaskFormValues(base: ScheduledTask, values: TaskFormValues): P
   };
 }
 
-function formatTaskSchedule(task: ScheduledTask, t: (key: string, options?: Record<string, unknown>) => string) {
+function formatTaskSchedule(task: ScheduledTask, t: Translator) {
   const frequency = task.frequency || task.schedule;
   if (frequency === 'daily' || frequency === 'weekly' || frequency === 'monthly') {
     return `${frequencyLabel(frequency, t)} ${task.at || '08:00'}`;
@@ -784,7 +785,7 @@ function newScheduledTask(t: Translate): ScheduledTask {
   };
 }
 
-function durationUnitLabel(unit: DurationUnit, t: (key: string, options?: Record<string, unknown>) => string) {
+function durationUnitLabel(unit: DurationUnit, t: Translator) {
   switch (unit) {
     case 'd':
       return t('ops.days');
@@ -805,7 +806,7 @@ function HistoryRow({
   entry: ScheduledTaskHistoryEntry;
   taskName: string;
   locale?: string;
-  t: (key: string, options?: Record<string, unknown>) => string;
+  t: Translator;
 }) {
   return (
     <TableRow className={entry.success ? undefined : 'ops-history-row-failed'}>
@@ -894,7 +895,7 @@ function TaskCard({
   onToggle: (enabled: boolean) => void;
   onEdit: () => void;
   onDelete: () => void;
-  t: (key: string, options?: Record<string, unknown>) => string;
+  t: Translator;
 }) {
   return (
     <article className="mobile-data-card">

@@ -1,3 +1,4 @@
+import type { Translator } from '@/i18n';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
@@ -1103,7 +1104,7 @@ type SearchResult = {
   to: string;
 };
 
-export function buildSearchResults(query: string, logs: LogEntry[], audits: AuditEntry[], users: User[], t: (key: string, options?: Record<string, unknown>) => string, navigation: readonly NavItem[] = allNavItems): SearchResult[] {
+export function buildSearchResults(query: string, logs: LogEntry[], audits: AuditEntry[], users: User[], t: Translator, navigation: readonly NavItem[] = allNavItems): SearchResult[] {
   const needle = query.trim().toLowerCase();
   if (!needle) {
     return [];
@@ -1196,7 +1197,7 @@ function connectionState(failures: number, status: string | undefined, fetching:
   return { state: 'reconnecting', titleKey: 'shell.connectionReconnecting' };
 }
 
-function connectionDetail(state: string, failures: number, t: (key: string, options?: Record<string, unknown>) => string) {
+function connectionDetail(state: string, failures: number, t: Translator) {
   if (state === 'offline') {
     return t('shell.connectionFailed');
   }
@@ -1206,7 +1207,7 @@ function connectionDetail(state: string, failures: number, t: (key: string, opti
   return t('shell.connectionReady');
 }
 
-function channelLabel(channel: string | undefined, t: (key: string, options?: Record<string, unknown>) => string) {
+function channelLabel(channel: string | undefined, t: Translator) {
   switch (channel) {
     case 'stable':
       return t('updates.channelStable');
@@ -1220,7 +1221,7 @@ function channelLabel(channel: string | undefined, t: (key: string, options?: Re
   }
 }
 
-function versionTooltip(version: { version: string; channel: string; commit: string; build_time: string; platform: string } | undefined, t: (key: string, options?: Record<string, unknown>) => string) {
+function versionTooltip(version: { version: string; channel: string; commit: string; build_time: string; platform: string } | undefined, t: Translator) {
   if (!version?.version) {
     return fallbackText(t, 'shell.versionUnavailable', 'Version unavailable');
   }
@@ -1233,14 +1234,14 @@ function versionTooltip(version: { version: string; channel: string; commit: str
   ].filter(Boolean).join(' · ');
 }
 
-function versionLabel(version: { version: string; channel: string } | undefined, t: (key: string, options?: Record<string, unknown>) => string) {
+function versionLabel(version: { version: string; channel: string } | undefined, t: Translator) {
   if (!version?.version) {
     return fallbackText(t, 'shell.versionUnavailable', 'Version unavailable');
   }
   return `${version.version} · ${channelLabel(version.channel, t)}`;
 }
 
-function fallbackText(t: (key: string, options?: Record<string, unknown>) => string, key: string, fallback: string) {
+function fallbackText(t: Translator, key: string, fallback: string) {
   const value = t(key);
   return value === key ? fallback : value;
 }

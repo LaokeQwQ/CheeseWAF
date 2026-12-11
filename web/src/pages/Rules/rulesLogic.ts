@@ -1,3 +1,4 @@
+import type { Translator } from '@/i18n';
 export type RuleTemplate = {
   key: string;
   label: string;
@@ -5,7 +6,7 @@ export type RuleTemplate = {
   description: string;
 };
 
-export function ruleTemplates(t: (key: string, options?: Record<string, unknown>) => string): RuleTemplate[] {
+export function ruleTemplates(t: Translator): RuleTemplate[] {
   return [
     { key: 'path-admin', label: t('rules.templatePathPrefix'), pattern: '^/admin(?:/|$)', description: t('rules.templatePathPrefixHint') },
     { key: 'path-api', label: t('rules.templateAPIPath'), pattern: '^/api/(?:v[12]/)?(?:users|admin|config|internal)', description: t('rules.templateAPIPathHint') },
@@ -36,7 +37,7 @@ export function testPattern(pattern: string, input: string): { ok: true; matched
 export function validateRuleDraft(
   pattern: string,
   priority: number,
-  t: (key: string, options?: Record<string, unknown>) => string,
+  t: Translator,
 ): { ok: true } | { ok: false; error: string } {
   if (!pattern.trim()) {
     return { ok: false, error: t('rules.patternRequired') };

@@ -2,7 +2,7 @@ import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
 import { useRef, useState } from 'react';
 import { MoveRight } from 'lucide-react';
 import type { CaptchaTrackPoint } from '../protocol';
-import { DEFAULT_TRACK_LIMIT, appendTrack, trackPoint } from '../interaction';
+import { DEFAULT_TRACK_LIMIT, appendTrack, trackPoint, trySetPointerCapture } from '../interaction';
 import styles from './ChallengeSlider.module.css';
 
 export interface AngleChallengeData { image: string; initialAngle?: number; minDurationMs?: number }
@@ -23,7 +23,7 @@ export function AngleChallenge({ challenge, disabled, label, onChange, onComplet
   const angleFor = (next: number) => normalize(initial + next / 10000 * 360);
   const angle = angleFor(value);
   const current = (next = value): AngleChallengeAnswer => ({ angle: answerAngle(angleFor(next)), durationMs: duration(started.current), track: operation.current });
-  const begin = (event: ReactPointerEvent<HTMLInputElement>) => { if (disabled) return; pointer.current = event.pointerId; started.current = performance.now(); operation.current = [trackPoint({ x: value, y: 5000 }, 0, 'down')]; event.currentTarget.setPointerCapture?.(event.pointerId); };
+  const begin = (event: ReactPointerEvent<HTMLInputElement>) => { if (disabled) return; pointer.current = event.pointerId; started.current = performance.now(); operation.current = [trackPoint({ x: value, y: 5000 }, 0, 'down')]; trySetPointerCapture(event.currentTarget, event.pointerId); };
   const finish = (event: ReactPointerEvent<HTMLInputElement>) => { if (pointer.current !== event.pointerId) return; const durationMs = completedDuration(); operation.current = appendTrack(operation.current, trackPoint({ x: value, y: 5000 }, durationMs, 'up'), DEFAULT_TRACK_LIMIT); pointer.current = undefined; onComplete({ ...current(), durationMs }); };
   return <div className={styles.challenge} data-testid="angle-challenge">
     <div className={styles.roundStage} style={{ '--captcha-angle': `${angle}deg` } as CSSProperties}><img className={`${styles.stageImage} ${styles.rotatingImage}`} data-testid="angle-image" src={challenge.image} alt="" draggable={false} /></div>
