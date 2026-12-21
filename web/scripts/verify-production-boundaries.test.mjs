@@ -34,6 +34,18 @@ test('rejects source and dependency directories at any depth', () => {
   }
 });
 
+test('allows the map index and runtime geometry but rejects the build-only source', () => {
+  withArtifactTree((root) => {
+    const lookup = path.join(root, 'map', 'lookup');
+    mkdirSync(lookup, { recursive: true });
+    writeFileSync(path.join(lookup, 'china_admin_index.json'), '[]');
+    writeFileSync(path.join(lookup, 'china_topo.topojson.gz'), 'runtime');
+    assert.equal(scanProductionTree(root), 2);
+    writeFileSync(path.join(lookup, 'china_aux.geojson.gz'), 'source');
+    assert.throws(() => scanProductionTree(root), /china_aux\.geojson\.gz/);
+  });
+});
+
 test('rejects links and empty artifact trees', () => {
   withArtifactTree((root) => {
     assert.throws(() => scanProductionTree(root), /contains no files/);
