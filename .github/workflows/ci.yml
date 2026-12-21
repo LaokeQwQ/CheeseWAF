@@ -454,13 +454,20 @@ jobs:
           node-version: 24.22.1
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: Build Linux release package
+      - name: Ensure ZIP tools are available
+        shell: bash
+        run: |
+          if ! command -v zip >/dev/null || ! command -v unzip >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends zip unzip
+          fi
+      - name: Build Linux and Windows release packages
         shell: bash
         env:
           CHEESEWAF_REF_NAME: ci
           CHEESEWAF_RUN_NUMBER: ${{ github.run_number }}
           CHEESEWAF_COMMIT: ${{ github.sha }}
-          CHEESEWAF_TARGETS: linux/amd64
+          CHEESEWAF_TARGETS: linux/amd64 windows/amd64 windows/arm64
           CHEESEWAF_RELEASE_DIR: release-smoke
           CHEESEWAF_RELEASE_WORK_DIR: tmp/release-smoke
         run: bash scripts/ci/go-env.sh bash scripts/ci/package-release.sh
