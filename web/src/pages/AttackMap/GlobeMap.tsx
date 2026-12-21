@@ -1,3 +1,4 @@
+import type { Translator } from '@/i18n';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { geoArea, geoCentroid, geoEquirectangular, geoGraticule10, geoPath, type GeoPermissibleObjects } from 'd3-geo';
 import {
@@ -688,7 +689,7 @@ function rebuildGlobeMarkers(
   runtime: GlobeRuntime,
   regions: AttackRegion[],
   target: ProtectedTarget | undefined,
-  t: (key: string, options?: Record<string, unknown>) => string,
+  t: Translator,
   visualTheme: GlobeVisualTheme,
 ) {
   clearObjectGroup(runtime.markerGroup);
@@ -788,7 +789,7 @@ function updateGlobeMarkerData(
   runtime: GlobeRuntime,
   regions: AttackRegion[],
   target: ProtectedTarget | undefined,
-  t: (key: string, options?: Record<string, unknown>) => string,
+  t: Translator,
 ) {
   const protectedTarget = target ?? { lat: 35.9, lon: 104.2, label: t('attackMap.protectedTarget'), source: 'fallback' as const };
   runtime.protectedTarget = protectedTarget;
@@ -830,7 +831,7 @@ function orientNormal(object: ThreeObject3D, normal: ThreeVector3) {
   object.quaternion.setFromUnitVectors(new Vector3(0, 0, 1), normal);
 }
 
-function formatGlobeRegionLocation(region: AttackRegion, t: (key: string, options?: Record<string, unknown>) => string) {
+function formatGlobeRegionLocation(region: AttackRegion, t: Translator) {
   const country = displayCountry(region.countryCode, t);
   if (region.locationName && region.locationName !== region.countryCode && region.locationName !== 'UNLOCATED') {
     return `${country} · ${region.locationName}`;

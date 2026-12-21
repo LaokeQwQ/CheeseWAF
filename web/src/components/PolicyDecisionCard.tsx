@@ -1,3 +1,4 @@
+import type { Translator } from '@/i18n';
 import { Badge } from '@/components/ui';
 import { Activity, Gauge, Layers3, ShieldCheck } from 'lucide-react';
 import type { ReactNode } from 'react';
@@ -143,7 +144,7 @@ export function getWAFPolicyDecision(metadata?: Record<string, unknown>): WAFPol
   };
 }
 
-function policyReasonLabel(decision: WAFPolicyDecision, t: (key: string, options?: Record<string, unknown>) => string) {
+function policyReasonLabel(decision: WAFPolicyDecision, t: Translator) {
   const reason = String(decision.reason ?? '').trim().toLowerCase();
   if (reason === 'detected below policy threshold') {
     return t('logs.policyReasonBelowThreshold');
@@ -177,7 +178,7 @@ function policyReasonLabel(decision: WAFPolicyDecision, t: (key: string, options
   return t('logs.policyReasonOther');
 }
 
-function policyLevelLabel(level: string | undefined, t: (key: string, options?: Record<string, unknown>) => string) {
+function policyLevelLabel(level: string | undefined, t: Translator) {
   switch (String(level ?? '').trim().toLowerCase()) {
     case 'off':
       return t('logs.policyLevelOff');

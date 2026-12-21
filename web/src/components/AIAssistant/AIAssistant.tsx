@@ -1,3 +1,4 @@
+import type { Translator } from '@/i18n';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Badge, Button, Input, Switch, toast } from '@/components/ui';
 import { useMutation, useQuery } from '@tanstack/react-query';
@@ -773,7 +774,7 @@ export default function AIAssistant({ initialOpen = false }: AIAssistantProps) {
   );
 }
 
-function assistantQuickPrompts(t: (key: string, options?: Record<string, unknown>) => string) {
+function assistantQuickPrompts(t: Translator) {
   return [
     t('assistant.quickToday'),
     t('assistant.quickWeek'),
@@ -821,7 +822,7 @@ export function mergeRecoveredApprovals(
   messages: AssistantMessage[],
   approvals: AIApprovalRequest[],
   definitions: Array<{ name: string; description?: string }>,
-  t: (key: string, options?: Record<string, unknown>) => string,
+  t: Translator,
 ) {
   const byID = new Map(approvals.map((approval) => [approval.id, approval]));
   const seen = new Set<string>();
@@ -886,19 +887,19 @@ function approvalStatusRank(status?: string) {
   }
 }
 
-function toolDisplayName(t: (key: string, options?: Record<string, unknown>) => string, name: string) {
+function toolDisplayName(t: Translator, name: string) {
   return t(`assistant.toolNames.${name}`, { defaultValue: name });
 }
 
-function toolDescription(t: (key: string, options?: Record<string, unknown>) => string, tool: AIToolExecution) {
+function toolDescription(t: Translator, tool: AIToolExecution) {
   return t(`assistant.toolDescriptions.${tool.name}`, { defaultValue: tool.description ?? '' });
 }
 
-function sensitivityDisplayName(t: (key: string, options?: Record<string, unknown>) => string, value: string) {
+function sensitivityDisplayName(t: Translator, value: string) {
   return t(`assistant.sensitivity.${value}`, { defaultValue: value });
 }
 
-function approvalStatusDisplayName(t: (key: string, options?: Record<string, unknown>) => string, value: string) {
+function approvalStatusDisplayName(t: Translator, value: string) {
   return t(`assistant.approvalStatus.${value}`, { defaultValue: value });
 }
 
@@ -907,7 +908,7 @@ function cssToken(value?: string) {
 }
 
 function buildReasoningProcess(
-  t: (key: string, options?: Record<string, unknown>) => string,
+  t: Translator,
   reasoning: string | undefined,
   aiUsed: boolean,
 ) {
@@ -921,7 +922,7 @@ function buildReasoningProcess(
   return splitReasoningLines(text, t('assistant.reasoningSummary', { summary: '' }));
 }
 
-function buildLiveReasoningProcess(t: (key: string, options?: Record<string, unknown>) => string, trace: AIAssistantTraceEvent[]) {
+function buildLiveReasoningProcess(t: Translator, trace: AIAssistantTraceEvent[]) {
   const reasoning = safeAssistantDisplayText(trace.filter((event) => event.type === 'reasoning_delta').map((event) => event.message).join(''));
   if (reasoning) {
     return splitReasoningLines(reasoning, t('assistant.reasoningStreaming'));
@@ -951,7 +952,7 @@ function splitReasoningLines(text: string, fallbackPrefix: string) {
   return lines.slice(-6);
 }
 
-function buildTraceProcess(t: (key: string, options?: Record<string, unknown>) => string, trace: AIAssistantTraceEvent[]) {
+function buildTraceProcess(t: Translator, trace: AIAssistantTraceEvent[]) {
   if (trace.length === 0) {
     return [t('assistant.traceWaiting')];
   }
@@ -964,7 +965,7 @@ function buildTraceProcess(t: (key: string, options?: Record<string, unknown>) =
   return formatted.length ? formatted : [t('assistant.traceWaiting')];
 }
 
-function latestToolDeltaSummary(t: (key: string, options?: Record<string, unknown>) => string, trace: AIAssistantTraceEvent[]) {
+function latestToolDeltaSummary(t: Translator, trace: AIAssistantTraceEvent[]) {
   const deltas = trace.filter((event) => event.type === 'tool_call_delta');
   if (deltas.length === 0) {
     return '';
@@ -976,7 +977,7 @@ function latestToolDeltaSummary(t: (key: string, options?: Record<string, unknow
   });
 }
 
-function formatTraceEvent(t: (key: string, options?: Record<string, unknown>) => string, event: AIAssistantTraceEvent) {
+function formatTraceEvent(t: Translator, event: AIAssistantTraceEvent) {
   switch (event.type) {
     case 'provider_response_start':
       return event.message || t('assistant.providerStarted');
@@ -1004,7 +1005,7 @@ function isProviderFirstTraceEvent(type: string) {
   return ['provider_response_start', 'reasoning_delta', 'content_delta', 'tool_call_delta'].includes(type);
 }
 
-function pendingAssistantText(t: (key: string, options?: Record<string, unknown>) => string, trace: AIAssistantTraceEvent[]) {
+function pendingAssistantText(t: Translator, trace: AIAssistantTraceEvent[]) {
   const last = trace[trace.length - 1];
   if (!last) {
     return t('assistant.thinking');

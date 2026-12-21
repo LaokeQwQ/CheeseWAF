@@ -1,3 +1,4 @@
+import type { Translator } from '@/i18n';
 import { useEffect, useState } from 'react';
 import {
   Badge,
@@ -116,7 +117,7 @@ type TrafficReportRequest = {
   kind: TrafficReportKind;
 };
 
-type Translate = (key: string, options?: Record<string, unknown>) => string;
+type Translate = Translator;
 
 export async function fetchRollingJob(id: string): Promise<ClusterRollingJob> {
   const job = await fetchClusterRollingUpgrade(id);

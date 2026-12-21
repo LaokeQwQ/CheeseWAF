@@ -7,7 +7,7 @@ import {
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import { MoveRight } from 'lucide-react';
-import { appendTrack, clampCoordinate, trackPoint } from '../interaction';
+import { appendTrack, clampCoordinate, trackPoint, tryReleasePointerCapture, trySetPointerCapture } from '../interaction';
 import type { CaptchaResponse, CaptchaTrackPoint } from '../protocol';
 import styles from './CurveSliderChallenge.module.css';
 import { curveSliderOffsetPercent } from './curveSliderFormula';
@@ -105,7 +105,7 @@ export function CurveSliderChallenge({
     if (disabled || activePointer.current !== null || keyboardActive.current) return;
     activePointer.current = event.pointerId;
     startOperation();
-    event.currentTarget.setPointerCapture?.(event.pointerId);
+    trySetPointerCapture(event.currentTarget, event.pointerId);
   };
 
   const change = (event: ChangeEvent<HTMLInputElement>) => {
@@ -123,14 +123,14 @@ export function CurveSliderChallenge({
     valueRef.current = finalValue;
     setValue(finalValue);
     activePointer.current = null;
-    event.currentTarget.releasePointerCapture?.(event.pointerId);
+    tryReleasePointerCapture(event.currentTarget, event.pointerId);
     completeOperation(finalValue);
   };
 
   const cancel = (event: ReactPointerEvent<HTMLInputElement>) => {
     if (activePointer.current !== event.pointerId) return;
     activePointer.current = null;
-    event.currentTarget.releasePointerCapture?.(event.pointerId);
+    tryReleasePointerCapture(event.currentTarget, event.pointerId);
     clearOperation(true);
   };
 

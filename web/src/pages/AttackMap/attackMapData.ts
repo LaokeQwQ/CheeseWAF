@@ -1,3 +1,4 @@
+import type { Translator } from '@/i18n';
 import { geoGraticule10, geoNaturalEarth1, geoPath } from 'd3-geo';
 import { feature } from 'topojson-client';
 import worldTopology from 'world-atlas/countries-110m.json';
@@ -322,7 +323,7 @@ export function worldFillCountryCode(countryCode: string): string {
   return countryCode === 'HK' || countryCode === 'MO' || countryCode === 'TW' ? 'CN' : countryCode;
 }
 
-export function resolveProtectedTarget(entries: LogEntry[], t: (key: string, options?: Record<string, unknown>) => string): ProtectedTarget {
+export function resolveProtectedTarget(entries: LogEntry[], t: Translator): ProtectedTarget {
   for (const entry of entries) {
     const metadata = entry.metadata ?? {};
     const lat = readEntryNumber(entry, metadata, ['server_lat', 'server.latitude', 'server_latitude', 'origin_lat', 'origin.latitude', 'target_lat', 'target.latitude']);
