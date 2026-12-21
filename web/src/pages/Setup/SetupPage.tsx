@@ -243,12 +243,12 @@ function integrationsDraftPayload(state: IntegrationsState) {
   return {
     postgresEnabled: state.postgresEnabled,
     postgresDsn: '',
-    postgresTable: state.postgresTable,
+    postgresTable: state.postgresEnabled ? state.postgresTable : DEFAULT_INTEGRATIONS.postgresTable,
     prometheusEnabled: state.prometheusEnabled,
-    prometheusPath: state.prometheusPath,
-    prometheusPublic: state.prometheusPublic,
+    prometheusPath: state.prometheusEnabled ? state.prometheusPath.trim() : DEFAULT_INTEGRATIONS.prometheusPath,
+    prometheusPublic: state.prometheusEnabled && state.prometheusPublic,
     victoriaEnabled: state.victoriaEnabled,
-    victoriaEndpoint: state.victoriaEndpoint,
+    victoriaEndpoint: state.victoriaEnabled ? state.victoriaEndpoint.trim() : '',
   };
 }
 
@@ -933,13 +933,14 @@ export default function SetupPage() {
     onExpand: () => void,
     fields: ReactNode,
   ) {
+    const panelId = enabled ? `setup-integration-panel-${id}` : undefined;
     return (
       <section className="setup-card rounded-2xl p-5" data-testid={`setup-integration-${id}`}>
         <div className="setup-integration-header">
           <button
             type="button"
             className="setup-integration-summary"
-            aria-controls={`setup-integration-panel-${id}`}
+            aria-controls={panelId}
             aria-expanded={enabled && expanded}
             onClick={enabled ? onExpand : () => onToggle(true)}
           >
@@ -953,7 +954,7 @@ export default function SetupPage() {
             <button
               type="button"
               className="setup-integration-expand-button"
-              aria-controls={`setup-integration-panel-${id}`}
+              aria-controls={panelId}
               aria-expanded={enabled && expanded}
               aria-label={`${title} · ${expanded ? t('setup.integrationsCollapse') : t('setup.integrationsExpand')}`}
               onClick={enabled ? onExpand : () => onToggle(true)}
@@ -972,7 +973,7 @@ export default function SetupPage() {
           </div>
         </div>
         {enabled ? (
-          <div id={`setup-integration-panel-${id}`} className={`setup-integration-panel${expanded ? ' is-open' : ''}`} aria-hidden={!expanded} inert={!expanded}>
+          <div id={panelId} className={`setup-integration-panel${expanded ? ' is-open' : ''}`} aria-hidden={!expanded} inert={!expanded}>
             <div className="setup-integration-fields grid gap-3">{fields}</div>
           </div>
         ) : null}

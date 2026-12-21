@@ -273,8 +273,39 @@ describe('setup draft navigation', () => {
     const card = within(screen.getByTestId('setup-integration-victoria'));
     const expand = card.getByRole('button', { name: /setup.integrationsExpand/ });
     expect(expand.getAttribute('aria-expanded')).toBe('false');
+    const controls = card.getAllByRole('button', { expanded: false });
+    expect(controls).toHaveLength(2);
+    for (const control of controls) expect(control.hasAttribute('aria-controls')).toBe(false);
     fireEvent.click(expand);
-    expect(card.getByDisplayValue('http://logs.test')).toBeTruthy();
+    const input = card.getByDisplayValue('http://logs.test');
+    for (const control of controls) {
+      expect(control.getAttribute('aria-expanded')).toBe('true');
+      const panel = document.getElementById(control.getAttribute('aria-controls') ?? '');
+      expect(panel?.contains(input)).toBe(true);
+    }
+  });
+
+  it('keeps skipped integration values out of the final draft', async () => {
+    apiMocks.setupAdmin.mockResolvedValueOnce({ setup_complete: true });
+    await advanceToIntegrationsStep();
+    fireEvent.click(screen.getByTestId('setup-integration-postgres-toggle'));
+    fireEvent.change(screen.getByLabelText('setup.integrationsPostgresTable'), { target: { value: 'custom_logs' } });
+    fireEvent.click(screen.getByTestId('setup-integration-prometheus-toggle'));
+    fireEvent.change(screen.getByLabelText('setup.integrationsPrometheusPath'), { target: { value: '/custom' } });
+    fireEvent.click(screen.getByLabelText('setup.integrationsPrometheusPublic'));
+    fireEvent.click(screen.getByTestId('setup-integration-victoria-toggle'));
+    fireEvent.change(screen.getByLabelText('setup.integrationsVictoriaEndpoint'), { target: { value: 'http://logs.test' } });
+    fireEvent.click(screen.getByRole('button', { name: 'setup.integrationsSkip' }));
+    await completeSetup();
+
+    expect(vi.mocked(apiClient.patch).mock.lastCall?.[1]).toEqual({
+      profile: 'low', username: 'root-admin', confirmed: true,
+      integrations: {
+        postgresEnabled: false, postgresDsn: '', postgresTable: 'cheesewaf_logs',
+        prometheusEnabled: false, prometheusPath: '/metrics', prometheusPublic: false,
+        victoriaEnabled: false, victoriaEndpoint: '',
+      },
+    });
   });
 
   it('conceals passwords again without clearing them on a return visit', async () => {
@@ -942,7 +973,10 @@ describe('SetupPage', () => {
     clickNext();
     expect(await screen.findByText('setup.summaryTitle')).toBeTruthy();
     expect(apiClient.patch).toHaveBeenLastCalledWith('/setup/draft', {
-      integrations: expect.objectContaining({ postgresEnabled: true, postgresDsn: '', victoriaEnabled: true }),
+      integrations: expect.objectContaining({
+        postgresEnabled: true, postgresDsn: '', victoriaEnabled: true,
+        victoriaEndpoint: 'http://127.0.0.1:9428/insert/jsonline',
+      }),
     }, expect.objectContaining({ signal: expect.anything() }));
     expect(JSON.stringify(vi.mocked(apiClient.patch).mock.calls)).not.toContain('test value');
   });
