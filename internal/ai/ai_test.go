@@ -47,7 +47,8 @@ func TestAnalyzeEventsSkipsPlainAccessLogs(t *testing.T) {
 
 func TestClientRejectsPrivateAPIBaseByDefault(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Fatalf("private API base should be blocked before provider call, got %s", r.URL.Path)
+		t.Errorf("private API base should be blocked before provider call, got %s", r.URL.Path)
+		w.WriteHeader(http.StatusForbidden)
 	}))
 	defer server.Close()
 
@@ -67,7 +68,9 @@ func TestClientRejectsPrivateAPIBaseByDefault(t *testing.T) {
 func TestClientAllowsPrivateAPIBaseWhenExplicit(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/models" {
-			t.Fatalf("unexpected path %q", r.URL.Path)
+			t.Errorf("unexpected path %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"data":[{"id":"local-model","owned_by":"test"}]}`)
@@ -499,7 +502,9 @@ func TestClientParsesOpenAINativeToolCalls(t *testing.T) {
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if err := json.NewDecoder(r.Body).Decode(&parsed); err != nil {
-			t.Fatalf("decode request: %v", err)
+			t.Errorf("decode request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
 		}
 		w.Header().Set("Content-Type", "application/json")
 		fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"","reasoning_content":"tool needed","tool_calls":[{"id":"call_1","type":"function","function":{"name":"recent_security_events","arguments":"{\"limit\":7}"}}]}}],"usage":{"prompt_tokens":19,"completion_tokens":5,"total_tokens":24}}`)
@@ -527,6 +532,10 @@ func TestClientParsesOpenAINativeToolCalls(t *testing.T) {
 	if len(parsed.Tools) != 1 {
 		t.Fatalf("expected native tools in request, got %+v", parsed)
 	}
+	function, ok := parsed.Tools[0]["function"].(map[string]any)
+	if !ok || parsed.Tools[0]["type"] != "function" || function["name"] != "recent_security_events" {
+		t.Fatalf("unexpected chat tool definition: %+v", parsed.Tools[0])
+	}
 	if plan.Mode != "native_openai_tool_calls" || len(plan.ToolRequests) != 1 || plan.ToolRequests[0].Name != "recent_security_events" {
 		t.Fatalf("unexpected native tool plan: %+v", plan)
 	}
@@ -545,10 +554,14 @@ func TestClientStreamsOpenAINativeToolCallsAndReasoning(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var parsed chatRequest
 		if err := json.NewDecoder(r.Body).Decode(&parsed); err != nil {
-			t.Fatalf("decode request: %v", err)
+			t.Errorf("decode request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
 		}
 		if !parsed.Stream {
-			t.Fatalf("expected stream request: %+v", parsed)
+			t.Errorf("expected stream request: %+v", parsed)
+			w.WriteHeader(http.StatusBadRequest)
+			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"need live evidence\"}}]}\n\n")
@@ -601,10 +614,14 @@ func TestClientStreamKeepsWhitespaceDeltas(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var parsed chatRequest
 		if err := json.NewDecoder(r.Body).Decode(&parsed); err != nil {
-			t.Fatalf("decode request: %v", err)
+			t.Errorf("decode request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
 		}
 		if !parsed.Stream {
-			t.Fatalf("expected stream request: %+v", parsed)
+			t.Errorf("expected stream request: %+v", parsed)
+			w.WriteHeader(http.StatusBadRequest)
+			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Checking\"}}]}\n\n")
@@ -659,7 +676,9 @@ func TestClientUsesAnthropicMessagesAPI(t *testing.T) {
 		gotAPIKey = r.Header.Get("x-api-key")
 		gotVersion = r.Header.Get("anthropic-version")
 		if err := json.NewDecoder(r.Body).Decode(&parsed); err != nil {
-			t.Fatalf("decode request: %v", err)
+			t.Errorf("decode request: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
 		}
 		fmt.Fprint(w, `{"content":[{"type":"text","text":"anthropic ok"}],"usage":{"input_tokens":17,"output_tokens":4}}`)
 	}))
@@ -1224,7 +1243,8 @@ func (f failingOnceTool) Execute(context.Context, map[string]any) (*ToolResult, 
 
 func TestClientRejectsPrivateAPIBaseOnOpenAICompleteByDefault(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Fatalf("private OpenAI API base should be blocked before completion call, got %s", r.URL.Path)
+		t.Errorf("private OpenAI API base should be blocked before completion call, got %s", r.URL.Path)
+		w.WriteHeader(http.StatusForbidden)
 	}))
 	defer server.Close()
 

@@ -121,12 +121,19 @@ const (
 var errAIResponseTooLarge = errors.New("AI API response exceeds byte limit")
 
 func NewClient(cfg config.AIConfig, httpClient *http.Client) *Client {
-	return newClient(cfg, httpClient, httpClient != nil)
+	return newClient(cfg, httpClient, defaultAIHTTPTimeout)
 }
 
-func newClient(cfg config.AIConfig, httpClient *http.Client, customHTTPClient bool) *Client {
+func NewClientWithTimeout(cfg config.AIConfig, timeout time.Duration) *Client {
+	return newClient(cfg, nil, timeout)
+}
+
+func newClient(cfg config.AIConfig, httpClient *http.Client, timeout time.Duration) *Client {
+	// A caller-supplied client may target a local test server. Choosing a
+	// timeout alone must not opt the default client into private endpoints.
+	allowLoopbackHTTP := cfg.AllowPrivateAPIBase || httpClient != nil
 	if httpClient == nil {
-		httpClient = newAIHTTPClient(cfg, defaultAIHTTPTimeout)
+		httpClient = newAIHTTPClient(cfg, timeout)
 	}
 	httpClient = withAIResponseLimits(httpClient)
 	rawProvider := strings.ToLower(strings.TrimSpace(cfg.Provider))
@@ -152,7 +159,7 @@ func newClient(cfg config.AIConfig, httpClient *http.Client, customHTTPClient bo
 		http:              httpClient,
 	}
 	if provider == "openai" {
-		client.openai = newOpenAISDKClient(client.apiBase, client.apiKey, client.apiKeyHeader, httpClient, client.allowPrivate || customHTTPClient)
+		client.openai = newOpenAISDKClient(client.apiBase, client.apiKey, client.apiKeyHeader, httpClient, allowLoopbackHTTP)
 	}
 	return client
 }
@@ -240,7 +247,8 @@ func wrapAIResponseLimit(resp *http.Response, jsonLimit, streamLimit int64) {
 		return
 	}
 	limit := jsonLimit
-	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+	mediaType, _, _ := strings.Cut(resp.Header.Get("Content-Type"), ";")
+	if strings.EqualFold(strings.TrimSpace(mediaType), "text/event-stream") {
 		limit = streamLimit
 	}
 	if limit <= 0 {
@@ -259,8 +267,11 @@ func aiResponseLimitMiddleware(req *http.Request, next openaioption.MiddlewareNe
 }
 
 func isLoopbackHTTPURL(raw string) bool {
-	parsed, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || !strings.EqualFold(parsed.Scheme, "http") || parsed.Opaque != "" {
+	parsed, err := netguard.ValidateURL(raw, netguard.URLPolicy{
+		AllowedSchemes: []string{"http"},
+		AllowPrivate:   true,
+	})
+	if err != nil {
 		return false
 	}
 	host := parsed.Hostname()
@@ -314,10 +325,6 @@ func withAIResponseLimits(client *http.Client) *http.Client {
 	return &clone
 }
 
-func NewClientWithTimeout(cfg config.AIConfig, timeout time.Duration) *Client {
-	return newClient(cfg, newAIHTTPClient(cfg, timeout), false)
-}
-
 func newAIHTTPClient(cfg config.AIConfig, timeout time.Duration) *http.Client {
 	return netguard.NewHTTPClient(netguard.HTTPClientOptions{
 		Timeout: timeout,
@@ -333,14 +340,18 @@ func newAIHTTPClient(cfg config.AIConfig, timeout time.Duration) *http.Client {
 func newOpenAISDKClient(apiBase, apiKey, apiKeyHeader string, httpClient *http.Client, allowLoopbackHTTP bool) openaisdk.Client {
 	options := []openaioption.RequestOption{
 		openaioption.WithHTTPClient(httpClient),
-		openaioption.WithMiddleware(aiResponseLimitMiddleware),
 		openaioption.WithMaxRetries(0),
 		openaioption.WithAPIKey(apiKey),
 	}
 	if strings.TrimSpace(apiBase) != "" {
 		options = append(options, openaioption.WithBaseURL(apiBase))
 		if allowLoopbackHTTP && isLoopbackHTTPURL(apiBase) {
-			options = append(options, openaioption.WithUnsafeAllowHTTP())
+			// The v4 SDK uses a dedicated transport for authenticated loopback
+			// HTTP. Apply the same byte limits even when it skips our RoundTripper.
+			options = append(options,
+				openaioption.WithUnsafeAllowHTTP(),
+				openaioption.WithMiddleware(aiResponseLimitMiddleware),
+			)
 		}
 	}
 	if name := strings.TrimSpace(apiKeyHeader); name != "" && apiKey != "" {

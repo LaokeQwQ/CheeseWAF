@@ -11,7 +11,7 @@ import (
 	"strings"
 
 	openaisdk "github.com/openai/openai-go/v4"
-	openaioption "github.com/openai/openai-go/v4/packages/param"
+	openaiparam "github.com/openai/openai-go/v4/packages/param"
 	openairesponses "github.com/openai/openai-go/v4/responses"
 	openaishared "github.com/openai/openai-go/v4/shared"
 )
@@ -175,9 +175,9 @@ func (c *Client) openAIResponseParams(messages []Message) openairesponses.Respon
 		Input: openairesponses.ResponseNewParamsInputUnion{
 			OfInputItemList: input,
 		},
-		MaxOutputTokens: openaioption.NewOpt(int64(c.maxTokens)),
+		MaxOutputTokens: openaiparam.NewOpt(int64(c.maxTokens)),
 		Model:           openaishared.ResponsesModel(c.model),
-		Store:           openaioption.NewOpt(false),
+		Store:           openaiparam.NewOpt(false),
 	}
 	if effort := normalizeReasoningEffort(c.reasoningEffort); effort != "" {
 		params.Reasoning = openaishared.ReasoningParam{
@@ -225,10 +225,10 @@ func openAIResponseToolParams(tools []map[string]any) ([]openairesponses.ToolUni
 		function := &openairesponses.FunctionToolParam{
 			Name:       name,
 			Parameters: parameters,
-			Strict:     openaioption.NewOpt(strict),
+			Strict:     openaiparam.NewOpt(strict),
 		}
 		if description, _ := definition["description"].(string); strings.TrimSpace(description) != "" {
-			function.Description = openaioption.NewOpt(description)
+			function.Description = openaiparam.NewOpt(description)
 		}
 		converted = append(converted, openairesponses.ToolUnionParam{OfFunction: function})
 	}
@@ -243,7 +243,7 @@ func (c *Client) openAIResponseToolParams(messages []Message, tools []map[string
 	}
 	params.Tools = converted
 	params.ToolChoice = openairesponses.ResponseNewParamsToolChoiceUnion{
-		OfToolChoiceMode: openaioption.NewOpt(openairesponses.ToolChoiceOptionsAuto),
+		OfToolChoiceMode: openaiparam.NewOpt(openairesponses.ToolChoiceOptionsAuto),
 	}
 	return params, nil
 }
