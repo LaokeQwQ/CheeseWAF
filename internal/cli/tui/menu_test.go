@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 )
 
 func TestBoolStatusAndFallback(t *testing.T) {
@@ -248,7 +248,7 @@ func TestNewModelMenuAndKeyNavigation(t *testing.T) {
 
 	// Move down past end stays clamped.
 	for i := 0; i < 20; i++ {
-		next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("j")})
+		next, _ := m.Update(tea.KeyPressMsg{Code: 'j', Text: "j"})
 		m = next.(model)
 	}
 	if m.cursor != len(m.items)-1 {
@@ -256,7 +256,7 @@ func TestNewModelMenuAndKeyNavigation(t *testing.T) {
 	}
 	// Move up past start stays clamped.
 	for i := 0; i < 20; i++ {
-		next, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("k")})
+		next, _ := m.Update(tea.KeyPressMsg{Code: 'k', Text: "k"})
 		m = next.(model)
 	}
 	if m.cursor != 0 {
@@ -264,7 +264,7 @@ func TestNewModelMenuAndKeyNavigation(t *testing.T) {
 	}
 
 	// Enter on service status populates status from lines.
-	next, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	next, cmd := m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	m = next.(model)
 	if cmd != nil {
 		t.Fatal("enter on non-quit should not quit")
@@ -275,7 +275,7 @@ func TestNewModelMenuAndKeyNavigation(t *testing.T) {
 
 	// Quit via q.
 	m.cursor = 0
-	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("q")})
+	next, cmd = m.Update(tea.KeyPressMsg{Code: 'q', Text: "q"})
 	if cmd == nil {
 		t.Fatal("q should quit")
 	}
@@ -284,17 +284,45 @@ func TestNewModelMenuAndKeyNavigation(t *testing.T) {
 	// Quit via enter on Quit item.
 	m = newModel(Options{})
 	m.cursor = len(m.items) - 1
-	next, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	next, cmd = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
 	if cmd == nil {
 		t.Fatal("enter on Quit should quit")
 	}
 	_ = next
 }
 
+func TestMenuKeyPressAndRelease(t *testing.T) {
+	m := model{cursor: 1, items: make([]menuItem, 3)}
+	for _, tc := range []struct {
+		msg    tea.Msg
+		cursor int
+		quit   bool
+	}{
+		{tea.KeyPressMsg{Code: tea.KeyUp}, 0, false},
+		{tea.KeyPressMsg{Code: tea.KeyDown}, 2, false},
+		{tea.KeyPressMsg{Code: tea.KeyEsc}, 1, true},
+		{tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}, 1, true},
+		{tea.KeyReleaseMsg{Code: tea.KeyDown}, 1, false},
+		{tea.KeyReleaseMsg{Code: 'q', Text: "q"}, 1, false},
+	} {
+		next, cmd := m.Update(tc.msg)
+		if got := next.(model).cursor; got != tc.cursor {
+			t.Errorf("%T %v: cursor = %d, want %d", tc.msg, tc.msg, got, tc.cursor)
+		}
+		if (cmd != nil) != tc.quit {
+			t.Errorf("%T %v: got command = %t, want quit = %t", tc.msg, tc.msg, cmd != nil, tc.quit)
+		} else if cmd != nil {
+			if _, ok := cmd().(tea.QuitMsg); !ok {
+				t.Errorf("%T %v: expected quit command", tc.msg, tc.msg)
+			}
+		}
+	}
+}
+
 func TestViewRendersTitleAndSelection(t *testing.T) {
 	m := newModel(Options{})
 	m.cursor = 1
-	view := m.View()
+	view := m.View().Content
 	if !strings.Contains(view, "CheeseWAF TUI") {
 		t.Fatalf("view missing title:\n%s", view)
 	}

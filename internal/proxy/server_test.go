@@ -24,7 +24,7 @@ import (
 	"github.com/LaokeQwQ/CheeseWAF/internal/protection/ip"
 	"github.com/LaokeQwQ/CheeseWAF/internal/protection/tamper"
 	"github.com/LaokeQwQ/CheeseWAF/internal/storage"
-	"nhooyr.io/websocket"
+	"github.com/coder/websocket"
 )
 
 type pipelineErrorStub struct {

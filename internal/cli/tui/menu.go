@@ -7,8 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/config"
 )
@@ -45,7 +45,7 @@ func (m model) Init() tea.Cmd { return nil }
 
 func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		switch msg.String() {
 		case "ctrl+c", "q", "esc":
 			return m, tea.Quit
@@ -67,7 +67,7 @@ func (m model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m model) View() string {
+func (m model) View() tea.View {
 	title := lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("86")).Render("CheeseWAF TUI")
 	help := lipgloss.NewStyle().Foreground(lipgloss.Color("244"))
 	active := lipgloss.NewStyle().Foreground(lipgloss.Color("86")).Bold(true)
@@ -83,7 +83,7 @@ func (m model) View() string {
 		b.WriteString(prefix + line + "\n")
 	}
 	b.WriteString("\n" + help.Render(m.status) + "\n")
-	return b.String()
+	return tea.NewView(b.String())
 }
 
 type snapshot struct {

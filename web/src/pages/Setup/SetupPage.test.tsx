@@ -335,9 +335,8 @@ describe('SetupPage', () => {
     render(<SetupPage />);
     await waitFor(() => expect(useAppStore.getState().language).toBe('zh-CN'));
 
-    const englishCard = (await screen.findByText('setup.languageEn')).closest('.setup-card-radio');
-    expect(englishCard).toBeTruthy();
-    fireEvent.click(englishCard!);
+    const englishCard = await screen.findByRole('radio', { name: /setup.languageEn/ });
+    fireEvent.click(englishCard);
     await waitFor(() => expect(useAppStore.getState().language).toBe('en-US'));
   });
 
@@ -346,10 +345,9 @@ describe('SetupPage', () => {
     render(<SetupPage />);
     await waitFor(() => expect(useAppStore.getState().language).toBe('zh-CN'));
 
-    const englishCard = screen.getByText('setup.languageEn').closest('.setup-card-radio');
-    expect(englishCard?.getAttribute('role')).toBe('radio');
-    expect(englishCard?.getAttribute('tabindex')).toBe('0');
-    fireEvent.keyDown(englishCard!, { key: 'Enter' });
+    const englishCard = await screen.findByRole('radio', { name: /setup.languageEn/ });
+    expect(englishCard.tabIndex).toBe(0);
+    fireEvent.keyDown(englishCard, { key: 'Enter' });
     await waitFor(() => expect(useAppStore.getState().language).toBe('en-US'));
   });
 

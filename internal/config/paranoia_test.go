@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 func TestEffectiveParanoiaLevel(t *testing.T) {
@@ -43,6 +43,13 @@ func TestWAFConfigYAMLOmitsParanoiaLevelAsDefault(t *testing.T) {
 	}
 	if explicitZero.ParanoiaLevel != 0 {
 		t.Fatalf("explicit 0 must stay record-only, got %d", explicitZero.ParanoiaLevel)
+	}
+	var merged WAFConfig
+	if err := yaml.Unmarshal([]byte("<<: {paranoia_level: 0}\n"), &merged); err != nil {
+		t.Fatal(err)
+	}
+	if merged.ParanoiaLevel != 0 {
+		t.Fatalf("merged 0 must stay record-only, got %d", merged.ParanoiaLevel)
 	}
 	raw, err := yaml.Marshal(WAFConfig{Enabled: true, Mode: "block", ParanoiaLevel: 0})
 	if err != nil {
