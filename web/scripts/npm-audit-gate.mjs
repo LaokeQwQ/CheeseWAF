@@ -6,8 +6,9 @@
  *  - why the risk is accepted for CheeseWAF today
  *  - the follow-up that removes the allowlist entry
  *
- * Currently empty: GHSA-qwww-vcr4-c8h2 was resolved by migrating from
- * react-router-dom 7.x to react-router 8.5+ on React 19.
+ * SPA (Vite + React 19 + pure shadcn/Radix) does not use React Router RSC / SSR
+ * single-fetch action pipelines. GHSA-qwww-vcr4-c8h2 was resolved by migrating
+ * to React >=19.2.7 and react-router >=8.3.0 (dropping react-router-dom).
  */
 import { execFileSync } from "node:child_process";
 
