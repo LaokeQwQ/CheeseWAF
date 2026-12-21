@@ -312,9 +312,7 @@ jobs:
         run: npm ci --ignore-scripts
       - name: Audit web dependencies
         working-directory: web
-        # Gate with documented allowlist (see web/scripts/npm-audit-gate.mjs).
-        # Do not use bare `npm audit --audit-level=high` until React 19 + RR 8.3
-        # lands; gated via npm-audit-gate allowlist until React 19 + RR 8.3 lands.
+        # Fail on high/critical findings or an unusable report, including dev dependencies.
         run: node scripts/npm-audit-gate.mjs
 
   security-corpus:

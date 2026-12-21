@@ -10,10 +10,10 @@ import (
 	"sort"
 	"strings"
 
-	openaisdk "github.com/openai/openai-go"
-	openaioption "github.com/openai/openai-go/packages/param"
-	openairesponses "github.com/openai/openai-go/responses"
-	openaishared "github.com/openai/openai-go/shared"
+	openaisdk "github.com/openai/openai-go/v4"
+	openaiparam "github.com/openai/openai-go/v4/packages/param"
+	openairesponses "github.com/openai/openai-go/v4/responses"
+	openaishared "github.com/openai/openai-go/v4/shared"
 )
 
 type openAIProtocol uint8
@@ -175,9 +175,9 @@ func (c *Client) openAIResponseParams(messages []Message) openairesponses.Respon
 		Input: openairesponses.ResponseNewParamsInputUnion{
 			OfInputItemList: input,
 		},
-		MaxOutputTokens: openaioption.NewOpt(int64(c.maxTokens)),
+		MaxOutputTokens: openaiparam.NewOpt(int64(c.maxTokens)),
 		Model:           openaishared.ResponsesModel(c.model),
-		Store:           openaioption.NewOpt(false),
+		Store:           openaiparam.NewOpt(false),
 	}
 	if effort := normalizeReasoningEffort(c.reasoningEffort); effort != "" {
 		params.Reasoning = openaishared.ReasoningParam{
@@ -225,10 +225,10 @@ func openAIResponseToolParams(tools []map[string]any) ([]openairesponses.ToolUni
 		function := &openairesponses.FunctionToolParam{
 			Name:       name,
 			Parameters: parameters,
-			Strict:     openaioption.NewOpt(strict),
+			Strict:     openaiparam.NewOpt(strict),
 		}
 		if description, _ := definition["description"].(string); strings.TrimSpace(description) != "" {
-			function.Description = openaioption.NewOpt(description)
+			function.Description = openaiparam.NewOpt(description)
 		}
 		converted = append(converted, openairesponses.ToolUnionParam{OfFunction: function})
 	}
@@ -243,7 +243,7 @@ func (c *Client) openAIResponseToolParams(messages []Message, tools []map[string
 	}
 	params.Tools = converted
 	params.ToolChoice = openairesponses.ResponseNewParamsToolChoiceUnion{
-		OfToolChoiceMode: openaioption.NewOpt(openairesponses.ToolChoiceOptionsAuto),
+		OfToolChoiceMode: openaiparam.NewOpt(openairesponses.ToolChoiceOptionsAuto),
 	}
 	return params, nil
 }
@@ -344,14 +344,18 @@ func openAIResponsePlan(response *openairesponses.Response, provider, model stri
 	plan.TotalTokens = result.Usage.TotalTokens
 	requests := make([]AssistantToolRequest, 0)
 	for _, item := range response.Output {
-		if item.Type != "function_call" || strings.TrimSpace(item.Name) == "" {
+		if item.Type != "function_call" {
 			continue
 		}
-		args, err := decodeOpenAIToolArguments(item.Name, item.Arguments)
+		fnCall := item.AsFunctionCall()
+		if strings.TrimSpace(fnCall.Name) == "" {
+			continue
+		}
+		args, err := decodeOpenAIToolArguments(fnCall.Name, fnCall.Arguments)
 		if err != nil {
 			return plan, err
 		}
-		requests = append(requests, AssistantToolRequest{Name: item.Name, Args: args})
+		requests = append(requests, AssistantToolRequest{Name: fnCall.Name, Args: args})
 	}
 	if len(requests) > 0 {
 		plan.ToolRequests = requests
@@ -593,12 +597,13 @@ func (a *openAIResponseStreamAssembler) acceptOutputItem(index int64, itemID str
 	if item.Type != "function_call" {
 		return
 	}
-	call := a.toolCall(index, firstNonEmpty(item.ID, itemID))
-	if strings.TrimSpace(item.Name) != "" {
-		call.name = item.Name
+	fnCall := item.AsFunctionCall()
+	call := a.toolCall(index, firstNonEmpty(fnCall.ID, itemID))
+	if strings.TrimSpace(fnCall.Name) != "" {
+		call.name = fnCall.Name
 	}
-	if item.Arguments != "" {
-		call.finalArguments = item.Arguments
+	if fnCall.Arguments != "" {
+		call.finalArguments = fnCall.Arguments
 	}
 }
 

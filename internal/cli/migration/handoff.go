@@ -14,7 +14,7 @@ import (
 	"github.com/LaokeQwQ/CheeseWAF/internal/approval"
 	"github.com/LaokeQwQ/CheeseWAF/internal/config"
 	"github.com/LaokeQwQ/CheeseWAF/internal/storage"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 const (
