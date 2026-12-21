@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router';
@@ -194,14 +194,13 @@ const STATUS_STYLES: Record<CheckStatus, string> = {
  *
  * Backend facts a future maintainer needs (verified against the Go code, which
  * the wizard is not allowed to change):
- * - `setupDraftPatch` stores only non-secret checklist fields. Connection
- *   passwords and composed DSNs stay in this browser tab and only travel to
- *   the one-shot test endpoint.
+ * - `setupDraftPatch` stores only non-secret checklist fields. Only the
+ *   one-shot PostgreSQL test receives the password; the server builds the DSN.
  * - `dto.SetupRequest` only carries the administrator credentials, so the
  *   integrations step remains a checklist and does not claim to activate the
  *   runtime sinks during first install.
  * - Defaults below mirror configs/cheesewaf.yaml: postgresql.enabled=false,
- *   table=cheesewaf_logs (the wizard composes a DSN from separate fields);
+ *   table=cheesewaf_logs;
  *   monitor.prometheus.path=/metrics, public=false;
  *   storage.victorialogs.enabled=false, endpoint="".
  */
@@ -239,23 +238,6 @@ const DEFAULT_INTEGRATIONS: IntegrationsState = {
 
 const HTTP_ENDPOINT_RE = /^https?:\/\//i;
 
-type ConnectionTestStatus = 'idle' | 'testing' | 'success' | 'error';
-
-type ConnectionTestState = {
-  postgres: ConnectionTestStatus;
-  victoria: ConnectionTestStatus;
-};
-
-function buildPostgresDSN(state: IntegrationsState): string {
-  const username = encodeURIComponent(state.postgresUsername.trim());
-  const password = encodeURIComponent(state.postgresPassword);
-  const database = encodeURIComponent(state.postgresDatabase.trim());
-  const rawHost = state.postgresHost.trim();
-  const host = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
-  const sslmode = state.postgresSSL ? 'require' : 'disable';
-  return `postgresql://${username}:${password}@${host}:${state.postgresPort.trim()}/${database}?sslmode=${sslmode}`;
-}
-
 /** Keep connection secrets and composed DSNs out of the setup draft API. */
 function integrationsDraftPayload(state: IntegrationsState) {
   return {
@@ -270,28 +252,131 @@ function integrationsDraftPayload(state: IntegrationsState) {
   };
 }
 
-/** Returns a resolved message when an enabled integration is filled in wrong. */
+function validatePostgres(state: IntegrationsState, t: TFunction): string | null {
+  const port = state.postgresPort.trim();
+  if (!state.postgresUsername.trim() || !state.postgresHost.trim() || !port || !state.postgresDatabase.trim()) {
+    return t('setup.integrationsPostgresFieldsRequired');
+  }
+  if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) {
+    return t('setup.integrationsPostgresPortInvalid');
+  }
+  return null;
+}
+
+function validateVictoria(endpoint: string, t: TFunction): string | null {
+  if (!endpoint) return t('setup.integrationsEndpointRequired');
+  if (!HTTP_ENDPOINT_RE.test(endpoint)) return t('setup.integrationsEndpointInvalid');
+  return null;
+}
+
 function validateIntegrations(state: IntegrationsState, t: TFunction): string | null {
   if (state.postgresEnabled) {
-    if (!state.postgresUsername.trim() || !state.postgresHost.trim() || !state.postgresPort.trim() || !state.postgresDatabase.trim()) {
-      return t('setup.integrationsPostgresFieldsRequired');
-    }
-    const port = Number(state.postgresPort.trim());
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      return t('setup.integrationsPostgresPortInvalid');
-    }
+    const message = validatePostgres(state, t);
+    if (message) return message;
   }
   if (state.prometheusEnabled) {
     const path = state.prometheusPath.trim();
     if (!path) return t('setup.integrationsPathRequired');
     if (!path.startsWith('/')) return t('setup.integrationsPathInvalid');
   }
-  if (state.victoriaEnabled) {
-    const endpoint = state.victoriaEndpoint.trim();
-    if (!endpoint) return t('setup.integrationsEndpointRequired');
-    if (!HTTP_ENDPOINT_RE.test(endpoint)) return t('setup.integrationsEndpointInvalid');
+  return state.victoriaEnabled ? validateVictoria(state.victoriaEndpoint.trim(), t) : null;
+}
+
+type ConnectionResult = 'idle' | 'testing' | 'success' | { error: string };
+
+function useIntegrationErrorToast(message: string) {
+  useEffect(() => {
+    if (!message) return;
+    const id = toast.error(message);
+    return () => { toast.dismiss(id); };
+  }, [message]);
+}
+
+type ConnectionTestProps = {
+  service: 'postgres' | 'victoria';
+  state: IntegrationsState;
+  onValidationError: (message: string) => void;
+};
+
+function ConnectionTest({ service, state, onValidationError }: ConnectionTestProps) {
+  const { t } = useTranslation();
+  const [result, setResult] = useState<ConnectionResult>('idle');
+  const pending = useRef<AbortController | null>(null);
+  const pg = service === 'postgres' ? state : null;
+  const endpoint = service === 'victoria' ? state.victoriaEndpoint.trim() : '';
+
+  // A disabled card or a step change unmounts this control. Only edits to
+  // fields actually sent by this card invalidate its in-flight or last result.
+  useLayoutEffect(() => {
+    setResult('idle');
+    return () => {
+      pending.current?.abort();
+      pending.current = null;
+    };
+  }, [
+    pg?.postgresUsername, pg?.postgresPassword, pg?.postgresHost, pg?.postgresPort,
+    pg?.postgresDatabase, pg?.postgresSSL, endpoint,
+  ]);
+
+  useIntegrationErrorToast(typeof result === 'object' ? result.error : '');
+
+  async function testConnection() {
+    if (pending.current) return;
+    const message = pg ? validatePostgres(pg, t) : validateVictoria(endpoint, t);
+    if (message) {
+      onValidationError(message);
+      return;
+    }
+
+    const controller = new AbortController();
+    pending.current = controller;
+    setResult('testing');
+    const payload = pg ? {
+      username: pg.postgresUsername,
+      password: pg.postgresPassword,
+      host: pg.postgresHost,
+      port: pg.postgresPort,
+      database: pg.postgresDatabase,
+      ssl: pg.postgresSSL,
+    } : { endpoint };
+    try {
+      const path = pg ? '/setup/integrations/postgres/test' : '/setup/integrations/victoria/test';
+      const data = await unwrapAPIResponse<{ connected: boolean }>(
+        apiClient.post(path, payload, { signal: controller.signal }),
+      );
+      if (controller.signal.aborted) return;
+      setResult(data?.connected === true ? 'success' : { error: t('setup.integrationsTestFailed') });
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      setResult({ error: err instanceof Error && err.message ? err.message : t('setup.integrationsTestFailed') });
+    } finally {
+      if (pending.current === controller) pending.current = null;
+    }
   }
-  return null;
+
+  return (
+    <div className="setup-integration-actions">
+      <Button
+        type="button"
+        className="setup-btn-secondary setup-integration-test"
+        variant="outline"
+        disabled={result === 'testing'}
+        onClick={testConnection}
+      >
+        {result === 'testing' ? t('setup.integrationsTesting') : t('setup.integrationsTestConnection')}
+      </Button>
+      {result === 'success' ? (
+        <span className="setup-connection-status is-success" role="status">
+          <CheckCircle2 size={15} />{t('setup.integrationsConnectedTestOnly')}
+        </span>
+      ) : null}
+      {typeof result === 'object' ? (
+        <span className="setup-connection-status is-error" role="alert">
+          <AlertTriangle size={15} />{result.error}
+        </span>
+      ) : null}
+    </div>
+  );
 }
 
 type TouchedFields = { username: boolean; password: boolean; confirm: boolean };
@@ -435,9 +520,9 @@ export default function SetupPage() {
   const [accountError, setAccountError] = useState('');
   const [integrations, setIntegrations] = useState<IntegrationsState>(DEFAULT_INTEGRATIONS);
   const [integrationsError, setIntegrationsError] = useState('');
+  useIntegrationErrorToast(integrationsError);
   const [expandedIntegration, setExpandedIntegration] = useState<string | null>(null);
   const [showPostgresPassword, setShowPostgresPassword] = useState(false);
-  const [connectionTests, setConnectionTests] = useState<ConnectionTestState>({ postgres: 'idle', victoria: 'idle' });
   // Keep the wizard and token gate hidden until the one-time token has been
   // captured and the server has accepted it. Rendering either surface before
   // that handshake caused a valid URL to briefly show the token-missing state,
@@ -573,7 +658,6 @@ export default function SetupPage() {
   // Clear stale integration errors as soon as the operator edits any value.
   useEffect(() => {
     setIntegrationsError('');
-    setConnectionTests({ postgres: 'idle', victoria: 'idle' });
   }, [integrations]);
 
   async function persistDraft(patch: Record<string, unknown>) {
@@ -631,64 +715,11 @@ export default function SetupPage() {
     const message = validateIntegrations(integrations, t);
     if (message) {
       setIntegrationsError(message);
-      toast.error(message);
       return;
     }
     setIntegrationsError('');
     await persistDraft({ integrations: integrationsDraftPayload(integrations) });
     goToStep(STEP_REVIEW);
-  }
-
-  async function testPostgresConnection() {
-    const message = validateIntegrations({ ...integrations, postgresEnabled: true }, t);
-    if (message) {
-      setIntegrationsError(message);
-      toast.error(message);
-      return;
-    }
-    setConnectionTests((prev) => ({ ...prev, postgres: 'testing' }));
-    try {
-      await unwrapAPIResponse(apiClient.post('/setup/integrations/postgres/test', {
-        username: integrations.postgresUsername,
-        password: integrations.postgresPassword,
-        host: integrations.postgresHost,
-        port: integrations.postgresPort,
-        database: integrations.postgresDatabase,
-        ssl: integrations.postgresSSL,
-      }));
-      setConnectionTests((prev) => ({ ...prev, postgres: 'success' }));
-    } catch (err) {
-      setConnectionTests((prev) => ({ ...prev, postgres: 'error' }));
-      const message = err instanceof Error ? err.message : t('setup.integrationsTestFailed');
-      setIntegrationsError(message);
-      toast.error(message);
-    }
-  }
-
-  async function testVictoriaConnection() {
-    const endpoint = integrations.victoriaEndpoint.trim();
-    if (!endpoint) {
-      const message = t('setup.integrationsEndpointRequired');
-      setIntegrationsError(message);
-      toast.error(message);
-      return;
-    }
-    if (!HTTP_ENDPOINT_RE.test(endpoint)) {
-      const message = t('setup.integrationsEndpointInvalid');
-      setIntegrationsError(message);
-      toast.error(message);
-      return;
-    }
-    setConnectionTests((prev) => ({ ...prev, victoria: 'testing' }));
-    try {
-      await unwrapAPIResponse(apiClient.post('/setup/integrations/victoria/test', { endpoint }));
-      setConnectionTests((prev) => ({ ...prev, victoria: 'success' }));
-    } catch (err) {
-      setConnectionTests((prev) => ({ ...prev, victoria: 'error' }));
-      const message = err instanceof Error ? err.message : t('setup.integrationsTestFailed');
-      setIntegrationsError(message);
-      toast.error(message);
-    }
   }
 
   /** Skipping only turns the toggles off; typed values survive a later revisit. */
@@ -879,10 +910,7 @@ export default function SetupPage() {
             className="setup-integration-summary"
             aria-controls={`setup-integration-panel-${id}`}
             aria-expanded={enabled && expanded}
-            onClick={() => {
-              if (!enabled) onToggle(true);
-              onExpand();
-            }}
+            onClick={enabled ? onExpand : () => onToggle(true)}
           >
             <span className="mt-0.5 text-muted-foreground" aria-hidden="true">{icon}</span>
             <span className="min-w-0 text-left">
@@ -897,10 +925,7 @@ export default function SetupPage() {
               aria-controls={`setup-integration-panel-${id}`}
               aria-expanded={enabled && expanded}
               aria-label={`${title} · ${expanded ? t('setup.integrationsCollapse') : t('setup.integrationsExpand')}`}
-              onClick={() => {
-                if (!enabled) onToggle(true);
-                onExpand();
-              }}
+              onClick={enabled ? onExpand : () => onToggle(true)}
             >
               <span className={`setup-integration-chevron${expanded ? ' is-open' : ''}`} aria-hidden="true">
                 <ChevronDown size={17} />
@@ -1497,19 +1522,7 @@ export default function SetupPage() {
                     {t('setup.integrationsPostgresSSL')}
                   </Label>
                 </div>
-                <div className="setup-integration-actions">
-                  <Button
-                    type="button"
-                    className="setup-btn-secondary setup-integration-test"
-                    variant="outline"
-                    disabled={connectionTests.postgres === 'testing'}
-                    onClick={testPostgresConnection}
-                  >
-                    {connectionTests.postgres === 'testing' ? t('setup.integrationsTesting') : t('setup.integrationsTestConnection')}
-                  </Button>
-                  {connectionTests.postgres === 'success' ? <span className="setup-connection-status is-success" role="status"><CheckCircle2 size={15} />{t('setup.integrationsConnectedTestOnly')}</span> : null}
-                  {connectionTests.postgres === 'error' ? <span className="setup-connection-status is-error" role="status"><AlertTriangle size={15} />{t('setup.integrationsTestFailed')}</span> : null}
-                </div>
+                <ConnectionTest service="postgres" state={integrations} onValidationError={setIntegrationsError} />
               </>,
             )}
 
@@ -1578,19 +1591,7 @@ export default function SetupPage() {
                     onChange={(event) => setIntegrations((prev) => ({ ...prev, victoriaEndpoint: event.target.value }))}
                   />
                 </div>
-                <div className="setup-integration-actions">
-                  <Button
-                    type="button"
-                    className="setup-btn-secondary setup-integration-test"
-                    variant="outline"
-                    disabled={connectionTests.victoria === 'testing'}
-                    onClick={testVictoriaConnection}
-                  >
-                    {connectionTests.victoria === 'testing' ? t('setup.integrationsTesting') : t('setup.integrationsTestConnection')}
-                  </Button>
-                  {connectionTests.victoria === 'success' ? <span className="setup-connection-status is-success" role="status"><CheckCircle2 size={15} />{t('setup.integrationsConnectedTestOnly')}</span> : null}
-                  {connectionTests.victoria === 'error' ? <span className="setup-connection-status is-error" role="status"><AlertTriangle size={15} />{t('setup.integrationsTestFailed')}</span> : null}
-                </div>
+                <ConnectionTest service="victoria" state={integrations} onValidationError={setIntegrationsError} />
               </>,
             )}
 

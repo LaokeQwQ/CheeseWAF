@@ -48,7 +48,7 @@ vi.mock('../../api/client', async (importOriginal) => {
 
 import SetupPage from './SetupPage';
 import { useAppStore } from '../../stores';
-import { APIRequestError, resetSetupTokenForTest } from '../../api/client';
+import { APIRequestError, apiClient, resetSetupTokenForTest } from '../../api/client';
 
 const NAV_LANGUAGE = 'en-US';
 
@@ -80,6 +80,23 @@ function clickNext() {
   fireEvent.click(button);
 }
 
+function clickConnectionTest() {
+  fireEvent.click(screen.getByRole('button', { name: 'setup.integrationsTestConnection' }));
+}
+
+// Settle independently of the transport so even a response racing cancellation is exercised.
+function startPendingTest() {
+  let succeed!: () => void;
+  let fail!: (error: Error) => void;
+  apiMocks.unwrapAPIResponse.mockReturnValueOnce(new Promise((resolve, reject) => {
+    succeed = () => resolve({ connected: true });
+    fail = reject;
+  }));
+  clickConnectionTest();
+  const signal = vi.mocked(apiClient.post).mock.lastCall?.[2]?.signal;
+  return { signal, succeed, fail };
+}
+
 function passwordInputs() {
   return screen.getAllByPlaceholderText('********') as HTMLInputElement[];
 }
@@ -94,7 +111,7 @@ beforeEach(() => {
   // has to fall back to `navigator.language` on its own.
   useAppStore.setState({ language: 'en-US', theme: 'system' });
   useAppStore.persist.clearStorage();
-  apiMocks.unwrapAPIResponse.mockResolvedValue(probePayload());
+  apiMocks.unwrapAPIResponse.mockReset().mockResolvedValue(probePayload());
 });
 
 afterEach(() => {
@@ -698,30 +715,140 @@ describe('SetupPage', () => {
 
     clickNext();
     await waitFor(() => expect(toastMocks.error).toHaveBeenCalledWith('setup.integrationsPostgresFieldsRequired'));
-    expect(screen.getByText('setup.integrationsPostgresFieldsRequired')).toBeTruthy();
+    clickConnectionTest();
+    expect(screen.getByRole('alert').textContent).toBe('setup.integrationsPostgresFieldsRequired');
+    expect(toastMocks.error).toHaveBeenCalledTimes(1);
     expect(screen.queryByText('setup.summaryTitle')).toBeNull();
 
     fireEvent.change(screen.getByLabelText('setup.integrationsPostgresUsername'), { target: { value: 'cheesewaf' } });
-    fireEvent.change(screen.getByLabelText('setup.integrationsPostgresPort'), { target: { value: '99999' } });
+    const port = screen.getByLabelText('setup.integrationsPostgresPort');
+    fireEvent.change(port, { target: { value: '99999' } });
     clickNext();
     await waitFor(() => expect(toastMocks.error).toHaveBeenCalledWith('setup.integrationsPostgresPortInvalid'));
+
+    fireEvent.change(port, { target: { value: '1e3' } });
+    vi.mocked(apiClient.post).mockClear();
+    clickConnectionTest();
+    expect(apiClient.post).not.toHaveBeenCalled();
+    clickNext();
+    expect(screen.getByRole('alert').textContent).toBe('setup.integrationsPostgresPortInvalid');
   });
 
-  it('tests PostgreSQL and VictoriaLogs without leaving the integration step', async () => {
+  it('tests only the selected service but validates all enabled services before continuing', async () => {
+    await advanceToIntegrationsStep();
+    fireEvent.click(screen.getByTestId('setup-integration-victoria-toggle'));
+    fireEvent.click(screen.getByText('setup.integrationsPostgresTitle'));
+    fireEvent.change(screen.getByLabelText('setup.integrationsPostgresUsername'), { target: { value: 'cheesewaf' } });
+    fireEvent.change(screen.getByLabelText('setup.integrationsPostgresPassword'), { target: { value: ' test value ' } });
+
+    apiMocks.unwrapAPIResponse.mockResolvedValueOnce({ connected: true });
+    clickConnectionTest();
+    expect(await screen.findByText('setup.integrationsConnectedTestOnly')).toBeTruthy();
+    expect(apiClient.post).toHaveBeenLastCalledWith('/setup/integrations/postgres/test', {
+      username: 'cheesewaf', password: ' test value ', host: '127.0.0.1', port: '5432',
+      database: 'cheesewaf', ssl: false,
+    }, expect.objectContaining({ signal: expect.anything() }));
+    clickNext();
+    expect(screen.getByRole('alert').textContent).toBe('setup.integrationsEndpointRequired');
+    expect(screen.queryByText('setup.summaryTitle')).toBeNull();
+
+    fireEvent.click(screen.getByText('setup.integrationsVictoriaTitle'));
+    fireEvent.change(screen.getByLabelText('setup.integrationsVictoriaEndpoint'), {
+      target: { value: ' http://127.0.0.1:9428/insert/jsonline ' },
+    });
+    apiMocks.unwrapAPIResponse.mockResolvedValueOnce({ connected: true, status_code: 405 });
+    clickConnectionTest();
+    const victoria = within(screen.getByTestId('setup-integration-victoria'));
+    expect(await victoria.findByText('setup.integrationsConnectedTestOnly')).toBeTruthy();
+    expect(apiClient.post).toHaveBeenLastCalledWith('/setup/integrations/victoria/test',
+      { endpoint: 'http://127.0.0.1:9428/insert/jsonline' }, expect.objectContaining({ signal: expect.anything() }));
+    fireEvent.click(screen.getByText('setup.integrationsPostgresTitle'));
+    expect(screen.getByRole('status').textContent).toBe('setup.integrationsConnectedTestOnly');
+
+    clickNext();
+    expect(await screen.findByText('setup.summaryTitle')).toBeTruthy();
+    expect(apiClient.patch).toHaveBeenLastCalledWith('/setup/draft', {
+      integrations: expect.objectContaining({ postgresEnabled: true, postgresDsn: '', victoriaEnabled: true }),
+    });
+    expect(JSON.stringify(vi.mocked(apiClient.patch).mock.calls)).not.toContain('test value');
+  });
+
+  it('ignores a late PostgreSQL success after a password edit and clears errors on retry', async () => {
     await advanceToIntegrationsStep();
     fireEvent.click(screen.getByTestId('setup-integration-postgres-toggle'));
     fireEvent.change(screen.getByLabelText('setup.integrationsPostgresUsername'), { target: { value: 'cheesewaf' } });
-    fireEvent.click(screen.getByRole('button', { name: 'setup.integrationsTestConnection' }));
-    expect(await screen.findByText('setup.integrationsConnectedTestOnly')).toBeTruthy();
-    expect(screen.queryByText('setup.summaryTitle')).toBeNull();
+    const first = startPendingTest();
+    fireEvent.change(screen.getByLabelText('setup.integrationsPostgresTable'), { target: { value: 'logs' } });
+    expect(screen.getByRole('button', { name: 'setup.integrationsTesting' }).hasAttribute('disabled')).toBe(true);
+    fireEvent.change(screen.getByLabelText('setup.integrationsPostgresPassword'), { target: { value: 'changed' } });
+    expect(first.signal?.aborted).toBe(true);
 
+    toastMocks.error.mockReturnValueOnce('postgres-error');
+    apiMocks.unwrapAPIResponse.mockRejectedValueOnce(new Error('database unavailable'));
+    clickConnectionTest();
+    expect(await screen.findByText('database unavailable')).toBeTruthy();
+    await act(async () => first.succeed());
+    expect(screen.queryByText('setup.integrationsConnectedTestOnly')).toBeNull();
+    expect(toastMocks.error).toHaveBeenCalledTimes(1);
+
+    const retry = startPendingTest();
+    expect(screen.queryByText('database unavailable')).toBeNull();
+    expect(toastMocks.dismiss).toHaveBeenCalledWith('postgres-error');
+    await act(async () => retry.succeed());
+    expect(screen.getByText('setup.integrationsConnectedTestOnly')).toBeTruthy();
+  });
+
+  it('keeps concurrent checks independent and discards late failures after editing or disabling', async () => {
+    await advanceToIntegrationsStep();
+    fireEvent.click(screen.getByTestId('setup-integration-postgres-toggle'));
+    fireEvent.change(screen.getByLabelText('setup.integrationsPostgresUsername'), { target: { value: 'cheesewaf' } });
+    const postgres = startPendingTest();
+    const toggle = screen.getByTestId('setup-integration-victoria-toggle');
+    fireEvent.click(toggle);
+    const endpoint = screen.getByLabelText('setup.integrationsVictoriaEndpoint');
+    fireEvent.change(endpoint, { target: { value: 'http://logs.test/first' } });
+    const first = startPendingTest();
+    fireEvent.change(endpoint, { target: { value: 'http://logs.test/second' } });
+    const second = startPendingTest();
+    await act(async () => first.fail(new Error('old endpoint')));
+    expect(first.signal?.aborted).toBe(true);
+    expect(second.signal?.aborted).toBe(false);
+    expect(postgres.signal?.aborted).toBe(false);
+    fireEvent.click(toggle);
+    expect(second.signal?.aborted).toBe(true);
+    await act(async () => second.fail(new Error('disabled endpoint')));
+    await act(async () => postgres.succeed());
+    fireEvent.click(screen.getByText('setup.integrationsPostgresTitle'));
+    expect(screen.getByRole('status').textContent).toBe('setup.integrationsConnectedTestOnly');
+    expect(toastMocks.error).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('cancels checks when leaving the step or unmounting and never reports stale errors', async () => {
+    await advanceToIntegrationsStep();
     fireEvent.click(screen.getByTestId('setup-integration-victoria-toggle'));
-    const victoriaEndpoint = await screen.findByLabelText('setup.integrationsVictoriaEndpoint');
-    fireEvent.change(victoriaEndpoint, {
-      target: { value: 'http://127.0.0.1:9428/insert/jsonline' },
-    });
-    fireEvent.click(screen.getByRole('button', { name: 'setup.integrationsTestConnection' }));
-    expect(await screen.findByText('setup.integrationsConnectedTestOnly')).toBeTruthy();
+    fireEvent.change(screen.getByLabelText('setup.integrationsVictoriaEndpoint'), { target: { value: 'http://logs.test' } });
+    const first = startPendingTest();
+    clickNext();
+    expect(await screen.findByText('setup.summaryTitle')).toBeTruthy();
+    expect(first.signal?.aborted).toBe(true);
+    await act(async () => first.fail(new Error('already left')));
+    fireEvent.click(screen.getByRole('button', { name: 'common.back' }));
+    const second = startPendingTest();
+    cleanup();
+    expect(second.signal?.aborted).toBe(true);
+    await act(async () => second.fail(new Error('unmounted')));
+    expect(toastMocks.error).not.toHaveBeenCalled();
+  });
+
+  it('requires an explicit connected response for a successful test', async () => {
+    await advanceToIntegrationsStep();
+    fireEvent.click(screen.getByTestId('setup-integration-victoria-toggle'));
+    fireEvent.change(screen.getByLabelText('setup.integrationsVictoriaEndpoint'), { target: { value: 'http://logs.test' } });
+    apiMocks.unwrapAPIResponse.mockResolvedValueOnce({ connected: false });
+    clickConnectionTest();
+    await waitFor(() => expect(toastMocks.error).toHaveBeenCalledWith('setup.integrationsTestFailed'));
+    expect(screen.queryByText('setup.integrationsConnectedTestOnly')).toBeNull();
   });
 
   it('rejects a VictoriaLogs endpoint that is not an http URL', async () => {
