@@ -1,7 +1,10 @@
 import { existsSync, lstatSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 
-const FORBIDDEN_SEGMENTS = new Set(['.git', 'coverage', 'node_modules', 'public', 'scripts', 'src']);
+const FORBIDDEN_SEGMENTS = new Set([
+  '.git', 'coverage', 'node_modules', 'public', 'scripts', 'src',
+  'china_aux.geojson.gz', // Only the generated administrative index belongs in the UI.
+]);
 
 function validateRelativePath(relativePath) {
   const segments = relativePath.split(path.sep).filter(Boolean).map((segment) => segment.toLowerCase());
