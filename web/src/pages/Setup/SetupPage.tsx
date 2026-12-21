@@ -252,6 +252,13 @@ function integrationsDraftPayload(state: IntegrationsState) {
   };
 }
 
+type SetupDraft = {
+  profile?: ProfileKey;
+  username?: string;
+  integrations?: ReturnType<typeof integrationsDraftPayload>;
+  confirmed?: boolean;
+};
+
 function validatePostgres(state: IntegrationsState, t: TFunction): string | null {
   const port = state.postgresPort.trim();
   if (!state.postgresUsername.trim() || !state.postgresHost.trim() || !port || !state.postgresDatabase.trim()) {
@@ -503,6 +510,7 @@ export default function SetupPage() {
   const setTheme = useAppStore((state) => state.setTheme);
   const [step, setStep] = useState(STEP_LANGUAGE);
   const [loading, setLoading] = useState(false);
+  const pendingStep = useRef<AbortController | null>(null);
   const [errorMessage, setErrorMessage] = useState('');
   const [done, setDone] = useState(false);
   const [securityEntryPath, setSecurityEntryPath] = useState('/');
@@ -546,13 +554,17 @@ export default function SetupPage() {
     [typewriterPhrases],
   );
 
-  /** Clears stale toasts/errors before showing the next wizard step. */
+  /** Do not carry messages, confirmation or password visibility across steps. */
   const goToStep = (nextStep: number) => {
     toast.dismiss();
     setErrorMessage('');
     setAccountError('');
     setIntegrationsError('');
     setProfileWarning('');
+    setConfirmed(false);
+    setShowPassword(false);
+    setShowConfirm(false);
+    setShowPostgresPassword(false);
     setStep(nextStep);
   };
 
@@ -660,15 +672,54 @@ export default function SetupPage() {
     setIntegrationsError('');
   }, [integrations]);
 
-  async function persistDraft(patch: Record<string, unknown>) {
+  // A save can advance only the exact step and values that were validated.
+  // Returning to the same step does not make an older request current again.
+  useLayoutEffect(() => {
+    setLoading(false);
+    return () => {
+      pendingStep.current?.abort();
+      pendingStep.current = null;
+    };
+  }, [step, profile, account, integrations]);
+
+  async function saveAndAdvance(nextStep: number, patch: SetupDraft) {
+    if (pendingStep.current) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    pendingStep.current = controller;
+    setLoading(true);
+    setErrorMessage('');
     try {
-      await unwrapAPIResponse(apiClient.patch('/setup/draft', patch));
+      await unwrapAPIResponse(apiClient.patch('/setup/draft', patch, { signal }));
     } catch {
-      /* draft optional when probe failed */
+      // Drafts are optional; only cancellation should stop this transition.
+    }
+    if (signal.aborted) return;
+
+    try {
+      if (nextStep === STEP_DONE) {
+        const result = await setupAdmin(account.username, account.password, '', '', profile);
+        if (signal.aborted) return;
+        setSecurityEntryPath(typeof result.security_entry_path === 'string'
+          ? sanitizeInternalReturnPath(result.security_entry_path)
+          : '/');
+        setDone(true);
+      }
+      goToStep(nextStep);
+    } catch (err) {
+      if (signal.aborted) return;
+      const message = err instanceof Error ? err.message : t('setup.failed');
+      setErrorMessage(message);
+      toast.error(message);
+    } finally {
+      if (pendingStep.current === controller) {
+        pendingStep.current = null;
+        setLoading(false);
+      }
     }
   }
 
-  async function handleAccountSubmit(event: FormEvent<HTMLFormElement>) {
+  function handleAccountSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setAccountError('');
     setTouched({ username: true, password: true, confirm: true });
@@ -704,26 +755,23 @@ export default function SetupPage() {
       return;
     }
 
-    setAccount((prev) => ({ ...prev, username }));
-    // Keep the credential only in this browser tab until the one-shot setup
-    // request. The draft is resumable state, so it must never receive secrets.
-    await persistDraft({ username });
-    goToStep(STEP_INTEGRATIONS);
+    // Keep the credential in this tab until the one-shot setup request.
+    void saveAndAdvance(STEP_INTEGRATIONS, { username });
   }
 
-  async function handleIntegrationsNext() {
+  function handleIntegrationsNext() {
     const message = validateIntegrations(integrations, t);
     if (message) {
       setIntegrationsError(message);
       return;
     }
     setIntegrationsError('');
-    await persistDraft({ integrations: integrationsDraftPayload(integrations) });
-    goToStep(STEP_REVIEW);
+    void saveAndAdvance(STEP_REVIEW, { integrations: integrationsDraftPayload(integrations) });
   }
 
   /** Skipping only turns the toggles off; typed values survive a later revisit. */
   function handleIntegrationsSkip() {
+    setExpandedIntegration(null);
     setIntegrations((prev) => ({
       ...prev,
       postgresEnabled: false,
@@ -733,36 +781,19 @@ export default function SetupPage() {
     goToStep(STEP_REVIEW);
   }
 
-  async function handleComplete() {
+  function handleComplete() {
     if (!confirmed) {
       const message = t('setup.confirmRequired');
       setErrorMessage(message);
       toast.error(message);
       return;
     }
-    setLoading(true);
-    setErrorMessage('');
-    try {
-      await persistDraft({
-        profile,
-        username: account.username,
-        confirmed: true,
-        integrations: integrationsDraftPayload(integrations),
-      });
-      const setupResult = await setupAdmin(account.username, account.password, '', '', profile);
-      const securityEntryPath = typeof setupResult.security_entry_path === 'string'
-        ? sanitizeInternalReturnPath(setupResult.security_entry_path)
-        : '/';
-      setSecurityEntryPath(securityEntryPath);
-      setDone(true);
-      goToStep(STEP_DONE);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : t('setup.failed');
-      setErrorMessage(message);
-      toast.error(message);
-    } finally {
-      setLoading(false);
-    }
+    void saveAndAdvance(STEP_DONE, {
+      profile,
+      username: account.username,
+      confirmed: true,
+      integrations: integrationsDraftPayload(integrations),
+    });
   }
 
   const steps = [
@@ -1325,7 +1356,8 @@ export default function SetupPage() {
               <Button className="setup-btn-secondary" variant="outline" onClick={() => goToStep(STEP_ENVIRONMENT)}>{t('common.back')}</Button>
               <Button
                 className="setup-btn-primary flex-1"
-                onClick={async () => { await persistDraft({ profile }); goToStep(STEP_ACCOUNT); }}
+                loading={loading}
+                onClick={() => saveAndAdvance(STEP_ACCOUNT, { profile })}
               >
                 {t('setup.chooseProfile')}
               </Button>
@@ -1405,7 +1437,7 @@ export default function SetupPage() {
             {accountError ? <p className="form-error" role="alert">{accountError}</p> : null}
             <div className="setup-action-row mt-2">
               <Button type="button" className="setup-btn-secondary" variant="outline" onClick={() => goToStep(STEP_PROFILE)}>{t('common.back')}</Button>
-              <Button type="submit" className="setup-btn-primary flex-1">{t('common.next')}</Button>
+              <Button type="submit" className="setup-btn-primary flex-1" loading={loading}>{t('common.next')}</Button>
             </div>
           </form>
         )}
@@ -1422,6 +1454,7 @@ export default function SetupPage() {
               <Database size={16} />,
               integrations.postgresEnabled,
               (value) => {
+                setShowPostgresPassword(false);
                 setIntegrations((prev) => ({ ...prev, postgresEnabled: value }));
                 if (value) setExpandedIntegration('postgres');
                 else if (expandedIntegration === 'postgres') setExpandedIntegration(null);
@@ -1600,7 +1633,7 @@ export default function SetupPage() {
             <div className="setup-action-row setup-action-row-three mt-3">
               <Button className="setup-btn-secondary" variant="outline" onClick={() => goToStep(STEP_ACCOUNT)}>{t('common.back')}</Button>
               <Button className="setup-btn-secondary" variant="outline" onClick={handleIntegrationsSkip}>{t('setup.integrationsSkip')}</Button>
-              <Button className="setup-btn-primary flex-1" onClick={handleIntegrationsNext}>{t('common.next')}</Button>
+              <Button className="setup-btn-primary flex-1" loading={loading} onClick={handleIntegrationsNext}>{t('common.next')}</Button>
             </div>
           </div>
         )}
@@ -1675,6 +1708,7 @@ export default function SetupPage() {
             <div className="mt-3 flex items-start gap-2">
               <Checkbox
                 id="setup-confirm"
+                disabled={loading}
                 checked={confirmed}
                 onCheckedChange={(value) => setConfirmed(value === true)}
               />
@@ -1683,7 +1717,7 @@ export default function SetupPage() {
               </Label>
             </div>
             <div className="setup-action-row mt-3">
-              <Button className="setup-btn-secondary" variant="outline" onClick={() => goToStep(STEP_INTEGRATIONS)}>{t('common.back')}</Button>
+              <Button className="setup-btn-secondary" variant="outline" disabled={loading} onClick={() => goToStep(STEP_INTEGRATIONS)}>{t('common.back')}</Button>
               <Button className="setup-btn-primary flex-1" loading={loading} disabled={!confirmed || done} onClick={handleComplete}>
                 {t('setup.complete')}
               </Button>

@@ -85,13 +85,18 @@ function clickConnectionTest() {
 }
 
 // Settle independently of the transport so even a response racing cancellation is exercised.
-function startPendingTest() {
+function deferResponse(response: object = {}) {
   let succeed!: () => void;
   let fail!: (error: Error) => void;
   apiMocks.unwrapAPIResponse.mockReturnValueOnce(new Promise((resolve, reject) => {
-    succeed = () => resolve({ connected: true });
+    succeed = () => resolve(response);
     fail = reject;
   }));
+  return { succeed, fail };
+}
+
+function startPendingTest() {
+  const { succeed, fail } = deferResponse({ connected: true });
   clickConnectionTest();
   const signal = vi.mocked(apiClient.post).mock.lastCall?.[2]?.signal;
   return { signal, succeed, fail };
@@ -103,6 +108,7 @@ function passwordInputs() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  apiMocks.setupAdmin.mockReset();
   vi.useFakeTimers({ shouldAdvanceTime: true });
   localStorage.clear();
   window.history.replaceState({}, '', '/setup#setup_token=test-setup-token');
@@ -163,13 +169,17 @@ async function advanceToAccountStep() {
   await waitFor(() => expect(screen.getByPlaceholderText('setup.usernamePlaceholder')).toBeTruthy());
 }
 
-/** … → step 4 (integrations). */
-async function advanceToIntegrationsStep(password = 'S3cure-Pass!') {
-  await advanceToAccountStep();
+function fillAccount(password: string) {
   fireEvent.change(screen.getByPlaceholderText('setup.usernamePlaceholder'), { target: { value: 'root-admin' } });
   const [passwordInput, confirmInput] = passwordInputs();
   fireEvent.change(passwordInput, { target: { value: password } });
   fireEvent.change(confirmInput, { target: { value: password } });
+}
+
+/** … → step 4 (integrations). */
+async function advanceToIntegrationsStep(password = 'S3cure-Pass!') {
+  await advanceToAccountStep();
+  fillAccount(password);
   clickNext();
   await waitFor(() => expect(screen.getByRole('button', { name: 'setup.integrationsSkip' })).toBeTruthy());
 }
@@ -189,6 +199,172 @@ async function completeSetup() {
   fireEvent.click(screen.getByRole('button', { name: 'setup.complete' }));
   await waitFor(() => expect(apiMocks.setupAdmin).toHaveBeenCalled());
 }
+
+describe('setup draft navigation', () => {
+  it('only advances for the latest profile, even when that draft fails', async () => {
+    await advanceToProfileStep();
+    const first = deferResponse();
+    clickNext();
+    fireEvent.click(screen.getByTestId('setup-profile-custom'));
+    const second = deferResponse();
+    clickNext();
+    await act(async () => first.succeed());
+    expect(screen.getByRole('button', { name: 'setup.chooseProfile' }).hasAttribute('disabled')).toBe(true);
+    expect(vi.mocked(apiClient.patch).mock.lastCall?.[1]).toEqual({ profile: 'custom' });
+
+    await act(async () => second.fail(new Error('draft unavailable')));
+    expect(screen.getByPlaceholderText('setup.usernamePlaceholder')).toBeTruthy();
+    expect(toastMocks.error).not.toHaveBeenCalled();
+  });
+
+  it('ignores repeated form submission and revalidates edits to password confirmation', async () => {
+    await advanceToAccountStep();
+    fillAccount('S3cure-Pass!');
+    const draft = deferResponse();
+    const [password, confirm] = passwordInputs();
+    vi.mocked(apiClient.patch).mockClear();
+    clickNext();
+    fireEvent.submit(password.form!);
+    expect(apiClient.patch).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(apiClient.patch).mock.lastCall?.[1]).toEqual({ username: 'root-admin' });
+
+    fireEvent.change(confirm, { target: { value: 'different' } });
+    await act(async () => draft.succeed());
+    clickNext();
+    expect(screen.getByRole('alert').textContent).toBe('setup.passwordMismatch');
+    expect(apiClient.patch).toHaveBeenCalledTimes(1);
+  });
+
+  it('stays on integrations if a field changes while saving', async () => {
+    await advanceToIntegrationsStep();
+    fireEvent.click(screen.getByTestId('setup-integration-victoria-toggle'));
+    const endpoint = screen.getByLabelText('setup.integrationsVictoriaEndpoint');
+    fireEvent.change(endpoint, { target: { value: 'https://logs.test' } });
+    const draft = deferResponse();
+    clickNext();
+    fireEvent.change(endpoint, { target: { value: '' } });
+    await act(async () => draft.succeed());
+    expect(screen.getByLabelText('setup.integrationsVictoriaEndpoint')).toBe(endpoint);
+    clickNext();
+    expect(screen.getByRole('alert').textContent).toBe('setup.integrationsEndpointRequired');
+    expect(screen.queryByText('setup.summaryTitle')).toBeNull();
+  });
+
+  it('does not undo Back when the previous save rejects', async () => {
+    await advanceToIntegrationsStep();
+    const draft = deferResponse();
+    clickNext();
+    fireEvent.click(screen.getByRole('button', { name: 'common.back' }));
+    await act(async () => draft.fail(new Error('late rejection')));
+    expect(screen.getByPlaceholderText('setup.usernamePlaceholder')).toBeTruthy();
+    expect(toastMocks.error).not.toHaveBeenCalled();
+  });
+
+  it('keeps skipped cards closed and ignores a late save after returning to the same step', async () => {
+    await advanceToIntegrationsStep();
+    fireEvent.click(screen.getByTestId('setup-integration-victoria-toggle'));
+    fireEvent.change(screen.getByLabelText('setup.integrationsVictoriaEndpoint'), { target: { value: 'http://logs.test' } });
+    const draft = deferResponse();
+    clickNext();
+    fireEvent.click(screen.getByRole('button', { name: 'setup.integrationsSkip' }));
+    expect(screen.getByText('setup.integrationsSummaryNone')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'common.back' }));
+    await act(async () => draft.succeed());
+    const card = within(screen.getByTestId('setup-integration-victoria'));
+    const expand = card.getByRole('button', { name: /setup.integrationsExpand/ });
+    expect(expand.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(expand);
+    expect(card.getByDisplayValue('http://logs.test')).toBeTruthy();
+  });
+
+  it('conceals passwords again without clearing them on a return visit', async () => {
+    await advanceToAccountStep();
+    const password = 'S3cure-Pass!';
+    fillAccount(password);
+    for (const button of screen.getAllByRole('button', { name: 'setup.showPassword' })) fireEvent.click(button);
+    clickNext();
+    const toggle = await screen.findByTestId('setup-integration-postgres-toggle');
+    fireEvent.click(toggle);
+    const pgPassword = () => screen.getByLabelText<HTMLInputElement>('setup.integrationsPostgresPassword');
+    fireEvent.change(pgPassword(), { target: { value: 'sample value' } });
+    fireEvent.click(screen.getByRole('button', { name: 'setup.showPassword' }));
+    expect(pgPassword().type).toBe('text');
+    fireEvent.click(toggle);
+    fireEvent.click(toggle);
+    expect(pgPassword().type).toBe('password');
+    fireEvent.click(screen.getByRole('button', { name: 'setup.showPassword' }));
+
+    fireEvent.click(screen.getByRole('button', { name: 'common.back' }));
+    for (const input of passwordInputs()) {
+      expect(input.type).toBe('password');
+      expect(input.value).toBe(password);
+    }
+    clickNext();
+    await screen.findByTestId('setup-integration-postgres-toggle');
+    expect(pgPassword().type).toBe('password');
+    expect(pgPassword().value).toBe('sample value');
+    expect(JSON.stringify(vi.mocked(apiClient.patch).mock.calls)).not.toContain(password);
+  });
+
+  it('requires a new confirmation after leaving review', async () => {
+    await advanceToReviewStep();
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: 'common.back' }));
+    fireEvent.click(screen.getByRole('button', { name: 'setup.integrationsSkip' }));
+    expect(screen.getByRole('checkbox').getAttribute('aria-checked')).toBe('false');
+    expect(screen.getByRole('button', { name: 'setup.complete' }).hasAttribute('disabled')).toBe(true);
+  });
+
+  it('locks review until setup finishes and allows a retry after failure', async () => {
+    await advanceToReviewStep();
+    const draft = deferResponse();
+    let failSetup!: (error: Error) => void;
+    apiMocks.setupAdmin.mockReturnValueOnce(new Promise((_, reject) => { failSetup = reject; }));
+    const confirm = screen.getByRole('checkbox');
+    const back = screen.getByRole('button', { name: 'common.back' });
+    const complete = screen.getByRole('button', { name: 'setup.complete' });
+    fireEvent.click(confirm);
+    fireEvent.click(complete);
+    expect(back.hasAttribute('disabled')).toBe(true);
+    expect(confirm.hasAttribute('disabled')).toBe(true);
+    await act(async () => draft.fail(new Error('optional draft failed')));
+    fireEvent.click(complete);
+    expect(apiMocks.setupAdmin).toHaveBeenCalledTimes(1);
+    expect(back.hasAttribute('disabled')).toBe(true);
+    expect(confirm.hasAttribute('disabled')).toBe(true);
+
+    await act(async () => failSetup(new Error('setup interrupted')));
+    expect(screen.getByRole('alert').textContent).toBe('setup interrupted');
+    expect(back.hasAttribute('disabled')).toBe(false);
+    expect(confirm.hasAttribute('disabled')).toBe(false);
+    apiMocks.setupAdmin.mockResolvedValueOnce({ setup_complete: true });
+    fireEvent.click(complete);
+    expect(await screen.findByText('setup.success')).toBeTruthy();
+    expect(apiMocks.setupAdmin).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not show a late setup error after leaving the wizard', async () => {
+    let failSetup!: (error: Error) => void;
+    apiMocks.setupAdmin.mockReturnValueOnce(new Promise((_, reject) => { failSetup = reject; }));
+    await advanceToReviewStep();
+    await completeSetup();
+    cleanup();
+    await act(async () => failSetup(new Error('late setup failure')));
+    expect(toastMocks.error).not.toHaveBeenCalled();
+  });
+
+  it('does not start setup after unmounting during the last draft', async () => {
+    await advanceToReviewStep();
+    const draft = deferResponse();
+    fireEvent.click(screen.getByRole('checkbox'));
+    fireEvent.click(screen.getByRole('button', { name: 'setup.complete' }));
+    const signal = vi.mocked(apiClient.patch).mock.lastCall?.[2]?.signal;
+    cleanup();
+    await act(async () => draft.succeed());
+    expect(apiMocks.setupAdmin).not.toHaveBeenCalled();
+    expect(signal?.aborted).toBe(true);
+  });
+});
 
 describe('SetupPage', () => {
   it('uses a setup-specific unframed brand mark', async () => {
@@ -767,7 +943,7 @@ describe('SetupPage', () => {
     expect(await screen.findByText('setup.summaryTitle')).toBeTruthy();
     expect(apiClient.patch).toHaveBeenLastCalledWith('/setup/draft', {
       integrations: expect.objectContaining({ postgresEnabled: true, postgresDsn: '', victoriaEnabled: true }),
-    });
+    }, expect.objectContaining({ signal: expect.anything() }));
     expect(JSON.stringify(vi.mocked(apiClient.patch).mock.calls)).not.toContain('test value');
   });
 
