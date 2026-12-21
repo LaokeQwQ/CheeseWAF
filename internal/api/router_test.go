@@ -129,7 +129,7 @@ func TestRouterDoesNotExposeApprovalGateWithoutExplicitWiring(t *testing.T) {
 }
 
 func TestRouterMountsApprovalGateOnlyWhenInjectedBehindManagementAuth(t *testing.T) {
-	cfg := config.Default()
+	cfg := routerTestConfig(t.TempDir())
 	gate := approval.NewGate(1)
 	approvalHandler := handler.NewApprovalHTTPHandler(handler.ApprovalHTTPOptions{Gate: gate})
 	router := NewRouter(Options{Config: &cfg, Secret: "approval-route-test-secret", AssistantApprovals: ai.NewApprovalStore(), ApprovalHTTP: approvalHandler})
@@ -923,12 +923,10 @@ func TestRouterLoginCAPTCHAIsEnabledByDefault(t *testing.T) {
 
 func TestRouterLoginCAPTCHAUsesStableEphemeralSecretWhenRuntimeSecretMissing(t *testing.T) {
 	tempDir := t.TempDir()
-	cfg := config.Default()
+	cfg := routerTestConfig(tempDir)
 	cfg.Console.Login.CAPTCHA.Mode = "pow"
 	cfg.Protection.Bot.Secret = config.BotSecretPlaceholder
 	cfg.APISec.Audit.Enabled = false
-	cfg.Storage.SQLite.Path = filepath.Join(tempDir, "cheesewaf.db")
-	cfg.Logging.Output.File.Path = filepath.Join(tempDir, "access.log")
 	configPath := filepath.Join(tempDir, "cheesewaf.yaml")
 	if err := config.Save(configPath, &cfg); err != nil {
 		t.Fatalf("save config: %v", err)
@@ -957,11 +955,9 @@ func TestRouterLoginCAPTCHAUsesStableEphemeralSecretWhenRuntimeSecretMissing(t *
 
 func TestRouterSliderCAPTCHARequiresSliderProof(t *testing.T) {
 	tempDir := t.TempDir()
-	cfg := config.Default()
+	cfg := routerTestConfig(tempDir)
 	cfg.Console.Login.CAPTCHA.Slider.PowEnabled = true
 	cfg.APISec.Audit.Enabled = false
-	cfg.Storage.SQLite.Path = filepath.Join(tempDir, "cheesewaf.db")
-	cfg.Logging.Output.File.Path = filepath.Join(tempDir, "access.log")
 	configPath := filepath.Join(tempDir, "cheesewaf.yaml")
 	if err := config.Save(configPath, &cfg); err != nil {
 		t.Fatalf("save config: %v", err)
@@ -988,12 +984,10 @@ func TestRouterSliderCAPTCHARequiresSliderProof(t *testing.T) {
 
 func TestRouterSliderCAPTCHADoesNotIssuePowByDefault(t *testing.T) {
 	tempDir := t.TempDir()
-	cfg := config.Default()
+	cfg := routerTestConfig(tempDir)
 	cfg.Console.Login.CAPTCHA.Mode = "slider"
 	cfg.Console.Login.CAPTCHA.Slider.PowEnabled = false
 	cfg.APISec.Audit.Enabled = false
-	cfg.Storage.SQLite.Path = filepath.Join(tempDir, "cheesewaf.db")
-	cfg.Logging.Output.File.Path = filepath.Join(tempDir, "access.log")
 	configPath := filepath.Join(tempDir, "cheesewaf.yaml")
 	if err := config.Save(configPath, &cfg); err != nil {
 		t.Fatalf("save config: %v", err)
@@ -1053,12 +1047,10 @@ func TestRouterLoginCAPTCHARejectsTrailingJSONDocument(t *testing.T) {
 
 func TestRouterLoginCAPTCHAVerifySliderIssuesOneTimeReceipt(t *testing.T) {
 	tempDir := t.TempDir()
-	cfg := config.Default()
+	cfg := routerTestConfig(tempDir)
 	cfg.Console.Login.CAPTCHA.Mode = "slider"
 	cfg.Console.Login.CAPTCHA.Slider.PowEnabled = false
 	cfg.APISec.Audit.Enabled = false
-	cfg.Storage.SQLite.Path = filepath.Join(tempDir, "cheesewaf.db")
-	cfg.Logging.Output.File.Path = filepath.Join(tempDir, "access.log")
 	secret := "router-slider-verify-test-secret"
 	configPath := filepath.Join(tempDir, "cheesewaf.yaml")
 	if err := config.Save(configPath, &cfg); err != nil {
@@ -1222,12 +1214,10 @@ func TestRouterLoginCAPTCHAReceiptRejectsDifferentUsername(t *testing.T) {
 
 func TestRouterLoginCAPTCHASliderVerifyLocksAfterFailures(t *testing.T) {
 	tempDir := t.TempDir()
-	cfg := config.Default()
+	cfg := routerTestConfig(tempDir)
 	cfg.Console.Login.CAPTCHA.Mode = "slider"
 	cfg.Console.Login.CAPTCHA.Slider.PowEnabled = false
 	cfg.APISec.Audit.Enabled = false
-	cfg.Storage.SQLite.Path = filepath.Join(tempDir, "cheesewaf.db")
-	cfg.Logging.Output.File.Path = filepath.Join(tempDir, "access.log")
 	secret := "router-slider-lock-test-secret"
 	configPath := filepath.Join(tempDir, "cheesewaf.yaml")
 	if err := config.Save(configPath, &cfg); err != nil {
@@ -1286,12 +1276,10 @@ func TestRouterLoginCAPTCHASliderVerifyLocksAfterFailures(t *testing.T) {
 
 func TestRouterLoginCAPTCHAAllowsClientRequestedPowWhenConfiguredForSlider(t *testing.T) {
 	tempDir := t.TempDir()
-	cfg := config.Default()
+	cfg := routerTestConfig(tempDir)
 	cfg.Console.Login.CAPTCHA.Mode = "slider"
 	cfg.Console.Login.CAPTCHA.Slider.PowEnabled = false
 	cfg.APISec.Audit.Enabled = false
-	cfg.Storage.SQLite.Path = filepath.Join(tempDir, "cheesewaf.db")
-	cfg.Logging.Output.File.Path = filepath.Join(tempDir, "access.log")
 	configPath := filepath.Join(tempDir, "cheesewaf.yaml")
 	if err := config.Save(configPath, &cfg); err != nil {
 		t.Fatalf("save config: %v", err)
@@ -1661,6 +1649,18 @@ func TestRouterNotificationsContractAndIsolation(t *testing.T) {
 	}
 }
 
+// Give every router fixture its own data root, including the cluster identity
+// and local CAPTCHA assets that would otherwise be written under ./data.
+func routerTestConfig(dir string) config.Config {
+	cfg := config.Default()
+	cfg.Setup.DataDir = filepath.Join(dir, "data")
+	cfg.Setup.RuntimeDir = filepath.Join(cfg.Setup.DataDir, "run")
+	cfg.CAPTCHAAssets.Local.Path = filepath.Join(cfg.Setup.DataDir, "captcha-assets")
+	cfg.Storage.SQLite.Path = filepath.Join(dir, "cheesewaf.db")
+	cfg.Logging.Output.File.Path = filepath.Join(dir, "access.log")
+	return cfg
+}
+
 func newAuthzTestRouter(t *testing.T) (http.Handler, string, string) {
 	router, _, _, adminToken, readerToken := newAuthzTestRouterState(t, func(cfg *config.Config) {
 		cfg.Monitor.Prometheus.Enabled = true
@@ -1681,11 +1681,9 @@ func newAuthzTestRouterState(t *testing.T, mutate func(*config.Config)) (http.Ha
 func newAuthzTestRouterStateWithAuthState(t *testing.T, mutate func(*config.Config), authState *handler.AuthState) (http.Handler, *config.Config, storage.Store, string, string) {
 	t.Helper()
 	tempDir := t.TempDir()
-	cfg := config.Default()
+	cfg := routerTestConfig(tempDir)
 	cfg.Console.Login.CAPTCHA.Mode = "pow"
 	cfg.APISec.Audit.Enabled = false
-	cfg.Storage.SQLite.Path = filepath.Join(tempDir, "cheesewaf.db")
-	cfg.Logging.Output.File.Path = filepath.Join(tempDir, "access.log")
 	if mutate != nil {
 		mutate(&cfg)
 	}
