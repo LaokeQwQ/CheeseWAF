@@ -1733,16 +1733,34 @@ func handlerTestTOTP(secret string, now time.Time) (string, error) {
 	return fmt.Sprintf("%06d", value%1000000), nil
 }
 
+// These two fixed fixtures are recreated in dozens of isolated stores. Only
+// reuse their immutable hashes, never a user, store or session.
+var authzFixtureHashes = map[string]func() (string, error){
+	"admin-password":  authzFixtureHash("admin-password"),
+	"reader-password": authzFixtureHash("reader-password"),
+}
+
+func authzFixtureHash(password string) func() (string, error) {
+	return sync.OnceValues(func() (string, error) {
+		hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+		return string(hash), err
+	})
+}
+
 func createAuthzUser(t *testing.T, store storage.Store, id, username, password, role string) {
 	t.Helper()
-	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	generate := authzFixtureHashes[password]
+	if generate == nil {
+		generate = authzFixtureHash(password)
+	}
+	hash, err := generate()
 	if err != nil {
 		t.Fatalf("hash password: %v", err)
 	}
 	if err := store.CreateUser(context.Background(), &storage.User{
 		ID:           id,
 		Username:     username,
-		PasswordHash: string(hash),
+		PasswordHash: hash,
 		Role:         role,
 	}); err != nil {
 		t.Fatalf("create user %s: %v", username, err)
