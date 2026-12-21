@@ -80,6 +80,8 @@ func TestTimeSyncEnabledUsesYAMLFieldPresence(t *testing.T) {
 		{name: "time sync section absent", raw: "deployment:\n  mode: standalone\n", want: true},
 		{name: "enabled field absent", raw: "time_sync:\n  sync_interval: 1h\n", want: true},
 		{name: "explicitly disabled", raw: "time_sync:\n  enabled: false\n", want: false},
+		{name: "legacy off", raw: "time_sync:\n  enabled: off\n", want: false},
+		{name: "disabled via merge", raw: "clock: &clock {enabled: false}\ntime_sync:\n  <<: *clock\n", want: false},
 		{name: "explicitly enabled", raw: "time_sync:\n  enabled: true\n", want: true},
 	}
 

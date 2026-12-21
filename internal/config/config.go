@@ -90,41 +90,16 @@ type GCTuningConfig struct {
 	Interval time.Duration `yaml:"interval" json:"interval"`
 }
 
-// UnmarshalYAML distinguishes an omitted time_sync.enabled field from an
-// explicit false value while preserving defaults already present in cfg.
+// UnmarshalYAML defaults time_sync.enabled before decoding so both direct
+// fields and YAML merge keys can explicitly disable it.
 func (cfg *Config) UnmarshalYAML(value *yaml.Node) error {
 	type plainConfig Config
 	decoded := plainConfig(*cfg)
+	decoded.TimeSync.Enabled = true
 	if err := value.Decode(&decoded); err != nil {
 		return err
 	}
 	*cfg = Config(decoded)
-
-	timeSyncNode := yamlMappingValue(value, "time_sync")
-	if timeSyncNode == nil || yamlMappingValue(timeSyncNode, "enabled") == nil {
-		cfg.TimeSync.Enabled = true
-	}
-	return nil
-}
-
-func yamlMappingValue(node *yaml.Node, key string) *yaml.Node {
-	if node == nil {
-		return nil
-	}
-	if node.Kind == yaml.DocumentNode && len(node.Content) > 0 {
-		node = node.Content[0]
-	}
-	if node.Kind == yaml.AliasNode {
-		node = node.Alias
-	}
-	if node == nil || node.Kind != yaml.MappingNode {
-		return nil
-	}
-	for idx := 0; idx+1 < len(node.Content); idx += 2 {
-		if node.Content[idx].Value == key {
-			return node.Content[idx+1]
-		}
-	}
 	return nil
 }
 
@@ -505,19 +480,11 @@ func EffectiveParanoiaLevel(level int) int {
 // UnmarshalYAML treats a missing paranoia_level as 3. An explicit 0 stays 0.
 func (w *WAFConfig) UnmarshalYAML(value *yaml.Node) error {
 	type raw WAFConfig
-	var decoded raw
+	decoded := raw{ParanoiaLevel: DefaultParanoiaLevel}
 	if err := value.Decode(&decoded); err != nil {
 		return err
 	}
 	*w = WAFConfig(decoded)
-	if value != nil && value.Kind == yaml.MappingNode {
-		for i := 0; i+1 < len(value.Content); i += 2 {
-			if value.Content[i].Value == "paranoia_level" {
-				return nil
-			}
-		}
-	}
-	w.ParanoiaLevel = DefaultParanoiaLevel
 	return nil
 }
 

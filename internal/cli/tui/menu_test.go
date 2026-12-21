@@ -291,6 +291,34 @@ func TestNewModelMenuAndKeyNavigation(t *testing.T) {
 	_ = next
 }
 
+func TestMenuKeyPressAndRelease(t *testing.T) {
+	m := model{cursor: 1, items: make([]menuItem, 3)}
+	for _, tc := range []struct {
+		msg    tea.Msg
+		cursor int
+		quit   bool
+	}{
+		{tea.KeyPressMsg{Code: tea.KeyUp}, 0, false},
+		{tea.KeyPressMsg{Code: tea.KeyDown}, 2, false},
+		{tea.KeyPressMsg{Code: tea.KeyEsc}, 1, true},
+		{tea.KeyPressMsg{Code: 'c', Mod: tea.ModCtrl}, 1, true},
+		{tea.KeyReleaseMsg{Code: tea.KeyDown}, 1, false},
+		{tea.KeyReleaseMsg{Code: 'q', Text: "q"}, 1, false},
+	} {
+		next, cmd := m.Update(tc.msg)
+		if got := next.(model).cursor; got != tc.cursor {
+			t.Errorf("%T %v: cursor = %d, want %d", tc.msg, tc.msg, got, tc.cursor)
+		}
+		if (cmd != nil) != tc.quit {
+			t.Errorf("%T %v: got command = %t, want quit = %t", tc.msg, tc.msg, cmd != nil, tc.quit)
+		} else if cmd != nil {
+			if _, ok := cmd().(tea.QuitMsg); !ok {
+				t.Errorf("%T %v: expected quit command", tc.msg, tc.msg)
+			}
+		}
+	}
+}
+
 func TestViewRendersTitleAndSelection(t *testing.T) {
 	m := newModel(Options{})
 	m.cursor = 1
