@@ -3,6 +3,7 @@ package ip
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/config"
@@ -163,5 +164,75 @@ func TestGeoIPPolicyPrecisionDatabaseAddsStreetLevelLocation(t *testing.T) {
 	}
 	if location.Accuracy != 1 || location.Source != "local-precision-host" {
 		t.Fatalf("unexpected precision metadata: %+v", location)
+	}
+}
+
+// A one-node IPv4 MMDB: 0.0.0.0/1 is empty (pointer 1), 128.0.0.0/1
+// points to the first record after the 16-byte separator (pointer 17).
+func writeGeoIPTestMMDB(t *testing.T) string {
+	t.Helper()
+	// Short UTF-8 strings use 0x40 + length, maps use 0xe0 + entry count.
+	str := func(s string) string { return string(rune(0x40+len(s))) + s }
+	db := "\x00\x00\x01\x00\x00\x11" + strings.Repeat("\x00", 16) +
+		"\xe2" + str("country") + "\xe1" + str("iso_code") + str("US") +
+		str("location") + "\xe1" + str("accuracy_radius") + "\xa2\x01\x2c" +
+		"\xab\xcd\xefMaxMind.com\xe9" +
+		str("node_count") + "\xc1\x01" + str("record_size") + "\xa1\x18" +
+		str("ip_version") + "\xa1\x04" + str("database_type") + str("Test") +
+		str("binary_format_major_version") + "\xa1\x02" + str("binary_format_minor_version") + "\xa0" +
+		str("build_epoch") + "\x01\x02\x01" + str("languages") + "\x01\x04" + str("en") +
+		str("description") + "\xe1" + str("en") + str("Test")
+	path := filepath.Join(t.TempDir(), "country.mmdb")
+	if err := os.WriteFile(path, []byte(db), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestGeoIPPolicyMMDBLookup(t *testing.T) {
+	path := writeGeoIPTestMMDB(t)
+	precision := filepath.Join(t.TempDir(), "precision.json")
+	for _, optional := range []string{"", precision} {
+		policy, err := NewGeoIPPolicy(config.GeoIPConfig{Database: path, PrecisionDatabase: optional})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = policy.Close() })
+		want := GeoIPLocation{CountryCode: "US", Source: "mmdb", Accuracy: 300}
+		for _, addr := range []string{"203.0.113.7", "::ffff:203.0.113.7"} {
+			if got := policy.Lookup(addr); got != want {
+				t.Errorf("Lookup(%q) with precision %q = %+v, want %+v", addr, optional, got, want)
+			}
+		}
+		if got := policy.Lookup("10.0.0.1").Metadata(); got != nil {
+			t.Errorf("unexpected metadata on MMDB miss: %+v", got)
+		}
+	}
+}
+
+func TestGeoIPPolicyMMDBWithLocalOverrides(t *testing.T) {
+	precision := filepath.Join(t.TempDir(), "precision.json")
+	data := `[{"ip":"203.0.113.7","accuracy_radius":2},{"ip":"2001:db8::1","city":"Example"}]`
+	if err := os.WriteFile(precision, []byte(data), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	policy, err := NewGeoIPPolicy(config.GeoIPConfig{
+		Database:          writeGeoIPTestMMDB(t),
+		PrecisionDatabase: precision,
+		CountryCIDRs:      map[string][]string{"CA": {"10.0.0.0/24", "198.51.100.0/24", "2001:db8::/32"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = policy.Close() })
+	for addr, want := range map[string]GeoIPLocation{
+		"::ffff:203.0.113.7": {CountryCode: "US", Accuracy: 2, Source: "precision-json"},
+		"198.51.100.7":       {CountryCode: "CA", Accuracy: 300, Source: "cidr"},
+		"10.0.0.1":           {CountryCode: "CA", Source: "cidr"},
+		"2001:db8::1":        {CountryCode: "CA", City: "Example", Source: "precision-json"},
+	} {
+		if got := policy.Lookup(addr); got != want {
+			t.Errorf("Lookup(%q) = %+v, want %+v", addr, got, want)
+		}
 	}
 }
