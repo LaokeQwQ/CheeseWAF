@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent, type PointerEvent } from 'react';
 import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
-import { Navigate, useLocation, useNavigate } from 'react-router-dom';
+import { Navigate, useLocation, useNavigate } from 'react-router';
 import { AlertTriangle, Clock3, Droplets, Fingerprint, Heart, Languages, Leaf, LockKeyhole, Monitor, MoveRight, Paintbrush, Palette, RefreshCcw, Server, ShieldCheck, Sun, UserRound, WifiOff, X } from 'lucide-react';
 import {
   Button,

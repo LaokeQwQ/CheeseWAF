@@ -2,7 +2,7 @@ import type { CSSProperties, PointerEvent as ReactPointerEvent } from 'react';
 import { useRef, useState } from 'react';
 import { MoveRight } from 'lucide-react';
 import type { CaptchaTrackPoint } from '../protocol';
-import { DEFAULT_TRACK_LIMIT, appendTrack, trackPoint } from '../interaction';
+import { DEFAULT_TRACK_LIMIT, appendTrack, trackPoint, trySetPointerCapture } from '../interaction';
 import styles from './ChallengeSlider.module.css';
 
 export interface RotatePuzzleChallengeData { image: string; width?: number; height?: number; pieceSize?: number; initialAngle?: number; minDurationMs?: number }
@@ -44,7 +44,7 @@ export function RotatePuzzleChallenge({ challenge, disabled, label, onChange, on
     activePointer.current = event.pointerId;
     startedAt.current = performance.now();
     operation.current = [trackPoint({ x: value, y: 5000 }, 0, 'down')];
-    event.currentTarget.setPointerCapture?.(event.pointerId);
+    trySetPointerCapture(event.currentTarget, event.pointerId);
   };
   const finish = (event: ReactPointerEvent<HTMLInputElement>) => {
     if (activePointer.current !== event.pointerId) return;

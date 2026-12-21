@@ -1,3 +1,4 @@
+import type { Translator } from '@/i18n';
 import {
   Badge,
   Button,
@@ -21,7 +22,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, CheckCircle2, CircleAlert, Clock3, KeyRound, LockKeyhole, Network, Plus, Save, ShieldCheck, Trash2 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useNavigate, useParams } from 'react-router';
 import { APIRequestError, deleteSite, fetchACMEProviders, fetchSite, issueSiteACMECertificate, updateSite } from '../../api/client';
 import { useServerDraft } from '../../hooks/useServerDraft';
 import type { ACMEDNSProvider, ACMEEvent, ACMEIssueRequest, Site, SiteAdvanced, SiteRewriteRule } from '../../types/api';
@@ -1065,7 +1066,7 @@ function ACMEWizard({
   onEnvRowsChange: (rows: EnvRow[]) => void;
   onIssue: () => void;
   onRetryProviders: () => void;
-  t: (key: string, options?: Record<string, unknown>) => string;
+  t: Translator;
 }) {
   const acme = site.advanced.certificate.acme;
   const currentStep = Math.max(0, acmeStepOrder.findIndex((step) => {

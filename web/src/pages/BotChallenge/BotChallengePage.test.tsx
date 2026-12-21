@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen, within } from '@testing-library/rea
 import type { TFunction } from 'i18next';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { APIRequestError } from '../../api/client';
 import BotChallengePage, { TrendChart } from './BotChallengePage';
@@ -31,7 +31,7 @@ const stylesSource = readFileSync(join(process.cwd(), 'src/pages/BotChallenge/Bo
 
 const translate = ((key: string, values?: Record<string, unknown>) => (
   values ? `${key}:${JSON.stringify(values)}` : key
-)) as TFunction;
+)) as unknown as TFunction;
 
 const metrics = {
   range: '24h',

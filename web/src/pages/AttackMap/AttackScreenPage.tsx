@@ -1,7 +1,8 @@
+import type { Translator } from '@/i18n';
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ChangeEvent, type PointerEvent } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router';
 import { Activity, ArrowLeft, Gauge, Globe2, ListFilter, RefreshCcw, Shield } from 'lucide-react';
 import { fetchMonitorSummary } from '../../api/client';
 import BrandLogo from '../../components/BrandLogo';
@@ -319,7 +320,7 @@ function BarList({ items, emptyLabel }: { items: Array<{ label: string; value: n
   );
 }
 
-function CountryList({ regions, t, emptyLabel }: { regions: AttackRegion[]; t: (key: string, options?: Record<string, unknown>) => string; emptyLabel: string }) {
+function CountryList({ regions, t, emptyLabel }: { regions: AttackRegion[]; t: Translator; emptyLabel: string }) {
   if (regions.length === 0) {
     return <div className="attack-screen-empty">{emptyLabel}</div>;
   }
@@ -362,7 +363,7 @@ function threatMax(a: ThreatLevel, b: ThreatLevel): ThreatLevel {
   return order[Math.max(order.indexOf(a), order.indexOf(b))] ?? a;
 }
 
-function buildAttackTypes(entries: LogEntry[], t: (key: string, options?: Record<string, unknown>) => string) {
+function buildAttackTypes(entries: LogEntry[], t: Translator) {
   const counts = new Map<string, number>();
   for (const entry of entries) {
     const key = entry.category || entry.action || 'unknown';
