@@ -211,6 +211,8 @@ func (a *Analyzer) Detect(ctx context.Context, reqCtx *engine.RequestContext) (*
 	defer func() {
 		ProcessMetrics().RecordAnalysis(time.Since(start), outcome, category)
 	}()
+	profile := classifySemanticProtocol(reqCtx.Request, reqCtx.DecodedBody)
+	recordSemanticProtocolProfile(reqCtx, profile)
 
 	path, pathOK := engine.NormalizeRequestPath(reqCtx.Request.URL.Path)
 	cleanedPath := path
@@ -1088,6 +1090,11 @@ func extractCandidatesWithOptions(reqCtx *engine.RequestContext, allow map[strin
 	groups = append(groups, cookieInputs)
 	bodyGroup := make([]InputPoint, 0, 4)
 	bodyPoints, bodyStatus := bodyInputsWithTraversalStatus(r, reqCtx.DecodedBody)
+	if profile := classifySemanticProtocol(r, reqCtx.DecodedBody); profile.Family == "websocket" {
+		if message := websocketMessage(reqCtx); message != "" {
+			bodyPoints = append(bodyPoints, InputPoint{Source: "websocket", Name: "message", Raw: clipInput(message), Layers: rawLayersOnly})
+		}
+	}
 	for _, input := range bodyPoints {
 		add(&bodyGroup, input)
 	}
@@ -1695,6 +1702,12 @@ func bodyInputsWithTraversalStatus(r *http.Request, body []byte) ([]InputPoint, 
 	inputs := make([]InputPoint, 0, 4)
 	contentTypeHeader := r.Header.Get("Content-Type")
 	contentType := requestMediaType(contentTypeHeader)
+	if strings.HasPrefix(contentType, "application/grpc") || contentType == "application/graphql" ||
+		contentType == "application/soap+xml" || soapEnvelopeCandidate(contentType, body) {
+		if protocolInputs, protocolStatus := protocolBodyInputs(r, body); len(protocolInputs) > 0 {
+			return withBodyCoverageStatus(body, protocolInputs, protocolStatus), protocolStatus
+		}
+	}
 	switch contentType {
 	case "application/x-www-form-urlencoded":
 		if len(body) > maxInputRawBytes*maxCandidates {
@@ -1877,7 +1890,10 @@ func decodeUTF16PayloadBytes(raw []byte) (string, bool) {
 var knownBodyMediaTypes = [...]string{
 	"application/x-www-form-urlencoded",
 	"application/json",
+	"application/graphql",
+	"application/grpc+proto",
 	"multipart/form-data",
+	"application/soap+xml",
 }
 
 // requestMediaType extracts the bare media type from a Content-Type header

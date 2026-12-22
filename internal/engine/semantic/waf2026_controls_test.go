@@ -89,8 +89,9 @@ func TestWAF2026NormalControlsFixtureIsComplete(t *testing.T) {
 }
 
 // TestWAF2026NormalControlsSemanticBaseline is an opt-in false-positive
-// measurement. WebSocket and gRPC rows stay in the fixture for protocol
-// coverage but are not sent through the HTTP semantic analyzer.
+// measurement. Every protocol family is sent through the production semantic
+// analyzer; WebSocket messages are supplied through the adapter metadata seam
+// and gRPC rows retain their framed protobuf body.
 func TestWAF2026NormalControlsSemanticBaseline(t *testing.T) {
 	if strings.TrimSpace(os.Getenv("SEMANTIC_WAF2026_CONTROLS")) != "1" {
 		t.Skip("set SEMANTIC_WAF2026_CONTROLS=1 to measure the WAF 2026 controls")
@@ -100,7 +101,7 @@ func TestWAF2026NormalControlsSemanticBaseline(t *testing.T) {
 
 	analyzer := NewAnalyzer("block", 2)
 	decoder := json.NewDecoder(reader)
-	processed, skipped, falsePositives := 0, 0, 0
+	processed, falsePositives := 0, 0
 	for {
 		var control waf2026Control
 		err := decoder.Decode(&control)
@@ -109,10 +110,6 @@ func TestWAF2026NormalControlsSemanticBaseline(t *testing.T) {
 		}
 		if err != nil {
 			t.Fatalf("decode baseline row: %v", err)
-		}
-		if control.AppFamily == "websocket" || control.AppFamily == "grpc" {
-			skipped++
-			continue
 		}
 		body := control.Body
 		if control.BodyEncoding == "base64" {
@@ -129,18 +126,37 @@ func TestWAF2026NormalControlsSemanticBaseline(t *testing.T) {
 		for key, value := range control.Headers {
 			req.Header.Set(key, value)
 		}
+		switch control.Version {
+		case "HTTP/2":
+			req.Proto, req.ProtoMajor, req.ProtoMinor = "HTTP/2.0", 2, 0
+		case "HTTP/3":
+			req.Proto, req.ProtoMajor, req.ProtoMinor = "HTTP/3.0", 3, 0
+		}
 		reqCtx, err := engine.NewRequestContext(req, "default")
 		if err != nil {
 			t.Fatalf("build request context %s: %v", control.EventID, err)
+		}
+		if control.WSMessage != nil {
+			reqCtx.Metadata["ws_message"] = *control.WSMessage
 		}
 		result, err := analyzer.Detect(context.Background(), reqCtx)
 		if err != nil {
 			t.Fatalf("analyze control %s: %v", control.EventID, err)
 		}
 		processed++
+		profile := classifySemanticProtocol(req, []byte(body))
+		if profile.Family != control.AppFamily {
+			t.Fatalf("control %s classified as %v, want %s", control.EventID, profile, control.AppFamily)
+		}
 		if result != nil {
 			falsePositives++
 		}
 	}
-	t.Logf("WAF 2026 semantic baseline: processed=%d protocol_skipped=%d false_positives=%d", processed, skipped, falsePositives)
+	if processed != 12000 {
+		t.Fatalf("WAF 2026 semantic baseline processed=%d, want 12000", processed)
+	}
+	if falsePositives != 0 {
+		t.Fatalf("WAF 2026 semantic baseline false positives=%d", falsePositives)
+	}
+	t.Logf("WAF 2026 semantic baseline: processed=%d false_positives=%d", processed, falsePositives)
 }
