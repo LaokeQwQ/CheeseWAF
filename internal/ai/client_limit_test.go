@@ -112,3 +112,27 @@ func TestClientEnforcesOpenAIStreamLimitOnLoopbackHTTP(t *testing.T) {
 		t.Fatalf("expected stream limit error, got %v", err)
 	}
 }
+
+func TestClientRejectsOpenAICrossOriginRedirectOnLoopbackHTTP(t *testing.T) {
+	var redirectedRequests int
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		redirectedRequests++
+	}))
+	defer target.Close()
+
+	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL+"/v1/chat/completions", http.StatusFound)
+	}))
+	defer source.Close()
+
+	client := NewClientWithTimeout(config.AIConfig{
+		Provider: "openai", APIBase: source.URL, APIKey: "test-secret", Model: "gpt-test", AllowPrivateAPIBase: true,
+	}, 10*time.Second)
+	_, err := client.CompleteWithUsage(context.Background(), []Message{{Role: "user", Content: "ping"}})
+	if err == nil {
+		t.Fatal("cross-origin OpenAI loopback redirect unexpectedly succeeded")
+	}
+	if redirectedRequests != 0 {
+		t.Fatalf("cross-origin redirect reached target: requests=%d", redirectedRequests)
+	}
+}
