@@ -73,7 +73,7 @@ optional_leaves = {
     # Protocol compatibility controls are generated pass-only fixtures. They
     # are consumed by the semantic integration test, not adapted into the
     # attack/benign governance denominator.
-    "waf2026_normal_controls.jsonl.gz",
+    "waf2026_normal_controls.jsonl",
 }
 research_quarantine_leaves = {"aetherguard_undetectable.jsonl"}
 quarantine_only_leaves = {"quarantine_malformed_samples.jsonl"}
