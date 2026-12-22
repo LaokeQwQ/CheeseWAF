@@ -70,6 +70,10 @@ optional_leaves = {
     "openappsec_benign_clean.jsonl",
     "openappsec_attack_clean.jsonl",
     "modsec_attack_clean.jsonl",
+    # Protocol compatibility controls are generated pass-only fixtures. They
+    # are consumed by the semantic integration test, not adapted into the
+    # attack/benign governance denominator.
+    "waf2026_normal_controls.jsonl.gz",
 }
 research_quarantine_leaves = {"aetherguard_undetectable.jsonl"}
 quarantine_only_leaves = {"quarantine_malformed_samples.jsonl"}
