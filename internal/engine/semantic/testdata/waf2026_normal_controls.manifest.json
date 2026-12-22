@@ -1,0 +1,42 @@
+{
+  "schema": "cheesewaf.waf2026.normal-controls.v1",
+  "source": "2026 WAF cleaned protocol-control package",
+  "source_filename": "normal_requests.jsonl.gz",
+  "source_sha256": "c038199f49218f8bba3d13978c590ccac22a930ca5be39e2512b313c67c59fe2",
+  "output_filename": "waf2026_normal_controls.jsonl.gz",
+  "output_sha256": "e1b6ff1c14ed90d737a586d1e4cf90ec4d8532495eaf3295bec841fe67fe4e61",
+  "label": "benign_control_only",
+  "model_labels_used": false,
+  "notes": [
+    "Generated protocol controls are for compatibility and false-positive checks.",
+    "They are not production traffic and do not provide attack ground truth.",
+    "WebSocket and gRPC rows remain protocol fixtures; semantic HTTP baseline skips them."
+  ],
+  "records": 12000,
+  "app_family_counts": {
+    "form": 1000,
+    "graphql": 1200,
+    "grpc": 400,
+    "json": 2400,
+    "multipart": 800,
+    "rest": 2800,
+    "soap": 800,
+    "static": 1000,
+    "websocket": 1600
+  },
+  "version_counts": {
+    "HTTP/1.1": 4000,
+    "HTTP/2": 4000,
+    "HTTP/3": 4000
+  },
+  "body_encoding_counts": {
+    "base64": 400,
+    "utf8": 11600
+  },
+  "strict_decision_counts": {
+    "blind_control": 4,
+    "blind_low": 565,
+    "pass": 9326,
+    "primary_low": 2105
+  }
+}
