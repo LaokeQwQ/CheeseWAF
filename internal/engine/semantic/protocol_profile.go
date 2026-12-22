@@ -1,6 +1,7 @@
 package semantic
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/xml"
 	"fmt"
@@ -48,7 +49,7 @@ func classifySemanticProtocol(r *http.Request, body []byte) semanticProtocolProf
 		profile.Family, profile.BodyKind = "grpc", "protobuf"
 	case mediaType == "application/graphql" || graphqlPath(path):
 		profile.Family, profile.BodyKind = "graphql", "document"
-	case mediaType == "application/soap+xml" || mediaType == "text/xml" || soapEnvelopeCandidate(mediaType, body):
+	case mediaType == "application/soap+xml" || soapEnvelopeCandidate(mediaType, body):
 		profile.Family, profile.BodyKind = "soap", "xml"
 	case mediaType == "multipart/form-data":
 		profile.Family, profile.BodyKind = "multipart", "parts"
@@ -101,14 +102,14 @@ func graphqlPath(path string) bool {
 }
 
 func soapEnvelope(body []byte) bool {
-	trimmed := strings.TrimSpace(string(body))
+	trimmed := bytes.TrimSpace(body)
 	if len(trimmed) == 0 || len(trimmed) > maxInputRawBytes*maxCandidates {
 		return false
 	}
-	if !strings.HasPrefix(trimmed, "<") {
+	if !bytes.HasPrefix(trimmed, []byte("<")) {
 		return false
 	}
-	decoder := xml.NewDecoder(strings.NewReader(trimmed))
+	decoder := xml.NewDecoder(bytes.NewReader(trimmed))
 	for {
 		token, err := decoder.Token()
 		if err != nil {
@@ -127,8 +128,8 @@ func soapEnvelopeCandidate(mediaType string, body []byte) bool {
 	if mediaType != "" {
 		return false
 	}
-	trimmed := strings.TrimSpace(string(body))
-	return strings.HasPrefix(trimmed, "<") && soapEnvelope(body)
+	trimmed := bytes.TrimSpace(body)
+	return bytes.HasPrefix(trimmed, []byte("<")) && soapEnvelope(body)
 }
 
 func staticPath(path string) bool {
@@ -163,18 +164,23 @@ func recordSemanticProtocolProfile(reqCtx *engine.RequestContext, profile semant
 // candidate for every opaque representation. It is bounded by the same input
 // limits as the existing JSON and multipart walkers.
 func protocolBodyInputs(r *http.Request, body []byte) ([]InputPoint, traversalStatus) {
+	if r == nil {
+		return nil, traversalStatus{}
+	}
+	return protocolBodyInputsForProfile(r, body, classifySemanticProtocol(r, body))
+}
+
+func protocolBodyInputsForProfile(r *http.Request, body []byte, profile semanticProtocolProfile) ([]InputPoint, traversalStatus) {
 	var status traversalStatus
 	if r == nil || len(body) == 0 {
 		return nil, status
 	}
-	mediaType := semanticMediaType(r.Header.Get("Content-Type"))
-	if strings.HasPrefix(mediaType, "application/grpc") {
+	switch profile.Family {
+	case "grpc":
 		return grpcInputs(body)
-	}
-	if mediaType == "application/graphql" {
+	case "graphql":
 		return []InputPoint{{Source: "body.graphql", Name: "document", Raw: clipRawBytes(body), Layers: rawLayersOnly}}, status
-	}
-	if mediaType == "application/soap+xml" || mediaType == "text/xml" || soapEnvelopeCandidate(mediaType, body) {
+	case "soap":
 		return soapInputs(body)
 	}
 	return nil, status
@@ -184,7 +190,7 @@ func soapInputs(body []byte) ([]InputPoint, traversalStatus) {
 	var status traversalStatus
 	inputs := make([]InputPoint, 0, 8)
 	inputs = append(inputs, InputPoint{Source: "body.soap.raw", Name: "envelope", Raw: clipRawBytes(body), Layers: rawLayersOnly})
-	decoder := xml.NewDecoder(strings.NewReader(string(body)))
+	decoder := xml.NewDecoder(bytes.NewReader(body))
 	path := make([]string, 0, 8)
 	for len(inputs) < maxCandidates {
 		token, err := decoder.Token()

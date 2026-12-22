@@ -228,7 +228,7 @@ func (a *Analyzer) Detect(ctx context.Context, reqCtx *engine.RequestContext) (*
 		return nil, nil
 	}
 
-	candidates := extractCandidatesWithOptions(reqCtx, a.paramAllowlist, a.decodeDepth)
+	candidates := extractCandidatesWithProfile(reqCtx, a.paramAllowlist, a.decodeDepth, profile)
 	inputIncompleteErr := semanticInputIncompleteError(reqCtx)
 	report, best, haveBest, incomplete := a.analyzeAllCandidates(ctx, candidates)
 	if reqCtx.Metadata == nil {
@@ -847,7 +847,8 @@ const (
 	// contribute, bounding the parse work an attacker-controlled upload can
 	// trigger. A part yields up to two inputs (filename plus content), so this
 	// bounds parts to at least maxMultipartInputs/2 and at most its full value.
-	maxMultipartInputs = 128
+	maxMultipartInputs  = 128
+	maxSimpleQueryPairs = 12
 )
 
 // rawCoverageSignal is not a detector or block decision. It only selects the
@@ -985,6 +986,13 @@ func extractCandidatesWithOptions(reqCtx *engine.RequestContext, allow map[strin
 	if reqCtx == nil || reqCtx.Request == nil {
 		return nil
 	}
+	return extractCandidatesWithProfile(reqCtx, allow, decodeDepth, classifySemanticProtocol(reqCtx.Request, reqCtx.DecodedBody))
+}
+
+func extractCandidatesWithProfile(reqCtx *engine.RequestContext, allow map[string]struct{}, decodeDepth int, profile semanticProtocolProfile) []semanticCandidate {
+	if reqCtx == nil || reqCtx.Request == nil {
+		return nil
+	}
 	r := reqCtx.Request
 	// Fast-path health/static probes: no query, no body, benign path → zero work.
 	if isBenignProbePath(r.URL.Path) && r.URL.RawQuery == "" &&
@@ -993,7 +1001,6 @@ func extractCandidatesWithOptions(reqCtx *engine.RequestContext, allow map[strin
 		return nil
 	}
 
-	groups := make([][]InputPoint, 0, 5)
 	var allowSkipped int
 	clipInput := func(raw string) string {
 		if len(raw) > maxInputRawBytes {
@@ -1008,7 +1015,11 @@ func extractCandidatesWithOptions(reqCtx *engine.RequestContext, allow map[strin
 		}
 		*group = append(*group, input)
 	}
-	uriInputs := make([]InputPoint, 0, 2)
+	var uriStorage [2]InputPoint
+	uriInputs := uriStorage[:0]
+	var groupStorage [5][]InputPoint
+	groupStorage[0] = uriInputs
+	groups := groupStorage[:1]
 	// Path only for ordinary traffic — avoid re-scanning the full RequestURI
 	// (which previously doubled work with per-param query extraction).
 	pathRaw := r.URL.EscapedPath()
@@ -1037,21 +1048,40 @@ func extractCandidatesWithOptions(reqCtx *engine.RequestContext, allow map[strin
 	// url.Query() allocates a url.Values map even for an empty RawQuery, and the
 	// loop below would then iterate zero times. Skip the whole step instead.
 	if r.URL.RawQuery != "" {
-		queryValues := mergeQueryValues(r.URL.RawQuery, r.URL.Query())
-		queryInputs := make([]InputPoint, 0, len(queryValues)*2)
-		// Sort keys to make candidate order deterministic across runs. Map iteration
-		// randomness + maxCandidates cap creates an architectural flaw where a payload
-		// beyond the cap can be scanned on one request and skipped on the next.
-		keys := make([]string, 0, len(queryValues))
-		for key := range queryValues {
-			keys = append(keys, key)
-		}
-		sort.Strings(keys)
-		for _, key := range keys {
-			values := queryValues[key]
-			add(&queryInputs, InputPoint{Source: "query", Name: key, Raw: clipInput(key), Layers: rawLayersOnly})
-			for _, value := range values {
-				add(&queryInputs, InputPoint{Source: "query", Name: key, Raw: clipInput(value), Layers: rawLayersOnly})
+		var queryStorage [8]InputPoint
+		queryInputs := queryStorage[:0]
+		var pairStorage [maxSimpleQueryPairs]simpleQueryPair
+		pairs, simple := parseSimpleQuery(r.URL.RawQuery, pairStorage[:0])
+		if simple {
+			for i := 0; i < len(pairs); {
+				key := pairs[i].key
+				add(&queryInputs, InputPoint{Source: "query", Name: key, Raw: clipInput(key), Layers: rawLayersOnly})
+				for i < len(pairs) && pairs[i].key == key {
+					add(&queryInputs, InputPoint{Source: "query", Name: key, Raw: clipInput(pairs[i].value), Layers: rawLayersOnly})
+					i++
+				}
+			}
+		} else {
+			queryValues := mergeQueryValues(r.URL.RawQuery, r.URL.Query())
+			queryInputs = make([]InputPoint, 0, len(queryValues)*2)
+			// Sort keys to make candidate order deterministic across runs. Map iteration
+			// randomness + maxCandidates cap creates an architectural flaw where a payload
+			// beyond the cap can be scanned on one request and skipped on the next.
+			var keyStorage [4]string
+			keys := keyStorage[:0]
+			if len(queryValues) > len(keyStorage) {
+				keys = make([]string, 0, len(queryValues))
+			}
+			for key := range queryValues {
+				keys = append(keys, key)
+			}
+			sort.Strings(keys)
+			for _, key := range keys {
+				values := queryValues[key]
+				add(&queryInputs, InputPoint{Source: "query", Name: key, Raw: clipInput(key), Layers: rawLayersOnly})
+				for _, value := range values {
+					add(&queryInputs, InputPoint{Source: "query", Name: key, Raw: clipInput(value), Layers: rawLayersOnly})
+				}
 			}
 		}
 		groups = append(groups, queryInputs)
@@ -1061,9 +1091,13 @@ func extractCandidatesWithOptions(reqCtx *engine.RequestContext, allow map[strin
 	if raw := r.URL.RawQuery; raw != "" && suspiciousRawQuery(raw) {
 		add(&uriInputs, InputPoint{Source: "uri", Name: "raw_query", Raw: clipInput(raw), Layers: rawLayersOnly})
 	}
-	groups = append([][]InputPoint{uriInputs}, groups...)
+	groupStorage[0] = uriInputs
 
-	headerInputs := make([]InputPoint, 0, len(r.Header))
+	var headerStorage [4]InputPoint
+	headerInputs := headerStorage[:0]
+	if len(r.Header) > len(headerStorage) {
+		headerInputs = make([]InputPoint, 0, len(r.Header))
+	}
 	// Sort header keys for deterministic order.
 	headerKeys := make([]string, 0, len(r.Header))
 	for key := range r.Header {
@@ -1088,9 +1122,10 @@ func extractCandidatesWithOptions(reqCtx *engine.RequestContext, allow map[strin
 		add(&cookieInputs, InputPoint{Source: "cookie", Name: cookie.Name, Raw: clipInput(cookie.Value), Layers: rawLayersOnly})
 	}
 	groups = append(groups, cookieInputs)
-	bodyGroup := make([]InputPoint, 0, 4)
-	bodyPoints, bodyStatus := bodyInputsWithTraversalStatus(r, reqCtx.DecodedBody)
-	if profile := classifySemanticProtocol(r, reqCtx.DecodedBody); profile.Family == "websocket" {
+	var bodyStorage [4]InputPoint
+	bodyGroup := bodyStorage[:0]
+	bodyPoints, bodyStatus := bodyInputsWithProtocolProfile(r, reqCtx.DecodedBody, profile)
+	if profile.Family == "websocket" {
 		if message := websocketMessage(reqCtx); message != "" {
 			bodyPoints = append(bodyPoints, InputPoint{Source: "websocket", Name: "message", Raw: clipInput(message), Layers: rawLayersOnly})
 		}
@@ -1137,7 +1172,8 @@ func extractCandidatesWithOptions(reqCtx *engine.RequestContext, allow map[strin
 	var seen map[uint64]struct{}
 	// Stack scratch: the overwhelmingly common case is exactly one variant.
 	var variantScratch [maxDecodeVariants]decodedVariant
-	cursors := make([]fairInputCursor, len(groups))
+	var cursorStorage [6]fairInputCursor
+	cursors := cursorStorage[:len(groups)]
 	for i := range groups {
 		cursors[i] = fairInputCursor{inputs: groups[i], right: len(groups[i]) - 1}
 	}
@@ -1612,6 +1648,66 @@ func mergeQueryValues(rawQuery string, parsed url.Values) url.Values {
 	return parsed
 }
 
+type simpleQueryPair struct {
+	key   string
+	value string
+}
+
+// parseSimpleQuery is the allocation-free path for ordinary query strings.
+// It mirrors url.ParseQuery for a bounded set of pairs while leaving semicolon
+// and shell-like separators to the existing lenient parser and raw-query path.
+func parseSimpleQuery(raw string, dst []simpleQueryPair) ([]simpleQueryPair, bool) {
+	if raw == "" || strings.ContainsAny(raw, ";|`\x00") || strings.Contains(raw, "&&") || strings.Contains(raw, "||") ||
+		strings.Contains(raw, "$(") || strings.Contains(raw, "%24(") {
+		return nil, false
+	}
+	for start := 0; start <= len(raw); {
+		end := strings.IndexByte(raw[start:], '&')
+		if end < 0 {
+			end = len(raw) - start
+		}
+		part := raw[start : start+end]
+		start += end + 1
+		if part == "" {
+			continue
+		}
+		if len(dst) >= cap(dst) {
+			return nil, false
+		}
+		key, value, _ := strings.Cut(part, "=")
+		var err error
+		key, err = unescapeSimpleQueryPart(key)
+		if err != nil {
+			return nil, false
+		}
+		value, err = unescapeSimpleQueryPart(value)
+		if err != nil {
+			return nil, false
+		}
+		dst = append(dst, simpleQueryPair{key: key, value: value})
+	}
+	if len(dst) == 0 {
+		return nil, false
+	}
+	for i := 1; i < len(dst); i++ {
+		pair := dst[i]
+		j := i
+		for j > 0 && dst[j-1].key > pair.key {
+			dst[j] = dst[j-1]
+			j--
+		}
+		dst[j] = pair
+	}
+	return dst, true
+}
+
+func unescapeSimpleQueryPart(raw string) (string, error) {
+	if !strings.ContainsAny(raw, "%+") {
+		return raw, nil
+	}
+	return url.QueryUnescape(raw)
+}
+
 func valuesTotalLen(vs []string) int {
 	n := 0
 	for _, v := range vs {
@@ -1683,6 +1779,10 @@ func bodyInputsWithStatus(r *http.Request, body []byte) ([]InputPoint, bool) {
 }
 
 func bodyInputsWithTraversalStatus(r *http.Request, body []byte) ([]InputPoint, traversalStatus) {
+	return bodyInputsWithProtocolProfile(r, body, classifySemanticProtocol(r, body))
+}
+
+func bodyInputsWithProtocolProfile(r *http.Request, body []byte, profile semanticProtocolProfile) ([]InputPoint, traversalStatus) {
 	var status traversalStatus
 	if len(body) == 0 {
 		return nil, status
@@ -1702,9 +1802,8 @@ func bodyInputsWithTraversalStatus(r *http.Request, body []byte) ([]InputPoint, 
 	inputs := make([]InputPoint, 0, 4)
 	contentTypeHeader := r.Header.Get("Content-Type")
 	contentType := requestMediaType(contentTypeHeader)
-	if strings.HasPrefix(contentType, "application/grpc") || contentType == "application/graphql" ||
-		contentType == "application/soap+xml" || soapEnvelopeCandidate(contentType, body) {
-		if protocolInputs, protocolStatus := protocolBodyInputs(r, body); len(protocolInputs) > 0 {
+	if profile.Family == "grpc" || profile.Family == "graphql" || profile.Family == "soap" {
+		if protocolInputs, protocolStatus := protocolBodyInputsForProfile(r, body, profile); len(protocolInputs) > 0 {
 			return withBodyCoverageStatus(body, protocolInputs, protocolStatus), protocolStatus
 		}
 	}
