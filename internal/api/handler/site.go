@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/config"
+	"github.com/LaokeQwQ/CheeseWAF/internal/review"
 	"github.com/LaokeQwQ/CheeseWAF/internal/storage"
 	"github.com/go-chi/chi/v5"
 	"go.yaml.in/yaml/v4"
@@ -275,20 +276,40 @@ func (h *Handler) syncSites(r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	configSites := storage.SitesToConfig(sites)
-	_, err = h.commitConfigMutation(func(candidate *config.Config) error {
+	_, err = h.commitSites(storage.SitesToConfig(sites))
+	return err
+}
+
+// ReviewPayloadRules uses the same mutation lock and configuration commit
+// as a manual edit. Otherwise a delayed ListSites response could overwrite
+// a newer publication, or the next settings save could drop the new rule.
+func (h *Handler) ReviewPayloadRules() *review.PayloadRules {
+	return &review.PayloadRules{
+		Store: h.Store, SiteLock: &h.siteMutationMu, Publish: h.commitSites, RequireAutoAgree: true,
+		CheckWrite: func() error {
+			h.configMutationMu.RLock()
+			defer h.configMutationMu.RUnlock()
+			return h.checkConfigWritableLocked()
+		},
+	}
+}
+
+func (h *Handler) commitSites(configSites []config.SiteConfig) (bool, error) {
+	attempted := false
+	_, err := h.commitConfigMutation(func(candidate *config.Config) error {
 		if err := h.preservePersistedRestartOnlyConfig(candidate); err != nil {
 			return err
 		}
 		candidate.Sites = configSites
 		return nil
 	}, func(candidate *config.Config) error {
+		attempted = true
 		if h.OnSitesChanged == nil {
 			return nil
 		}
 		return h.OnSitesChanged(candidate.Sites)
 	})
-	return err
+	return attempted, err
 }
 
 // preservePersistedRestartOnlyConfig keeps file values that are intentionally
@@ -534,6 +555,16 @@ func (h *Handler) freezeConfigWritesLocked(reason string) {
 	}
 }
 
+func (h *Handler) checkConfigWritableLocked() error {
+	if h.configWriteFrozen {
+		return fmt.Errorf("configuration writes are frozen: %s", h.configFreezeReason)
+	}
+	if ok, reason := h.clusterConfigWritable("zh-CN"); !ok {
+		return fmt.Errorf("cluster protection mode: %s", reason)
+	}
+	return nil
+}
+
 func (h *Handler) commitConfigMutation(mutate func(*config.Config) error, applyRuntime func(*config.Config) error) (*config.Config, error) {
 	h.protectionMaterializationMu.RLock()
 	defer h.protectionMaterializationMu.RUnlock()
@@ -541,11 +572,8 @@ func (h *Handler) commitConfigMutation(mutate func(*config.Config) error, applyR
 	defer h.configPersistMu.Unlock()
 	h.configMutationMu.Lock()
 	defer h.configMutationMu.Unlock()
-	if h.configWriteFrozen {
-		return nil, fmt.Errorf("configuration writes are frozen: %s", h.configFreezeReason)
-	}
-	if ok, reason := h.clusterConfigWritable("zh-CN"); !ok {
-		return nil, fmt.Errorf("cluster protection mode: %s", reason)
+	if err := h.checkConfigWritableLocked(); err != nil {
+		return nil, err
 	}
 	// Keep an independent previous snapshot for rollback; do not rely on h.currentConfig()
 	// after applyRuntime may have mutated shared nested pointers.

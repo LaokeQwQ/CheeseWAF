@@ -43,11 +43,15 @@ func (s *SQLiteStore) CreateReviewItem(ctx context.Context, item *ReviewItem) er
 	return err
 }
 
-func (s *SQLiteStore) GetReviewItem(ctx context.Context, id string) (*ReviewItem, error) {
-	row := s.db.QueryRowContext(ctx, `SELECT id,trace_id,site_id,client_ip,method,uri,category,severity,payload,
+const reviewItemByIDSQL = `SELECT id,trace_id,site_id,client_ip,method,uri,category,severity,payload,
 		protection_level,shape,source,param_name,fingerprint,status,ai_verdict,decided_by_subject,decided_by_name,decided_by_role,
-		decided_at,decision,applied_rule_id,created_at FROM review_items WHERE id=?`, id)
-	item, err := scanReviewItem(row)
+		decided_at,decision,applied_rule_id,created_at FROM review_items WHERE id=?`
+
+func (s *SQLiteStore) GetReviewItem(ctx context.Context, id string) (*ReviewItem, error) {
+	return reviewItemOrNil(scanReviewItem(s.db.QueryRowContext(ctx, reviewItemByIDSQL, id)))
+}
+
+func reviewItemOrNil(item *ReviewItem, err error) (*ReviewItem, error) {
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -143,25 +147,46 @@ func (s *SQLiteStore) ClaimReviewItem(ctx context.Context, id, decision string) 
 		return nil, fmt.Errorf("review decision claim is required")
 	}
 	token := uuid.NewString()
-	res, err := s.db.ExecContext(ctx, `UPDATE review_items SET decision_claim=?
+	item, err := s.updateReviewItem(ctx, id, `UPDATE review_items SET decision_claim=?
 		WHERE id=? AND decision_claim='' AND (status='pending' OR
 		(status='blocked' AND ? IN ('block_payload','block_uri','block_ip','block_fingerprint') AND
 			COALESCE(decision, '') <> ?))`, token, id, decision, decision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("review item disappeared after claim")
+	}
+	if err != nil || item == nil {
+		return nil, err
+	}
+	return &ReviewDecisionClaim{Item: item, Token: token}, nil
+}
+
+// Commit the conditional write only after its result can be read. A scan
+// failure must not strand a claim or consume a token needed for a retry.
+func (s *SQLiteStore) updateReviewItem(ctx context.Context, id, query string, args ...any) (*ReviewItem, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
-	n, _ := res.RowsAffected()
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
 	if n == 0 {
 		return nil, nil
 	}
-	item, err := s.GetReviewItem(ctx, id)
+	item, err := scanReviewItem(tx.QueryRowContext(ctx, reviewItemByIDSQL, id))
 	if err != nil {
 		return nil, err
 	}
-	if item == nil {
-		return nil, fmt.Errorf("review item disappeared after claim")
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
-	return &ReviewDecisionClaim{Item: item, Token: token}, nil
+	return item, nil
 }
 
 func (s *SQLiteStore) ReleaseReviewItem(ctx context.Context, id, token string) error {
@@ -185,19 +210,11 @@ func (s *SQLiteStore) CompleteReviewItem(ctx context.Context, id, token string, 
 		return nil, fmt.Errorf("review decision completion is required")
 	}
 	now := time.Now().UTC()
-	res, err := s.db.ExecContext(ctx, `UPDATE review_items SET status=?, decision=?, applied_rule_id=?,
+	return reviewItemOrNil(s.updateReviewItem(ctx, id, `UPDATE review_items SET status=?, decision=?, applied_rule_id=?,
 		decided_by_subject=?, decided_by_name=?, decided_by_role=?, decided_at=?, decision_claim=''
 		WHERE id=? AND decision_claim=?`,
 		reviewStatusForDecision(decision.Decision), decision.Decision, decision.AppliedRuleID,
-		decision.DecidedBySubject, decision.DecidedByName, decision.DecidedByRole, formatTime(now), id, token)
-	if err != nil {
-		return nil, err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return nil, nil
-	}
-	return s.GetReviewItem(ctx, id)
+		decision.DecidedBySubject, decision.DecidedByName, decision.DecidedByRole, formatTime(now), id, token))
 }
 
 func (s *SQLiteStore) DecideReviewItem(ctx context.Context, id string, decision ReviewDecision) (*ReviewItem, error) {
@@ -205,21 +222,13 @@ func (s *SQLiteStore) DecideReviewItem(ctx context.Context, id string, decision 
 		return nil, fmt.Errorf("review decision is required")
 	}
 	now := time.Now().UTC()
-	res, err := s.db.ExecContext(ctx, `UPDATE review_items SET status=?, decision=?, applied_rule_id=?,
+	return reviewItemOrNil(s.updateReviewItem(ctx, id, `UPDATE review_items SET status=?, decision=?, applied_rule_id=?,
 		decided_by_subject=?, decided_by_name=?, decided_by_role=?, decided_at=?
 		WHERE id=? AND decision_claim='' AND (status='pending' OR
 			(status='blocked' AND ? IN ('block_payload','block_uri','block_ip','block_fingerprint') AND
 				COALESCE(decision, '') <> ?))`,
 		reviewStatusForDecision(decision.Decision), decision.Decision, decision.AppliedRuleID,
-		decision.DecidedBySubject, decision.DecidedByName, decision.DecidedByRole, formatTime(now), id, decision.Decision, decision.Decision)
-	if err != nil {
-		return nil, err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return nil, nil
-	}
-	return s.GetReviewItem(ctx, id)
+		decision.DecidedBySubject, decision.DecidedByName, decision.DecidedByRole, formatTime(now), id, decision.Decision, decision.Decision))
 }
 
 func reviewStatusForDecision(decision string) string {

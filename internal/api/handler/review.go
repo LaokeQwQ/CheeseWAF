@@ -1,13 +1,16 @@
 package handler
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/api/middleware"
 	"github.com/LaokeQwQ/CheeseWAF/internal/config"
@@ -22,7 +25,7 @@ type reviewDecideRequest struct {
 
 type reviewDecisionApplication struct {
 	appliedRuleID string
-	rollback      func() error
+	rollback      func(*http.Request) error
 }
 
 func (h *Handler) ListReviewItems(w http.ResponseWriter, r *http.Request) {
@@ -30,41 +33,42 @@ func (h *Handler) ListReviewItems(w http.ResponseWriter, r *http.Request) {
 		writeData(w, map[string]any{"items": []storage.ReviewItem{}, "total": 0})
 		return
 	}
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
-	startTime, ok := parseLogTimeQuery(w, r, "start")
+	query := r.URL.Query()
+	limit, _ := strconv.Atoi(query.Get("limit"))
+	offset, _ := strconv.Atoi(query.Get("offset"))
+	startTime, ok := parseLogTimeQuery(w, query, "start")
 	if !ok {
 		return
 	}
-	endTime, ok := parseLogTimeQuery(w, r, "end")
+	endTime, ok := parseLogTimeQuery(w, query, "end")
 	if !ok {
 		return
 	}
-	afterTime, ok := parseLogTimeQuery(w, r, "after")
+	afterTime, ok := parseLogTimeQuery(w, query, "after")
 	if !ok {
 		return
 	}
-	beforeTime, ok := parseLogTimeQuery(w, r, "before")
+	beforeTime, ok := parseLogTimeQuery(w, query, "before")
 	if !ok {
 		return
 	}
-	watermarkTime, ok := parseLogTimeQuery(w, r, "watermark")
+	watermarkTime, ok := parseLogTimeQuery(w, query, "watermark")
 	if !ok {
 		return
 	}
 	items, total, err := h.Store.ListReviewItems(r.Context(), storage.ReviewFilter{
-		SiteID:        r.URL.Query().Get("site_id"),
-		Category:      r.URL.Query().Get("category"),
-		Status:        r.URL.Query().Get("status"),
-		Search:        r.URL.Query().Get("search"),
+		SiteID:        query.Get("site_id"),
+		Category:      query.Get("category"),
+		Status:        query.Get("status"),
+		Search:        query.Get("search"),
 		Start:         startTime,
 		End:           endTime,
 		AfterTime:     afterTime,
-		AfterID:       r.URL.Query().Get("after_id"),
+		AfterID:       query.Get("after_id"),
 		BeforeTime:    beforeTime,
-		BeforeID:      r.URL.Query().Get("before_id"),
+		BeforeID:      query.Get("before_id"),
 		WatermarkTime: watermarkTime,
-		WatermarkID:   r.URL.Query().Get("watermark_id"),
+		WatermarkID:   query.Get("watermark_id"),
 		Limit:         limit,
 		Offset:        offset,
 	})
@@ -126,45 +130,97 @@ func (h *Handler) DecideReviewItem(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusConflict, "REVIEW_ALREADY_DECIDED", "review item is already decided")
 		return
 	}
-	claim, err := h.Store.ClaimReviewItem(r.Context(), item.ID, decision)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "REVIEW_CLAIM_ERROR", err.Error())
+	claims, _ := r.Context().Value(middleware.UserContextKey).(*middleware.Claims)
+	decided, failure := h.completeReviewDecision(r, item.ID, decision, claims)
+	if failure != nil {
+		writeError(w, failure.status, failure.code, failure.message)
 		return
+	}
+	auditCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+	defer cancel()
+	h.writeReviewAudit(r.WithContext(auditCtx), claims, decided)
+	writeData(w, decided)
+}
+
+type reviewFailure struct {
+	status        int
+	code, message string
+}
+
+func (h *Handler) completeReviewDecision(r *http.Request, id, decision string, claims *middleware.Claims) (*storage.ReviewItem, *reviewFailure) {
+	// Keep the lock through confirmation or undo. In particular another
+	// review must not reuse a provisional list entry we may still remove.
+	// Release before audit and response I/O.
+	if decision != "allow" && decision != "block_ip" {
+		if err := h.siteMutationMu.LockContext(r.Context()); err != nil {
+			return nil, &reviewFailure{http.StatusInternalServerError, "REVIEW_CLAIM_ERROR", err.Error()}
+		}
+		defer h.siteMutationMu.Unlock()
+	}
+	claim, err := h.Store.ClaimReviewItem(r.Context(), id, decision)
+	if err != nil {
+		return nil, &reviewFailure{http.StatusInternalServerError, "REVIEW_CLAIM_ERROR", err.Error()}
 	}
 	if claim == nil || claim.Item == nil {
-		writeError(w, http.StatusConflict, "REVIEW_ALREADY_DECIDED", "review item is already being decided")
-		return
+		return nil, &reviewFailure{http.StatusConflict, "REVIEW_ALREADY_DECIDED", "review item is already being decided"}
 	}
-	item = claim.Item
+	item := claim.Item
 	application, err := h.applyReviewDecision(r, item, decision)
 	if err != nil {
-		if releaseErr := h.Store.ReleaseReviewItem(r.Context(), item.ID, claim.Token); releaseErr != nil {
-			writeError(w, http.StatusInternalServerError, "REVIEW_CLEANUP_ERROR", fmt.Sprintf("%v; release decision claim: %v", err, releaseErr))
-			return
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		defer cancel()
+		if releaseErr := h.Store.ReleaseReviewItem(cleanup, item.ID, claim.Token); releaseErr != nil {
+			return nil, &reviewFailure{http.StatusInternalServerError, "REVIEW_CLEANUP_ERROR", fmt.Sprintf("%v; release decision claim: %v", err, releaseErr)}
 		}
-		writeError(w, http.StatusBadRequest, "REVIEW_APPLY_ERROR", err.Error())
-		return
+		return nil, &reviewFailure{http.StatusBadRequest, "REVIEW_APPLY_ERROR", err.Error()}
 	}
-	claims, _ := r.Context().Value(middleware.UserContextKey).(*middleware.Claims)
-	decided, err := h.Store.CompleteReviewItem(r.Context(), item.ID, claim.Token, storage.ReviewDecision{
+	expected := storage.ReviewDecision{
 		Decision:         decision,
 		AppliedRuleID:    application.appliedRuleID,
 		DecidedBySubject: reviewSubject(claims),
 		DecidedByName:    reviewUser(claims),
 		DecidedByRole:    reviewRole(claims),
-	})
-	if err != nil {
-		_ = h.rollbackReviewDecision(r, item, application, claim.Token)
-		writeError(w, http.StatusInternalServerError, "REVIEW_DECIDE_ERROR", err.Error())
-		return
 	}
-	if decided == nil {
-		_ = h.rollbackReviewDecision(r, item, application, claim.Token)
-		writeError(w, http.StatusConflict, "REVIEW_ALREADY_DECIDED", "review item is already decided")
-		return
+	decided, err := h.Store.CompleteReviewItem(r.Context(), item.ID, claim.Token, expected)
+	if err != nil || decided == nil {
+		// A lost commit acknowledgment is not a failed write. A canceled
+		// request must not prevent either confirmation or compensation.
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		defer cancel()
+		r = r.WithContext(cleanup)
+		current, readErr := h.Store.GetReviewItem(cleanup, item.ID)
+		if readErr != nil || current == nil || current.ID != item.ID || current.SiteID != item.SiteID {
+			return nil, &reviewFailure{http.StatusInternalServerError, "REVIEW_DECIDE_ERROR", "review completion could not be confirmed"}
+		}
+		switch {
+		case matchesReviewDecision(current, expected):
+			decided = current
+		case current.Status == item.Status && current.Decision == item.Decision &&
+			current.AppliedRuleID == item.AppliedRuleID && current.DecidedAt.Equal(item.DecidedAt):
+			// Includes an unsuccessful manual follow-up on a blocked item.
+			if undoErr := h.rollbackReviewDecision(r, item, application, claim.Token); undoErr != nil {
+				return nil, &reviewFailure{http.StatusInternalServerError, "REVIEW_CLEANUP_ERROR", undoErr.Error()}
+			}
+			if err != nil {
+				return nil, &reviewFailure{http.StatusInternalServerError, "REVIEW_DECIDE_ERROR", err.Error()}
+			}
+			return nil, &reviewFailure{http.StatusConflict, "REVIEW_ALREADY_DECIDED", "review decision claim is no longer available"}
+		default:
+			// The item has moved on. Never remove a rule belonging to a
+			// confirmed or superseded decision.
+			return nil, &reviewFailure{http.StatusConflict, "REVIEW_ALREADY_DECIDED", "review item is already decided"}
+		}
 	}
-	h.writeReviewAudit(r, claims, decided)
-	writeData(w, decided)
+	return decided, nil
+}
+
+func matchesReviewDecision(item *storage.ReviewItem, d storage.ReviewDecision) bool {
+	status := "blocked"
+	if d.Decision == "allow" || d.Decision == "allow_whitelist" {
+		status = "allowed"
+	}
+	return item.Status == status && item.Decision == d.Decision && item.AppliedRuleID == d.AppliedRuleID &&
+		item.DecidedBySubject == d.DecidedBySubject && item.DecidedByName == d.DecidedByName && item.DecidedByRole == d.DecidedByRole
 }
 
 func (h *Handler) applyReviewDecision(r *http.Request, item *storage.ReviewItem, decision string) (reviewDecisionApplication, error) {
@@ -185,26 +241,7 @@ func (h *Handler) applyReviewDecision(r *http.Request, item *storage.ReviewItem,
 			Enabled:  true,
 			Priority: 20,
 		})
-		if err != nil {
-			return reviewDecisionApplication{}, err
-		}
-		return reviewDecisionApplication{appliedRuleID: id, rollback: func() error {
-			return h.rollbackSiteDecision(r, item.SiteID, func(site *storage.Site) bool {
-				filtered := make([]storage.SiteCustomRule, 0, len(site.Advanced.CustomRules))
-				removed := false
-				for _, candidate := range site.Advanced.CustomRules {
-					if candidate.ID == id {
-						removed = true
-						continue
-					}
-					filtered = append(filtered, candidate)
-				}
-				if removed {
-					site.Advanced.CustomRules = filtered
-				}
-				return removed
-			})
-		}}, nil
+		return h.reviewCustomRuleApplication(item.SiteID, id, err)
 	case "block_uri":
 		path := reviewPath(item.URI)
 		if path == "" {
@@ -219,104 +256,53 @@ func (h *Handler) applyReviewDecision(r *http.Request, item *storage.ReviewItem,
 			Enabled:  true,
 			Priority: 20,
 		})
-		if err != nil {
-			return reviewDecisionApplication{}, err
-		}
-		return reviewDecisionApplication{appliedRuleID: id, rollback: func() error {
-			return h.rollbackSiteDecision(r, item.SiteID, func(site *storage.Site) bool {
-				filtered := make([]storage.SiteCustomRule, 0, len(site.Advanced.CustomRules))
-				removed := false
-				for _, candidate := range site.Advanced.CustomRules {
-					if candidate.ID == id {
-						removed = true
-						continue
-					}
-					filtered = append(filtered, candidate)
-				}
-				if removed {
-					site.Advanced.CustomRules = filtered
-				}
-				return removed
-			})
-		}}, nil
+		return h.reviewCustomRuleApplication(item.SiteID, id, err)
 	case "block_ip":
 		id, err := h.addIPBlockRule(r, item)
 		if err != nil {
 			return reviewDecisionApplication{}, err
 		}
-		return reviewDecisionApplication{appliedRuleID: id, rollback: func() error {
-			return h.rollbackIPRule(r, id)
-		}}, nil
+		return reviewDecisionApplication{appliedRuleID: id, rollback: func(r *http.Request) error { return h.rollbackIPRule(r, id) }}, nil
 	case "block_fingerprint":
-		id, err := h.addFingerprintDeny(r, item)
-		if err != nil {
-			return reviewDecisionApplication{}, err
+		fp := strings.TrimSpace(item.Fingerprint)
+		if fp == "" {
+			return reviewDecisionApplication{}, fmt.Errorf("fingerprint is empty")
 		}
-		return reviewDecisionApplication{appliedRuleID: id, rollback: func() error {
-			return h.rollbackSiteDecision(r, item.SiteID, func(site *storage.Site) bool {
-				fingerprint := strings.TrimSpace(item.Fingerprint)
-				filtered := make([]string, 0, len(site.Advanced.SemanticPolicy.FingerprintDeny))
-				removed := false
-				for _, candidate := range site.Advanced.SemanticPolicy.FingerprintDeny {
-					if strings.EqualFold(candidate, fingerprint) {
-						removed = true
-						continue
-					}
-					filtered = append(filtered, candidate)
-				}
-				if removed {
-					site.Advanced.SemanticPolicy.FingerprintDeny = filtered
-				}
-				return removed
-			})
-		}}, nil
+		return h.addReviewListValue(r, item.SiteID, "fingerprint:"+fp, fp, func(s *storage.Site) *[]string { return &s.Advanced.SemanticPolicy.FingerprintDeny })
 	case "allow_whitelist":
-		id, err := h.addSiteAllowlist(r, item)
-		if err != nil {
-			return reviewDecisionApplication{}, err
+		if param := strings.TrimSpace(item.ParamName); param != "" {
+			return h.addReviewListValue(r, item.SiteID, "param:"+param, param, func(s *storage.Site) *[]string { return &s.Advanced.SemanticPolicy.ParamAllowlist })
 		}
-		return reviewDecisionApplication{appliedRuleID: id, rollback: func() error {
-			param := strings.TrimSpace(item.ParamName)
-			path := reviewPath(item.URI)
-			return h.rollbackSiteDecision(r, item.SiteID, func(site *storage.Site) bool {
-				if param != "" {
-					filtered := make([]string, 0, len(site.Advanced.SemanticPolicy.ParamAllowlist))
-					removed := false
-					for _, candidate := range site.Advanced.SemanticPolicy.ParamAllowlist {
-						if strings.EqualFold(candidate, param) {
-							removed = true
-							continue
-						}
-						filtered = append(filtered, candidate)
-					}
-					if removed {
-						site.Advanced.SemanticPolicy.ParamAllowlist = filtered
-					}
-					return removed
-				}
-				filtered := make([]string, 0, len(site.Advanced.SemanticPolicy.PathAllowlist))
-				removed := false
-				for _, candidate := range site.Advanced.SemanticPolicy.PathAllowlist {
-					if strings.EqualFold(candidate, path) {
-						removed = true
-						continue
-					}
-					filtered = append(filtered, candidate)
-				}
-				if removed {
-					site.Advanced.SemanticPolicy.PathAllowlist = filtered
-				}
-				return removed
-			})
-		}}, nil
+		path := reviewPath(item.URI)
+		if path == "" {
+			return reviewDecisionApplication{}, fmt.Errorf("uri is empty")
+		}
+		return h.addReviewListValue(r, item.SiteID, "path:"+path, path, func(s *storage.Site) *[]string { return &s.Advanced.SemanticPolicy.PathAllowlist })
 	default:
 		return reviewDecisionApplication{}, fmt.Errorf("unsupported decision")
 	}
 }
 
+func (h *Handler) reviewCustomRuleApplication(siteID, id string, err error) (reviewDecisionApplication, error) {
+	if err != nil {
+		return reviewDecisionApplication{}, err
+	}
+	return reviewDecisionApplication{appliedRuleID: id, rollback: func(r *http.Request) error {
+		return h.rollbackSiteDecision(r, siteID, func(site *storage.Site) bool {
+			rules := site.Advanced.CustomRules
+			i := slices.IndexFunc(rules, func(rule storage.SiteCustomRule) bool { return rule.ID == id })
+			if i < 0 {
+				return false
+			}
+			site.Advanced.CustomRules = slices.Delete(slices.Clone(rules), i, i+1)
+			return true
+		})
+	}}, nil
+}
+
 func (h *Handler) rollbackReviewDecision(r *http.Request, item *storage.ReviewItem, application reviewDecisionApplication, claimToken string) error {
 	if application.rollback != nil {
-		if err := application.rollback(); err != nil {
+		if err := application.rollback(r); err != nil {
 			return err
 		}
 	}
@@ -324,8 +310,6 @@ func (h *Handler) rollbackReviewDecision(r *http.Request, item *storage.ReviewIt
 }
 
 func (h *Handler) rollbackSiteDecision(r *http.Request, siteID string, mutate func(*storage.Site) bool) error {
-	h.siteMutationMu.Lock()
-	defer h.siteMutationMu.Unlock()
 	site, err := h.Store.GetSite(r.Context(), siteID)
 	if err != nil || site == nil {
 		return err
@@ -355,74 +339,6 @@ func (h *Handler) rollbackIPRule(r *http.Request, ruleID string) error {
 	return err
 }
 
-func (h *Handler) rollbackAppliedReviewChange(r *http.Request, item *storage.ReviewItem, appliedID string) error {
-	if item == nil || appliedID == "" {
-		return nil
-	}
-	if strings.HasPrefix(appliedID, "review-ip-") {
-		_, err := h.commitConfigMutation(func(candidate *config.Config) error {
-			filtered := candidate.Protection.IP.AccessRules[:0]
-			for _, rule := range candidate.Protection.IP.AccessRules {
-				if rule.ID != appliedID {
-					filtered = append(filtered, rule)
-				}
-			}
-			candidate.Protection.IP.AccessRules = filtered
-			return nil
-		}, h.ApplyProtectionRuntime)
-		return err
-	}
-	if strings.TrimSpace(item.SiteID) == "" {
-		return nil
-	}
-	h.siteMutationMu.Lock()
-	defer h.siteMutationMu.Unlock()
-	site, err := h.Store.GetSite(r.Context(), item.SiteID)
-	if err != nil || site == nil {
-		return err
-	}
-	if strings.HasPrefix(appliedID, "fingerprint:") {
-		value := strings.TrimPrefix(appliedID, "fingerprint:")
-		filtered := site.Advanced.SemanticPolicy.FingerprintDeny[:0]
-		for _, entry := range site.Advanced.SemanticPolicy.FingerprintDeny {
-			if entry != value {
-				filtered = append(filtered, entry)
-			}
-		}
-		site.Advanced.SemanticPolicy.FingerprintDeny = filtered
-	} else if strings.HasPrefix(appliedID, "param:") {
-		value := strings.TrimPrefix(appliedID, "param:")
-		filtered := site.Advanced.SemanticPolicy.ParamAllowlist[:0]
-		for _, entry := range site.Advanced.SemanticPolicy.ParamAllowlist {
-			if entry != value {
-				filtered = append(filtered, entry)
-			}
-		}
-		site.Advanced.SemanticPolicy.ParamAllowlist = filtered
-	} else if strings.HasPrefix(appliedID, "path:") {
-		value := strings.TrimPrefix(appliedID, "path:")
-		filtered := site.Advanced.SemanticPolicy.PathAllowlist[:0]
-		for _, entry := range site.Advanced.SemanticPolicy.PathAllowlist {
-			if entry != value {
-				filtered = append(filtered, entry)
-			}
-		}
-		site.Advanced.SemanticPolicy.PathAllowlist = filtered
-	} else {
-		filtered := site.Advanced.CustomRules[:0]
-		for _, rule := range site.Advanced.CustomRules {
-			if rule.ID != appliedID {
-				filtered = append(filtered, rule)
-			}
-		}
-		site.Advanced.CustomRules = filtered
-	}
-	if err := h.Store.UpdateSite(r.Context(), site); err != nil {
-		return err
-	}
-	return h.syncSites(r)
-}
-
 func (h *Handler) addSiteCustomRule(r *http.Request, item *storage.ReviewItem, rule storage.SiteCustomRule) (string, error) {
 	if strings.TrimSpace(item.SiteID) == "" {
 		return "", fmt.Errorf("site_id is required")
@@ -430,8 +346,6 @@ func (h *Handler) addSiteCustomRule(r *http.Request, item *storage.ReviewItem, r
 	if rule.ID == "" {
 		rule.ID = "review-" + uuid.NewString()
 	}
-	h.siteMutationMu.Lock()
-	defer h.siteMutationMu.Unlock()
 	site, err := h.Store.GetSite(r.Context(), item.SiteID)
 	if err != nil {
 		return "", err
@@ -443,121 +357,71 @@ func (h *Handler) addSiteCustomRule(r *http.Request, item *storage.ReviewItem, r
 	existing := *site
 	existing.Advanced.CustomRules = existingRules
 	site.Advanced.CustomRules = append(append([]storage.SiteCustomRule(nil), existingRules...), rule)
-	if err := h.validateCandidateSites(r, func(sites []storage.Site) []storage.Site {
-		for index := range sites {
-			if sites[index].ID == site.ID {
-				sites[index] = *site
-				return sites
-			}
-		}
-		return append(sites, *site)
-	}); err != nil {
-		return "", err
-	}
-	if err := h.Store.UpdateSite(r.Context(), site); err != nil {
-		return "", err
-	}
-	if err := h.syncSitesOrRollback(r, func() error {
-		return h.Store.UpdateSite(r.Context(), &existing)
-	}); err != nil {
+	if err := h.saveReviewSite(r, site, existing); err != nil {
 		return "", err
 	}
 	return rule.ID, nil
 }
 
-func (h *Handler) addFingerprintDeny(r *http.Request, item *storage.ReviewItem) (string, error) {
-	if strings.TrimSpace(item.SiteID) == "" {
-		return "", fmt.Errorf("site_id is required")
+// Membership is shared. If the value is already present, this decision
+// owns no change and must not remove it on failure.
+func (h *Handler) addReviewListValue(r *http.Request, siteID, id, value string, list func(*storage.Site) *[]string) (reviewDecisionApplication, error) {
+	if strings.TrimSpace(siteID) == "" {
+		return reviewDecisionApplication{}, fmt.Errorf("site_id is required")
 	}
-	fp := strings.TrimSpace(item.Fingerprint)
-	if fp == "" {
-		return "", fmt.Errorf("fingerprint is empty")
-	}
-	h.siteMutationMu.Lock()
-	defer h.siteMutationMu.Unlock()
-	site, err := h.Store.GetSite(r.Context(), item.SiteID)
+	site, err := h.Store.GetSite(r.Context(), siteID)
 	if err != nil {
-		return "", err
+		return reviewDecisionApplication{}, err
 	}
 	if site == nil {
-		return "", fmt.Errorf("site not found")
+		return reviewDecisionApplication{}, fmt.Errorf("site not found")
 	}
-	existingDeny := append([]string(nil), site.Advanced.SemanticPolicy.FingerprintDeny...)
+	current := list(site)
+	if slices.ContainsFunc(*current, func(s string) bool { return strings.EqualFold(s, value) }) {
+		return reviewDecisionApplication{appliedRuleID: id}, nil
+	}
 	existing := *site
-	existing.Advanced.SemanticPolicy.FingerprintDeny = existingDeny
-	site.Advanced.SemanticPolicy.FingerprintDeny = appendUnique(existingDeny, fp)
-	if err := h.validateCandidateSites(r, func(sites []storage.Site) []storage.Site {
-		for index := range sites {
-			if sites[index].ID == site.ID {
-				sites[index] = *site
-				return sites
+	*current = append(slices.Clone(*current), value)
+	if err := h.saveReviewSite(r, site, existing); err != nil {
+		return reviewDecisionApplication{}, err
+	}
+	return reviewDecisionApplication{appliedRuleID: id, rollback: func(r *http.Request) error {
+		return h.rollbackSiteDecision(r, siteID, func(s *storage.Site) bool {
+			entries := list(s)
+			i := slices.Index(*entries, value)
+			if i < 0 {
+				return false
 			}
-		}
-		return append(sites, *site)
-	}); err != nil {
-		return "", err
-	}
-	if err := h.Store.UpdateSite(r.Context(), site); err != nil {
-		return "", err
-	}
-	if err := h.syncSitesOrRollback(r, func() error {
-		return h.Store.UpdateSite(r.Context(), &existing)
-	}); err != nil {
-		return "", err
-	}
-	return "fingerprint:" + fp, nil
+			*entries = slices.Delete(slices.Clone(*entries), i, i+1)
+			return true
+		})
+	}}, nil
 }
 
-func (h *Handler) addSiteAllowlist(r *http.Request, item *storage.ReviewItem) (string, error) {
-	if strings.TrimSpace(item.SiteID) == "" {
-		return "", fmt.Errorf("site_id is required")
-	}
-	h.siteMutationMu.Lock()
-	defer h.siteMutationMu.Unlock()
-	site, err := h.Store.GetSite(r.Context(), item.SiteID)
-	if err != nil {
-		return "", err
-	}
-	if site == nil {
-		return "", fmt.Errorf("site not found")
-	}
-	existingPaths := append([]string(nil), site.Advanced.SemanticPolicy.PathAllowlist...)
-	existingParams := append([]string(nil), site.Advanced.SemanticPolicy.ParamAllowlist...)
-	existing := *site
-	existing.Advanced.SemanticPolicy.PathAllowlist = existingPaths
-	existing.Advanced.SemanticPolicy.ParamAllowlist = existingParams
-	if param := strings.TrimSpace(item.ParamName); param != "" {
-		site.Advanced.SemanticPolicy.ParamAllowlist = appendUnique(existingParams, param)
-	} else {
-		path := reviewPath(item.URI)
-		if path == "" {
-			return "", fmt.Errorf("uri is empty")
-		}
-		site.Advanced.SemanticPolicy.PathAllowlist = appendUnique(existingPaths, path)
-	}
+// saveReviewSite runs under the decision's site lock. The old contents
+// must be restored against the version returned by our own successful
+// write, never against the stale version we initially read.
+func (h *Handler) saveReviewSite(r *http.Request, site *storage.Site, existing storage.Site) error {
 	if err := h.validateCandidateSites(r, func(sites []storage.Site) []storage.Site {
-		for index := range sites {
-			if sites[index].ID == site.ID {
-				sites[index] = *site
+		for i := range sites {
+			if sites[i].ID == site.ID {
+				sites[i] = *site
 				return sites
 			}
 		}
 		return append(sites, *site)
 	}); err != nil {
-		return "", err
+		return err
 	}
 	if err := h.Store.UpdateSite(r.Context(), site); err != nil {
-		return "", err
+		return err
 	}
-	if err := h.syncSitesOrRollback(r, func() error {
-		return h.Store.UpdateSite(r.Context(), &existing)
-	}); err != nil {
-		return "", err
-	}
-	if strings.TrimSpace(item.ParamName) != "" {
-		return "param:" + item.ParamName, nil
-	}
-	return "path:" + reviewPath(item.URI), nil
+	return h.syncSitesOrRollback(r, func() error {
+		cleanup, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		defer cancel()
+		existing.UpdatedAt = site.UpdatedAt
+		return h.Store.UpdateSite(cleanup, &existing)
+	})
 }
 
 func (h *Handler) addIPBlockRule(r *http.Request, item *storage.ReviewItem) (string, error) {
@@ -660,19 +524,6 @@ func reviewPath(raw string) string {
 		return raw[:i]
 	}
 	return raw
-}
-
-func appendUnique(values []string, next string) []string {
-	next = strings.TrimSpace(next)
-	if next == "" {
-		return values
-	}
-	for _, value := range values {
-		if strings.EqualFold(value, next) {
-			return values
-		}
-	}
-	return append(values, next)
 }
 
 func reviewSeverity(value string) string {

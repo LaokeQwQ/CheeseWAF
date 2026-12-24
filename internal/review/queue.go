@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"log"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -19,9 +20,11 @@ type Queue struct {
 	Client         *ai.Client
 	AutoAgree      func(siteID string) bool
 	PromoteSeconds func(siteID string) int
-	ApplyBlock     func(ctx context.Context, item *storage.ReviewItem) (string, error)
-	RollbackBlock  func(ctx context.Context, item *storage.ReviewItem, ruleID string) error
-	Notify         func(ctx context.Context, title, message, target string)
+	// ApplyBlock returns the new rule ID even when a later reload fails.
+	// RollbackBlock must remove only that specific change.
+	ApplyBlock    func(ctx context.Context, item *storage.ReviewItem) (string, error)
+	RollbackBlock func(ctx context.Context, item *storage.ReviewItem, ruleID string) error
+	Notify        func(ctx context.Context, title, message, target string)
 	// AnalyzeItem is an optional test/integration hook. Production uses the
 	// bounded AI client path below.
 	AnalyzeItem func(context.Context, *storage.ReviewItem) *ai.AttackAnalysis
@@ -33,8 +36,10 @@ type Queue struct {
 	Now          func() time.Time
 	AutoAgreeTTL time.Duration
 
-	initOnce      sync.Once
 	mu            sync.Mutex
+	wg            sync.WaitGroup // admitted Enqueue calls and worker lifetimes
+	stopped       bool
+	stopWorkers   context.CancelFunc
 	jobs          chan *storage.ReviewItem
 	queued        int
 	queuedBySite  map[string]int
@@ -54,6 +59,17 @@ func (q *Queue) Enqueue(ctx context.Context, item *storage.ReviewItem) {
 	if q == nil || q.Store == nil || item == nil {
 		return
 	}
+	// Register before touching the store so shutdown cannot close it while
+	// an accepted request is still persisting its review item.
+	q.mu.Lock()
+	if q.stopped {
+		q.mu.Unlock()
+		return
+	}
+	q.wg.Add(1)
+	q.mu.Unlock()
+	defer q.wg.Done()
+
 	exists, err := q.Store.HasSimilarReview(ctx, item.SiteID, item.Category, item.Payload, item.URI)
 	if err != nil {
 		log.Printf("review pending check failed: %v", err)
@@ -74,7 +90,26 @@ func (q *Queue) Enqueue(ctx context.Context, item *storage.ReviewItem) {
 	q.submitAnalysis(item)
 }
 
-func (q *Queue) initWorkers() {
+// Stop rejects new work, cancels analysis and waits for accepted writes and
+// workers. Items without a verdict remain in the store for manual review.
+// Call Stop from the queue owner, not from an Enqueue or analysis callback.
+func (q *Queue) Stop() {
+	if q == nil {
+		return
+	}
+	q.mu.Lock()
+	if !q.stopped {
+		q.stopped = true
+		if q.stopWorkers != nil {
+			q.stopWorkers()
+			close(q.jobs)
+		}
+	}
+	q.mu.Unlock()
+	q.wg.Wait()
+}
+
+func (q *Queue) initWorkersLocked() {
 	workers := q.Workers
 	if workers <= 0 {
 		workers = defaultReviewWorkers
@@ -87,8 +122,11 @@ func (q *Queue) initWorkers() {
 	q.queuedBySite = make(map[string]int)
 	q.runningBySite = make(map[string]int)
 	q.pendingKeys = make(map[string]struct{})
+	ctx, cancel := context.WithCancel(context.Background())
+	q.stopWorkers = cancel
+	q.wg.Add(workers)
 	for i := 0; i < workers; i++ {
-		go q.worker()
+		go q.worker(ctx)
 	}
 }
 
@@ -96,11 +134,16 @@ func (q *Queue) submitAnalysis(item *storage.ReviewItem) {
 	if q == nil || item == nil {
 		return
 	}
-	q.initOnce.Do(q.initWorkers)
 	siteID := strings.TrimSpace(item.SiteID)
 	key := reviewAnalysisKey(item)
 	q.mu.Lock()
 	defer q.mu.Unlock()
+	if q.stopped {
+		return
+	}
+	if q.jobs == nil {
+		q.initWorkersLocked()
+	}
 	if _, exists := q.pendingKeys[key]; exists {
 		return
 	}
@@ -126,17 +169,23 @@ func (q *Queue) submitAnalysis(item *storage.ReviewItem) {
 	}
 }
 
-func (q *Queue) worker() {
+func (q *Queue) worker(ctx context.Context) {
+	defer q.wg.Done()
 	for item := range q.jobs {
 		siteID := strings.TrimSpace(item.SiteID)
 		key := reviewAnalysisKey(item)
 		q.mu.Lock()
 		q.queued--
 		q.queuedBySite[siteID]--
+		if q.stopped {
+			delete(q.pendingKeys, key)
+			q.mu.Unlock()
+			continue
+		}
 		q.runningBySite[siteID]++
 		q.mu.Unlock()
 
-		q.analyze(item)
+		q.analyze(ctx, item)
 
 		q.mu.Lock()
 		q.runningBySite[siteID]--
@@ -157,12 +206,15 @@ func reviewAnalysisKey(item *storage.ReviewItem) string {
 	return string(sum[:])
 }
 
-func (q *Queue) analyze(item *storage.ReviewItem) {
+func (q *Queue) analyze(parent context.Context, item *storage.ReviewItem) {
 	if q == nil || q.Store == nil || item == nil || item.ID == "" {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), defaultReviewTimeout)
+	ctx, cancel := context.WithTimeout(parent, defaultReviewTimeout)
 	defer cancel()
+	if ctx.Err() != nil {
+		return
+	}
 	var analysis *ai.AttackAnalysis
 	if q.AnalyzeItem != nil {
 		analysis = q.AnalyzeItem(ctx, item)
@@ -180,17 +232,25 @@ func (q *Queue) analyze(item *storage.ReviewItem) {
 			Payload:  item.Payload,
 		}, "")
 	}
+	// A canceled model call can return a fallback. Do not publish it as a
+	// completed verdict or start an automatic decision during shutdown.
+	if ctx.Err() != nil {
+		return
+	}
 	if err := q.Store.SetReviewAIVerdict(ctx, item.ID, formatVerdict(analysis)); err != nil {
 		log.Printf("review verdict write failed id=%s: %v", item.ID, err)
+		return
 	}
-	q.maybeAutoAgree(ctx, item, analysis)
+	if ctx.Err() == nil {
+		q.maybeAutoAgree(ctx, item, analysis)
+	}
 }
 
 func (q *Queue) maybeAutoAgree(ctx context.Context, item *storage.ReviewItem, analysis *ai.AttackAnalysis) {
 	if q == nil || q.Store == nil || item == nil || analysis == nil || q.AutoAgree == nil || q.ApplyBlock == nil {
 		return
 	}
-	if !q.AutoAgree(item.SiteID) || !HighConfidence(analysis.Risk, analysis.AIUsed) {
+	if !HighConfidence(analysis.Risk, analysis.AIUsed) || !q.AutoAgree(item.SiteID) {
 		return
 	}
 	// A hostile log field must never be able to steer the model into an
@@ -201,8 +261,30 @@ func (q *Queue) maybeAutoAgree(ctx context.Context, item *storage.ReviewItem, an
 		log.Printf("review auto-agree skipped prompt-injection-suspected item id=%s", item.ID)
 		return
 	}
-	latest, err := q.Store.GetReviewItem(ctx, item.ID)
-	if err != nil || latest == nil || latest.Status != "pending" {
+	if ctx.Err() != nil || (item.Status != "" && item.Status != "pending") {
+		return
+	}
+	// Once claimed, finish or undo the mutation under the original deadline.
+	// Stop waits rather than canceling halfway through a store update.
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(context.WithoutCancel(ctx), deadline)
+		defer cancel()
+	}
+	const decision = "block_payload"
+	claim, err := q.Store.ClaimReviewItem(ctx, item.ID, decision)
+	if err != nil {
+		log.Printf("review auto-agree claim failed id=%s: %v", item.ID, err)
+		return
+	}
+	if claim == nil || claim.Token == "" {
+		return
+	}
+	// The shared claim API also accepts some already-blocked items for
+	// manual follow-up. Automatic decisions are restricted to pending items.
+	latest := claim.Item
+	if latest == nil || latest.ID != item.ID || latest.Status != "pending" || latest.SiteID != item.SiteID {
+		q.undoAutoAgree(ctx, item, claim.Token, "", false)
 		return
 	}
 	maxAge := q.AutoAgreeTTL
@@ -216,26 +298,26 @@ func (q *Queue) maybeAutoAgree(ctx context.Context, item *storage.ReviewItem, an
 		}
 		if now.Before(latest.CreatedAt) || now.Sub(latest.CreatedAt) > maxAge {
 			log.Printf("review auto-agree skipped stale item id=%s", item.ID)
+			q.undoAutoAgree(ctx, latest, claim.Token, "", false)
 			return
 		}
 	}
 	ruleID, err := q.ApplyBlock(ctx, latest)
-	if err != nil {
-		log.Printf("review auto-agree apply failed id=%s: %v", item.ID, err)
+	if err != nil || ruleID == "" {
+		log.Printf("review auto-agree apply failed id=%s rule=%s: %v", item.ID, ruleID, err)
+		q.undoAutoAgree(ctx, latest, claim.Token, ruleID, false)
 		return
 	}
-	if _, err := q.Store.DecideReviewItem(ctx, item.ID, storage.ReviewDecision{
-		Decision:      "block_payload",
+	decided, err := q.Store.CompleteReviewItem(ctx, item.ID, claim.Token, storage.ReviewDecision{
+		Decision:      decision,
 		AppliedRuleID: ruleID,
 		DecidedByName: "auto-agree",
 		DecidedByRole: "system",
-	}); err != nil {
-		if q.RollbackBlock != nil {
-			if rollbackErr := q.RollbackBlock(ctx, latest, ruleID); rollbackErr != nil {
-				log.Printf("review auto-agree rollback failed id=%s rule=%s: %v", item.ID, ruleID, rollbackErr)
-			}
-		}
-		log.Printf("review auto-agree decide failed id=%s: %v", item.ID, err)
+	})
+	if err != nil || decided == nil || decided.ID != item.ID || decided.Status != "blocked" ||
+		decided.Decision != decision || decided.AppliedRuleID != ruleID {
+		log.Printf("review auto-agree completion unconfirmed id=%s rule=%s: %v", item.ID, ruleID, err)
+		q.undoAutoAgree(ctx, latest, claim.Token, ruleID, true)
 		return
 	}
 	if q.Notify != nil {
@@ -243,23 +325,83 @@ func (q *Queue) maybeAutoAgree(ctx context.Context, item *storage.ReviewItem, an
 	}
 }
 
+func (q *Queue) undoAutoAgree(parent context.Context, item *storage.ReviewItem, token, ruleID string, verifyCompletion bool) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(parent), 5*time.Second)
+	defer cancel()
+	if verifyCompletion {
+		// The commit acknowledgment can be lost. A failed call does not
+		// prove that the write failed. Never undo a completed decision.
+		current, err := q.Store.GetReviewItem(ctx, item.ID)
+		if err != nil || current == nil || current.Status != "pending" {
+			log.Printf("review auto-agree left rule intact: decision no longer pending or unavailable id=%s rule=%s: %v", item.ID, ruleID, err)
+			return
+		}
+	}
+	if ruleID != "" && ruleID != item.AppliedRuleID {
+		// Keep the reservation until rollback succeeds, just as for a
+		// manual decision. Releasing it sooner could permit a second rule.
+		if q.RollbackBlock == nil {
+			log.Printf("review auto-agree rollback unavailable id=%s rule=%s", item.ID, ruleID)
+			return
+		}
+		if err := q.RollbackBlock(ctx, item, ruleID); err != nil {
+			log.Printf("review auto-agree rollback failed id=%s rule=%s: %v", item.ID, ruleID, err)
+			return
+		}
+	}
+	if err := q.Store.ReleaseReviewItem(ctx, item.ID, token); err != nil {
+		log.Printf("review auto-agree release failed id=%s: %v", item.ID, err)
+	}
+}
+
+// SQLite and PostgreSQL both cap review verdicts at 2,000 bytes.
+const maxVerdictBytes = 2000
+
+type storedVerdict struct {
+	AIUsed    bool     `json:"ai_used"`
+	Signals   []string `json:"prompt_injection_signals"`
+	Suspected bool     `json:"prompt_injection_suspected"`
+	Risk      string   `json:"risk"`
+	Summary   string   `json:"summary"`
+}
+
+func (v storedVerdict) encode() []byte {
+	// Only strings, booleans and a string slice are serialized.
+	data, _ := json.Marshal(v)
+	return data
+}
+
 func formatVerdict(analysis *ai.AttackAnalysis) string {
 	if analysis == nil {
 		return ""
 	}
-	payload, err := json.Marshal(map[string]any{
-		"risk":                       strings.TrimSpace(analysis.Risk),
-		"summary":                    strings.TrimSpace(analysis.Summary),
-		"ai_used":                    analysis.AIUsed,
-		"prompt_injection_suspected": analysis.PromptInjectionSuspected,
-		"prompt_injection_signals":   analysis.PromptInjectionSignals,
+	summary := strings.TrimSpace(analysis.Summary)
+	v := storedVerdict{
+		AIUsed:    analysis.AIUsed,
+		Signals:   analysis.PromptInjectionSignals,
+		Suspected: analysis.PromptInjectionSuspected,
+		Risk:      strings.TrimSpace(analysis.Risk),
+		Summary:   summary[:min(len(summary), maxVerdictBytes)],
+	}
+	if data := v.encode(); len(data) <= maxVerdictBytes {
+		return string(data)
+	}
+
+	// Keep the longest whole-rune prefix that fits *after* JSON escaping.
+	// Bound the search even when an integration supplies a very long summary.
+	runes := []rune(v.Summary)
+	v.Summary = ""
+	if len(v.encode()) > maxVerdictBytes {
+		// Nonstandard metadata alone exceeded the storage limit.
+		v.Signals = nil
+		if len(v.encode()) > maxVerdictBytes {
+			v.Risk = "unknown"
+		}
+	}
+	n := sort.Search(len(runes), func(i int) bool {
+		v.Summary = string(runes[:i+1])
+		return len(v.encode()) > maxVerdictBytes
 	})
-	if err != nil {
-		return strings.TrimSpace(analysis.Summary)
-	}
-	text := string(payload)
-	if len(text) > 2000 {
-		return text[:2000]
-	}
-	return text
+	v.Summary = string(runes[:n])
+	return string(v.encode())
 }

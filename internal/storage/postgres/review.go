@@ -11,6 +11,7 @@ import (
 )
 
 const reviewColumns = "id,trace_id,site_id,client_ip,method,uri,category,severity,payload,protection_level,shape,source,param_name,fingerprint,status,ai_verdict,decided_by_subject,decided_by_name,decided_by_role,decided_at,decision,applied_rule_id,created_at"
+const reviewItemByIDSQL = "SELECT " + reviewColumns + " FROM review_items WHERE id=?"
 
 func scanReview(row scanner) (*storage.ReviewItem, error) {
 	var v storage.ReviewItem
@@ -48,11 +49,14 @@ func (s *Store) GetReviewItem(ctx context.Context, id string) (*storage.ReviewIt
 	if s == nil || s.db == nil || ctx == nil {
 		return nil, ErrInvalidStore
 	}
-	v, e := scanReview(s.row(ctx, "SELECT "+reviewColumns+" FROM review_items WHERE id=?", id))
-	if errors.Is(e, sql.ErrNoRows) {
+	return reviewItemOrNil(scanReview(s.row(ctx, reviewItemByIDSQL, id)))
+}
+
+func reviewItemOrNil(item *storage.ReviewItem, err error) (*storage.ReviewItem, error) {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
-	return v, e
+	return item, err
 }
 func (s *Store) ListReviewItems(ctx context.Context, f storage.ReviewFilter) ([]storage.ReviewItem, int64, error) {
 	if s == nil || s.db == nil || ctx == nil {
@@ -144,26 +148,45 @@ func (s *Store) ClaimReviewItem(ctx context.Context, id, decision string) (*stor
 		return nil, errors.New("review decision claim is required")
 	}
 	token := uuid.NewString()
-	res, e := s.exec(ctx, "UPDATE review_items SET decision_claim=? WHERE id=? AND decision_claim='' AND (status='pending' OR (status='blocked' AND ? IN ('block_payload','block_uri','block_ip','block_fingerprint') AND COALESCE(decision,'') <> ?))", token, id, decision, decision)
-	if e != nil {
-		return nil, e
+	item, err := s.updateReviewItem(ctx, id, "UPDATE review_items SET decision_claim=? WHERE id=? AND decision_claim='' AND (status='pending' OR (status='blocked' AND ? IN ('block_payload','block_uri','block_ip','block_fingerprint') AND COALESCE(decision,'') <> ?))", token, id, decision, decision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, errors.New("review item disappeared after claim")
 	}
-	n, e := res.RowsAffected()
-	if e != nil {
-		return nil, e
+	if err != nil || item == nil {
+		return nil, err
+	}
+	return &storage.ReviewDecisionClaim{Item: item, Token: token}, nil
+}
+
+// Commit the conditional write only after its result can be read. A scan
+// failure must not strand a claim or consume a token needed for a retry.
+func (s *Store) updateReviewItem(ctx context.Context, id, query string, args ...any) (*storage.ReviewItem, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, rebind(query), args...)
+	if err != nil {
+		return nil, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
 	}
 	if n == 0 {
 		return nil, nil
 	}
-	item, e := s.GetReviewItem(ctx, id)
-	if e != nil {
-		return nil, e
+	item, err := scanReview(tx.QueryRowContext(ctx, rebind(reviewItemByIDSQL), id))
+	if err != nil {
+		return nil, err
 	}
-	if item == nil {
-		return nil, errors.New("review item disappeared after claim")
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
-	return &storage.ReviewDecisionClaim{Item: item, Token: token}, nil
+	return item, nil
 }
+
 func (s *Store) ReleaseReviewItem(ctx context.Context, id, token string) error {
 	if s == nil || s.db == nil || ctx == nil {
 		return ErrInvalidStore
@@ -197,18 +220,7 @@ func (s *Store) CompleteReviewItem(ctx context.Context, id, token string, d stor
 	if strings.TrimSpace(id) == "" || strings.TrimSpace(token) == "" || strings.TrimSpace(d.Decision) == "" {
 		return nil, errors.New("review decision completion is required")
 	}
-	res, e := s.exec(ctx, "UPDATE review_items SET status=?,decision=?,applied_rule_id=?,decided_by_subject=?,decided_by_name=?,decided_by_role=?,decided_at=?,decision_claim='' WHERE id=? AND decision_claim=?", decisionStatus(d.Decision), d.Decision, d.AppliedRuleID, d.DecidedBySubject, d.DecidedByName, d.DecidedByRole, time.Now().UTC(), id, token)
-	if e != nil {
-		return nil, e
-	}
-	n, e := res.RowsAffected()
-	if e != nil {
-		return nil, e
-	}
-	if n == 0 {
-		return nil, nil
-	}
-	return s.GetReviewItem(ctx, id)
+	return reviewItemOrNil(s.updateReviewItem(ctx, id, "UPDATE review_items SET status=?,decision=?,applied_rule_id=?,decided_by_subject=?,decided_by_name=?,decided_by_role=?,decided_at=?,decision_claim='' WHERE id=? AND decision_claim=?", decisionStatus(d.Decision), d.Decision, d.AppliedRuleID, d.DecidedBySubject, d.DecidedByName, d.DecidedByRole, time.Now().UTC(), id, token))
 }
 func (s *Store) DecideReviewItem(ctx context.Context, id string, d storage.ReviewDecision) (*storage.ReviewItem, error) {
 	if s == nil || s.db == nil || ctx == nil {
@@ -217,18 +229,7 @@ func (s *Store) DecideReviewItem(ctx context.Context, id string, d storage.Revie
 	if strings.TrimSpace(id) == "" || strings.TrimSpace(d.Decision) == "" {
 		return nil, errors.New("review decision is required")
 	}
-	res, e := s.exec(ctx, "UPDATE review_items SET status=?,decision=?,applied_rule_id=?,decided_by_subject=?,decided_by_name=?,decided_by_role=?,decided_at=? WHERE id=? AND decision_claim='' AND (status='pending' OR (status='blocked' AND ? IN ('block_payload','block_uri','block_ip','block_fingerprint') AND COALESCE(decision,'') <> ?))", decisionStatus(d.Decision), d.Decision, d.AppliedRuleID, d.DecidedBySubject, d.DecidedByName, d.DecidedByRole, time.Now().UTC(), id, d.Decision, d.Decision)
-	if e != nil {
-		return nil, e
-	}
-	n, e := res.RowsAffected()
-	if e != nil {
-		return nil, e
-	}
-	if n == 0 {
-		return nil, nil
-	}
-	return s.GetReviewItem(ctx, id)
+	return reviewItemOrNil(s.updateReviewItem(ctx, id, "UPDATE review_items SET status=?,decision=?,applied_rule_id=?,decided_by_subject=?,decided_by_name=?,decided_by_role=?,decided_at=? WHERE id=? AND decision_claim='' AND (status='pending' OR (status='blocked' AND ? IN ('block_payload','block_uri','block_ip','block_fingerprint') AND COALESCE(decision,'') <> ?))", decisionStatus(d.Decision), d.Decision, d.AppliedRuleID, d.DecidedBySubject, d.DecidedByName, d.DecidedByRole, time.Now().UTC(), id, d.Decision, d.Decision))
 }
 func escapeLike(v string) string {
 	v = strings.ReplaceAll(v, "\\", "\\\\")
