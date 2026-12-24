@@ -835,6 +835,44 @@ const (
 	maxSimpleQueryPairs = 12
 )
 
+// Every ranking anchor consumes at least one of these ASCII literals. A
+// matching hint never decides a score or a window: the original regexp
+// does. Longer hints avoid treating dots in versions, JSON colons and
+// ordinary hyphens as sufficient reasons to scan an entire value.
+// TestRawCoverageHints checks each regexp branch, including case folding.
+var rawCoverageHints = [256][]string{
+	'$': {"$"}, '<': {"<"}, ';': {";"}, '&': {"&&"}, '|': {"|"},
+	'%': {"%2e"}, '=': {"="}, '/': {"/"}, '.': {"..", ".ini"},
+	'{': {"{"}, '(': {"()"}, '@': {"@@"}, '-': {"-config"}, '0': {"0x"},
+	'd': {"doc", "data"}, 'e': {"env"}, 'f': {"from"}, 'g': {"group"}, 'j': {"java"},
+	'o': {"order"}, 't': {"table"}, 'u': {"union"}, 'w': {"when"},
+}
+
+func coverageLower(c byte) byte {
+	if c >= 'A' && c <= 'Z' {
+		return c + ('a' - 'A')
+	}
+	return c
+}
+
+func mayHaveRawCoverage[T string | []byte](raw T) bool {
+	for i := 0; i < len(raw); i++ {
+	next:
+		for _, hint := range rawCoverageHints[coverageLower(raw[i])] {
+			if len(hint) > len(raw)-i {
+				continue
+			}
+			for j := 1; j < len(hint); j++ {
+				if coverageLower(raw[i+j]) != hint[j] {
+					continue next
+				}
+			}
+			return true
+		}
+	}
+	return false
+}
+
 // rawCoverageSignal is not a detector or block decision. It only selects the
 // most useful bounded window from an oversized value and promotes suspicious
 // inputs when a request exceeds the global candidate budget. Final decisions
@@ -1366,7 +1404,7 @@ func priorityInputPoints(groups [][]InputPoint) []InputPoint {
 
 func inputCoverageScore(input InputPoint) int {
 	score := 0
-	if rawCoverageSignal.MatchString(input.Raw) {
+	if mayHaveRawCoverage(input.Raw) && rawCoverageSignal.MatchString(input.Raw) {
 		score += 100
 	}
 	if needsDeepDecode(input.Raw) {
@@ -1496,6 +1534,9 @@ func clipRawBytes(raw []byte) string {
 // are streamed one at a time, so marker-flooding documents use constant
 // temporary memory while still allowing a later high-confidence anchor to win.
 func bestRawCoverageMatch(raw string) []int {
+	if !mayHaveRawCoverage(raw) {
+		return nil
+	}
 	var best []int
 	bestScore := -1
 	searchStart := 0
@@ -1516,6 +1557,9 @@ func bestRawCoverageMatch(raw string) []int {
 }
 
 func bestRawCoverageMatchBytes(raw []byte) []int {
+	if !mayHaveRawCoverage(raw) {
+		return nil
+	}
 	var best []int
 	bestScore := -1
 	searchStart := 0

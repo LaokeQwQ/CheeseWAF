@@ -3,8 +3,11 @@ package semantic
 import (
 	"bytes"
 	"encoding/binary"
+	"net/http/httptest"
 	"strconv"
 	"testing"
+
+	"github.com/LaokeQwQ/CheeseWAF/internal/engine"
 )
 
 func BenchmarkGRPCEmptyFrames(b *testing.B) {
@@ -70,6 +73,51 @@ func BenchmarkGRPCCatalogFields(b *testing.B) {
 					b.Fatal("missing field or coverage metadata")
 				}
 			}
+		})
+	}
+}
+
+// BenchmarkCatalogCandidates includes ranking and decoding after the wire
+// walk. The order labels exercise the full ranking regexp even when the
+// values are ordinary catalog labels.
+func BenchmarkCatalogCandidates(b *testing.B) {
+	for _, tc := range []struct {
+		name, prefix string
+		count, kinds int
+	}{
+		{"small", "item", 32, 32},
+		{"rotating", "item", 4096, 8},
+		{"unique", "item", 4096, 4096},
+		{"product", "product-", 4096, 4096},
+		{"dotted", "product.", 4096, 4096},
+		{"order", "order-", 4096, 4096},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			body := make([]byte, 5, 5+14*tc.count)
+			for i := range tc.count {
+				tag := tc.prefix + strconv.Itoa(i%tc.kinds)
+				body = append(body, 10, byte(len(tag)))
+				body = append(body, tag...)
+			}
+			binary.BigEndian.PutUint32(body[1:], uint32(len(body)-5))
+			req := httptest.NewRequest("POST", "/catalog.Catalog/List", nil)
+			req.ProtoMajor, req.ProtoMinor = 2, 0
+			req.Header.Set("Content-Type", "application/grpc")
+			b.SetBytes(int64(len(body)))
+			b.ReportAllocs()
+			var count int
+			for b.Loop() {
+				ctx := &engine.RequestContext{Request: req, DecodedBody: body}
+				got := extractCandidates(ctx)
+				if len(got) == 0 || len(got) > maxCandidates || tc.count > maxCandidates && ctx.Metadata["semantic_input_incomplete"] != true {
+					b.Fatalf("unexpected candidate accounting %d", len(got))
+				}
+				if count != 0 && count != len(got) {
+					b.Fatalf("unstable count %d vs %d", count, len(got))
+				}
+				count = len(got)
+			}
+			b.ReportMetric(float64(count), "candidates/op")
 		})
 	}
 }
