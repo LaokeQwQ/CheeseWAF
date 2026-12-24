@@ -8,15 +8,20 @@ import (
 	"unicode/utf8"
 )
 
-// Each literal must be matched by the byte filter under every Unicode
-// simple fold allowed by the regexp. In particular a character that also
-// folds to a non-ASCII rune is not suitable for an ASCII-only hint.
+// The masks describe necessary evidence, not whether a value matches.
+// A concatenation guarantees the union of required masks; alternatives
+// guarantee only their intersection. Optional and unfamiliar operations
+// contribute nothing. The precheck is monotone under concatenation.
 func TestRawCoverageHints(t *testing.T) {
 	for key, hints := range rawCoverageHints {
-		for _, hint := range hints {
-			if hint == "" || int(hint[0]) != key || strings.ToLower(hint) != hint {
-				t.Fatalf("unexpected hint %q at index %d", hint, key)
+		for _, h := range hints {
+			hint := h.text
+			if hint == "" || int(hint[0]) != key || strings.ToLower(hint) != hint ||
+				h.evidence == 0 || h.evidence&^coverageReady != 0 {
+				t.Fatalf("unexpected hint %v at index %d", h, key)
 			}
+			// If any rune can fold out of ASCII, a byte mask cannot
+			// prove a necessary condition for case-insensitive matching.
 			for _, first := range hint {
 				for c := first; ; {
 					if c >= utf8.RuneSelf || rune(coverageLower(byte(c))) != first {
@@ -29,55 +34,84 @@ func TestRawCoverageHints(t *testing.T) {
 				}
 			}
 			for _, value := range []string{hint, "123" + strings.ToUpper(hint), "商品" + hint + "42"} {
-				if !mayHaveRawCoverage(value) || !mayHaveRawCoverage([]byte(value)) {
-					t.Errorf("missed hint in %q", value)
+				if rawCoverageEvidence(value)&h.evidence != h.evidence ||
+					rawCoverageEvidence([]byte(value))&h.evidence != h.evidence {
+					t.Errorf("missed %q in %q", hint, value)
 				}
 			}
 		}
 	}
 
-	// Prove the necessary condition on all alternatives, not just examples.
-	// Optional terms, character classes and unfamiliar operations cannot
-	// justify skipping a scan. Update hints or remove the optimization when
-	// a new pattern cannot be proved here.
 	re, err := syntax.Parse(rawCoverageSignal.String(), syntax.Perl)
 	if err != nil {
 		t.Fatal(err)
 	}
-	var required func(*syntax.Regexp) bool
-	required = func(r *syntax.Regexp) bool {
+	var required func(*syntax.Regexp) coverageEvidence
+	required = func(r *syntax.Regexp) coverageEvidence {
 		switch r.Op {
 		case syntax.OpLiteral:
-			return mayHaveRawCoverage(string(r.Rune))
+			return rawCoverageEvidence(string(r.Rune))
 		case syntax.OpConcat:
+			var bits coverageEvidence
 			for _, sub := range r.Sub {
-				if required(sub) {
-					return true
-				}
+				bits |= required(sub)
 			}
+			return bits
 		case syntax.OpAlternate:
+			bits := coverageReady
 			for _, sub := range r.Sub {
-				if !required(sub) {
-					return false
-				}
+				bits &= required(sub)
 			}
-			return true
+			return bits
 		case syntax.OpCapture, syntax.OpPlus:
 			return required(r.Sub[0])
 		case syntax.OpRepeat:
-			return r.Min > 0 && required(r.Sub[0])
+			if r.Min > 0 {
+				return required(r.Sub[0])
+			}
 		}
-		return false
+		return 0
 	}
-	if !required(re) {
+	if required(re) != coverageReady {
 		if re.Op == syntax.OpAlternate {
 			for _, sub := range re.Sub {
-				if !required(sub) {
-					t.Errorf("no required hint for %v", sub)
+				if required(sub) != coverageReady {
+					t.Errorf("insufficient evidence for %v", sub)
 				}
 			}
 		}
-		t.Fatal("not every coverage anchor requires a hint")
+		t.Fatal("not every coverage anchor requires both bits")
+	}
+}
+
+func TestRawCoverageHintCombinations(t *testing.T) {
+	// Hints may span literals and may occur in either order. Prove that
+	// splitting any of these values cannot add a bit not present in the
+	// complete value, which the concatenation check relies on.
+	for _, tc := range []struct {
+		want   coverageEvidence
+		values []string
+	}{
+		{0, []string{"inventory/stock/123", "item-123", "version.89"}},
+		{coverageWord, []string{"order-123", "team-group", "documentation-1", "Java", "product.data", "fromYou", "table_3", "union2", "when"}},
+		{coverageCompanion, []string{"ca-123", "standby-", "name:tea", "picker.7"}},
+		{coverageReady, []string{"ORDER-by-category", "DOC-picker.7", "color=green", "By: group", "catalog-when", "java:tea", "file.env", "drop tablecloth", "Order:123"}},
+	} {
+		for _, value := range tc.values {
+			got := rawCoverageEvidence(value)
+			if got != tc.want || got != rawCoverageEvidence([]byte(value)) {
+				t.Errorf("%q: got %b; want %b", value, got, tc.want)
+			}
+			if got != coverageReady && rawCoverageSignal.MatchString(value) {
+				t.Errorf("missing ranking evidence in %q", value)
+			}
+			for i := 0; i <= len(value); i++ {
+				parts := rawCoverageEvidence(value[:i]) | rawCoverageEvidence(value[i:])
+				if got&parts != parts {
+					t.Errorf("split %q at %d: got %b, want at least %b", value, i, got, parts)
+				}
+			}
+		}
 	}
 }
 

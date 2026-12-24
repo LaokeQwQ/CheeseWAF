@@ -835,17 +835,58 @@ const (
 	maxSimpleQueryPairs = 12
 )
 
-// Every ranking anchor consumes at least one of these ASCII literals. A
-// matching hint never decides a score or a window: the original regexp
-// does. Longer hints avoid treating dots in versions, JSON colons and
-// ordinary hyphens as sufficient reasons to scan an entire value.
-// TestRawCoverageHints checks each regexp branch, including case folding.
-var rawCoverageHints = [256][]string{
-	'$': {"$"}, '<': {"<"}, ';': {";"}, '&': {"&&"}, '|': {"|"},
-	'%': {"%2e"}, '=': {"="}, '/': {"/"}, '.': {"..", ".ini"},
-	'{': {"{"}, '(': {"()"}, '@': {"@@"}, '-': {"-config"}, '0': {"0x"},
-	'd': {"doc", "data"}, 'e': {"env"}, 'f': {"from"}, 'g': {"group"}, 'j': {"java"},
-	'o': {"order"}, 't': {"table"}, 'u': {"union"}, 'w': {"when"},
+// The ranking regexp has a large set of alternatives. Scanning every
+// ordinary catalog label is expensive. Each branch needs either a distinct
+// literal (both bits) or two fragments. For example, an order label alone
+// is not enough; a second fragment must exist somewhere in the input.
+//
+// Fragments need not be related, adjacent or in order. A positive hint
+// always falls back to the original regexp for the actual window or score.
+// TestRawCoverageHints checks the necessary condition for every alternative.
+type coverageEvidence uint8
+
+const (
+	coverageWord coverageEvidence = 1 << iota
+	coverageCompanion
+	coverageReady = coverageWord | coverageCompanion
+)
+
+type coverageHint struct {
+	text     string
+	evidence coverageEvidence
+}
+
+var rawCoverageHints = [256][]coverageHint{
+	'$': {{"$", coverageReady}},
+	'%': {{"%2e", coverageReady}},
+	'&': {{"&&", coverageReady}},
+	'(': {{"()", coverageReady}},
+	'-': {{"-config", coverageReady}},
+	'.': {{"..", coverageReady}, {".ini", coverageReady}},
+	'/': {{"/id_r", coverageReady}},
+	'0': {{"0x", coverageReady}},
+	':': {{"://", coverageReady}, {":", coverageCompanion}},
+	';': {{";", coverageReady}},
+	'<': {{"<", coverageReady}},
+	'=': {{"=", coverageReady}},
+	'@': {{"@@", coverageReady}},
+	'a': {{"account/", coverageReady}},
+	'b': {{"by", coverageCompanion}},
+	'c': {{"credential", coverageReady}, {"ca", coverageCompanion}},
+	'd': {{"doc", coverageWord}, {"data", coverageWord}},
+	'e': {{"etc/", coverageReady}, {"env", coverageReady}, {"ele", coverageCompanion}, {"er.", coverageCompanion}},
+	'f': {{"from", coverageWord}},
+	'g': {{"group", coverageWord}},
+	'j': {{"java", coverageWord}},
+	'o': {{"order", coverageWord}},
+	'p': {{"proc/", coverageReady}},
+	'r': {{"rop", coverageCompanion}},
+	't': {{"table", coverageWord}},
+	'u': {{"union", coverageWord}},
+	'v': {{"var/log/", coverageReady}},
+	'w': {{"when", coverageWord}},
+	'{': {{"{", coverageReady}},
+	'|': {{"|", coverageReady}},
 }
 
 func coverageLower(c byte) byte {
@@ -856,9 +897,15 @@ func coverageLower(c byte) byte {
 }
 
 func mayHaveRawCoverage[T string | []byte](raw T) bool {
+	return rawCoverageEvidence(raw) == coverageReady
+}
+
+func rawCoverageEvidence[T string | []byte](raw T) coverageEvidence {
+	var evidence coverageEvidence
 	for i := 0; i < len(raw); i++ {
 	next:
-		for _, hint := range rawCoverageHints[coverageLower(raw[i])] {
+		for _, entry := range rawCoverageHints[coverageLower(raw[i])] {
+			hint := entry.text
 			if len(hint) > len(raw)-i {
 				continue
 			}
@@ -867,10 +914,13 @@ func mayHaveRawCoverage[T string | []byte](raw T) bool {
 					continue next
 				}
 			}
-			return true
+			evidence |= entry.evidence
+			if evidence == coverageReady {
+				return evidence
+			}
 		}
 	}
-	return false
+	return evidence
 }
 
 // rawCoverageSignal is not a detector or block decision. It only selects the

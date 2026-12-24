@@ -78,8 +78,9 @@ func BenchmarkGRPCCatalogFields(b *testing.B) {
 }
 
 // BenchmarkCatalogCandidates includes ranking and decoding after the wire
-// walk. The order labels exercise the full ranking regexp even when the
-// values are ordinary catalog labels.
+// walk. Keep controls which force the full regexp for ordinary data:
+// attribute labels carry "=" and the documentation frame length happens
+// to contain a semicolon. Both the envelope and fields must be considered.
 func BenchmarkCatalogCandidates(b *testing.B) {
 	for _, tc := range []struct {
 		name, prefix string
@@ -91,6 +92,11 @@ func BenchmarkCatalogCandidates(b *testing.B) {
 		{"product", "product-", 4096, 4096},
 		{"dotted", "product.", 4096, 4096},
 		{"order", "order-", 4096, 4096},
+		{"warehouse", "inventory/stock/", 4096, 4096},
+		{"device", "device-data.", 4096, 4096},
+		{"standby", "standby-", 4096, 4096},
+		{"document", "documentation-", 4096, 4096},
+		{"attribute", "color=green-", 4096, 4096},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
 			body := make([]byte, 5, 5+14*tc.count)
