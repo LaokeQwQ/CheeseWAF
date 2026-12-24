@@ -214,31 +214,34 @@ func (a *Analyzer) Detect(ctx context.Context, reqCtx *engine.RequestContext) (*
 	profile := classifySemanticProtocol(reqCtx.Request, reqCtx.DecodedBody)
 	recordSemanticProtocolProfile(reqCtx, profile)
 
-	path, pathOK := engine.NormalizeRequestPath(reqCtx.Request.URL.Path)
-	cleanedPath := path
-	if reqCtx.NormalizedPath != "" {
-		path, pathOK = reqCtx.NormalizedPath, true
-	}
-	if pathOK && pathAllowlisted(path, a.pathAllowlist) && routingPathsAllowlisted(reqCtx.Request.URL.Path, cleanedPath, a.pathAllowlist) {
-		if reqCtx.Metadata == nil {
-			reqCtx.Metadata = map[string]any{}
+	if len(a.pathAllowlist) != 0 {
+		path, pathOK := engine.NormalizeRequestPath(reqCtx.Request.URL.Path)
+		cleanedPath := path
+		if reqCtx.NormalizedPath != "" {
+			path, pathOK = reqCtx.NormalizedPath, true
 		}
-		reqCtx.Metadata["semantic_skipped"] = "path_allowlist"
-		ProcessMetrics().RecordAllowlistSkip("path")
-		return nil, nil
+		if pathOK && pathAllowlisted(path, a.pathAllowlist) && routingPathsAllowlisted(reqCtx.Request.URL.Path, cleanedPath, a.pathAllowlist) {
+			if reqCtx.Metadata == nil {
+				reqCtx.Metadata = map[string]any{}
+			}
+			reqCtx.Metadata["semantic_skipped"] = "path_allowlist"
+			ProcessMetrics().RecordAllowlistSkip("path")
+			return nil, nil
+		}
 	}
 
 	candidates := extractCandidatesWithProfile(reqCtx, a.paramAllowlist, a.decodeDepth, profile)
 	inputIncompleteErr := semanticInputIncompleteError(reqCtx)
-	report, best, haveBest, incomplete := a.analyzeAllCandidates(ctx, candidates)
+	merged, incomplete := a.scanCandidates(ctx, candidates)
+	report, best, haveBest := merged.report, merged.best, merged.haveBest
 	if reqCtx.Metadata == nil {
 		reqCtx.Metadata = map[string]any{}
 	}
 	if os.Getenv("CHEESEWAF_SEMANTIC_DEBUG_METADATA") == "1" {
-		reqCtx.Metadata["semantic_analysis"] = report
+		reqCtx.Metadata["semantic_analysis"] = merged.fullReport(candidates)
 	} else {
 		reqCtx.Metadata["semantic_analysis_summary"] = map[string]any{
-			"inputs": len(report.Inputs), "hits": len(report.Hits), "anomaly_score": report.AnomalyScore,
+			"inputs": merged.inputCount, "hits": len(report.Hits), "anomaly_score": report.AnomalyScore,
 		}
 	}
 	if report.AnomalyScore > 0 {
@@ -345,29 +348,21 @@ func reviewCandidateMap(hit Hit, level int) map[string]any {
 	}
 }
 
-// analyzeAllCandidates runs field analysis. Multi-field requests use a bounded
-// worker pool so multi-core CPUs scan independent parameters concurrently while
-// preserving FP-first merge rules and stable Input ordering.
-// incomplete is true when the context cancelled or the explicitly enabled
-// fast-abort policy stopped the scan before every field was analyzed.
-// best is only meaningful when haveBest is true; returning it by value keeps the
-// winning Hit off the heap (the previous *Hit escaped on every hit).
-func (a *Analyzer) analyzeAllCandidates(ctx context.Context, candidates []semanticCandidate) (AnalysisReport, Hit, bool, bool) {
-	var merge candidateMerge
-	merge.report.Inputs = make([]InputPoint, 0, len(candidates))
+// scanCandidates runs the same ordered merge for the sequential and worker
+// paths. Inputs are always a prefix of candidates; materialize the duplicate
+// InputPoint slice only for a detailed report.
+func (a *Analyzer) scanCandidates(ctx context.Context, candidates []semanticCandidate) (candidateMerge, bool) {
+	merge := candidateMerge{inputCount: len(candidates)}
 	if len(candidates) == 0 {
-		return merge.report, Hit{}, false, false
+		return merge, false
 	}
 	// A request that is already over budget must not enter any scan path. Apart
 	// from avoiding needless regex/cache work during cancellation storms, this
 	// keeps the report contract consistent across tiny, mid-size, and pooled
 	// requests: every extracted input remains visible, but no candidate is
 	// presented as analyzed.
-	if err := ctx.Err(); err != nil {
-		for _, candidate := range candidates {
-			merge.report.Inputs = append(merge.report.Inputs, candidate.input)
-		}
-		return merge.report, Hit{}, false, true
+	if ctx.Err() != nil {
+		return merge, true
 	}
 
 	// Sequential for tiny requests (lower scheduling overhead). Keeps the
@@ -375,12 +370,13 @@ func (a *Analyzer) analyzeAllCandidates(ctx context.Context, candidates []semant
 	// from scanning past a decided block.
 	if len(candidates) < 3 {
 		incomplete := false
+		merge.inputCount = 0
 		for _, candidate := range candidates {
 			if err := ctx.Err(); err != nil {
 				incomplete = true
 				break
 			}
-			merge.report.Inputs = append(merge.report.Inputs, candidate.input)
+			merge.inputCount++
 			merge.add(a.mode, a, a.analyzeCandidate(candidate))
 			if a.mode == "block" && merge.haveBest &&
 				merge.best.Severity >= engine.SeverityCritical && merge.best.Confidence >= 0.92 {
@@ -388,7 +384,7 @@ func (a *Analyzer) analyzeAllCandidates(ctx context.Context, candidates []semant
 			}
 		}
 		merge.finish()
-		return merge.report, merge.best, merge.haveBest, incomplete
+		return merge, incomplete
 	}
 
 	// Mid-size requests: byte-for-byte the same report/best/incomplete as the
@@ -399,7 +395,6 @@ func (a *Analyzer) analyzeAllCandidates(ctx context.Context, candidates []semant
 	if len(candidates) < parallelCandidateThreshold {
 		skipped := false
 		for i := range candidates {
-			merge.report.Inputs = append(merge.report.Inputs, candidates[i].input)
 			if ctx.Err() != nil {
 				skipped = true
 				continue
@@ -407,22 +402,12 @@ func (a *Analyzer) analyzeAllCandidates(ctx context.Context, candidates []semant
 			merge.add(a.mode, a, a.analyzeCandidate(candidates[i]))
 		}
 		merge.finish()
-		return merge.report, merge.best, merge.haveBest, skipped
+		return merge, skipped
 	}
 
-	type fieldOut struct {
-		input InputPoint
-		hits  []Hit
-	}
-
-	outs := make([]fieldOut, len(candidates))
-	// Seed every slot before workers start. The optional fast-abort path may
-	// intentionally leave tail candidates unscanned after a critical hit; a
-	// zero-value slot must never be mistaken for a real empty input in the
-	// analysis report.
-	for i := range candidates {
-		outs[i].input = candidates[i].input
-	}
+	// Each worker owns its slot. Inputs already live in candidates, including
+	// the tail not scanned on cancellation or fast abort.
+	outs := make([][]Hit, len(candidates))
 	workers := runtime.GOMAXPROCS(0)
 	if workers > 8 {
 		workers = 8
@@ -451,7 +436,6 @@ func (a *Analyzer) analyzeAllCandidates(ctx context.Context, candidates []semant
 				return
 			}
 			if ctx.Err() != nil {
-				outs[i] = fieldOut{input: candidates[i].input}
 				skipped.Store(true)
 				continue
 			}
@@ -464,7 +448,7 @@ func (a *Analyzer) analyzeAllCandidates(ctx context.Context, candidates []semant
 					}
 				}
 			}
-			outs[i] = fieldOut{input: candidates[i].input, hits: hits}
+			outs[i] = hits
 		}
 	}
 	// The caller runs as one of the workers, so only workers-1 goroutines are
@@ -480,15 +464,11 @@ func (a *Analyzer) analyzeAllCandidates(ctx context.Context, candidates []semant
 	wg.Wait()
 
 	for i := range outs {
-		merge.report.Inputs = append(merge.report.Inputs, outs[i].input)
-		merge.add(a.mode, a, outs[i].hits)
+		merge.add(a.mode, a, outs[i])
 	}
 	merge.finish()
-	// A fast abort is a deliberate partial scan just like context cancellation:
-	// surface it to callers so pipeline policy can avoid treating the report as a
-	// complete pass. The seeded inputs above keep report ordering and metadata
-	// intact even for candidates that were not reached by a worker.
-	return merge.report, merge.best, merge.haveBest, skipped.Load() || abort.Load()
+	// A fast abort is a deliberate partial scan just like cancellation.
+	return merge, skipped.Load() || abort.Load()
 }
 
 // parallelCandidateThreshold is the candidate count at which the bounded worker
@@ -500,11 +480,21 @@ const parallelCandidateThreshold = 8
 // Shared by the sequential and pooled paths so all three code paths cannot drift
 // apart in how they pick best / score anomalies.
 type candidateMerge struct {
+	inputCount   int
 	report       AnalysisReport
 	best         Hit
 	haveBest     bool
 	anomalyScore int
 	anomalyNotes []string
+}
+
+func (m *candidateMerge) fullReport(candidates []semanticCandidate) AnalysisReport {
+	report := m.report
+	report.Inputs = make([]InputPoint, m.inputCount)
+	for i := range report.Inputs {
+		report.Inputs[i] = candidates[i].input
+	}
+	return report
 }
 
 func (m *candidateMerge) add(mode string, a *Analyzer, hits []Hit) {
@@ -731,8 +721,10 @@ func betterHit(candidate, current Hit) bool {
 
 func categoryPriority(hit Hit) int {
 	payload := normalize(hit.Payload)
-	decodedPayload := normalize(decoder.Decode(hit.Payload).Text)
-	payloadContext := payload + " " + decodedPayload
+	var payloadContext string
+	if hit.Category == "rce" || hit.Category == "sqli" {
+		payloadContext = payload + " " + normalize(decoder.Decode(hit.Payload).Text)
+	}
 	context := strings.ToLower(hit.Syntax + " " + hit.Semantics)
 	switch hit.Category {
 	case "log4shell", "shellshock":
@@ -796,14 +788,6 @@ func categoryPriority(hit Hit) int {
 			strings.Contains(payloadContext, "openrowset") ||
 			strings.Contains(payloadContext, "copy ") && strings.Contains(payloadContext, " to program") {
 			return 99
-		}
-		if strings.Contains(context, "database") ||
-			strings.Contains(context, "union select") ||
-			strings.Contains(context, "query composition") ||
-			strings.Contains(context, "boolean predicate") ||
-			strings.Contains(context, "query grammar") ||
-			strings.Contains(context, "sql") {
-			return 75
 		}
 		return 75
 	case "ssti":
@@ -1008,18 +992,16 @@ func extractCandidatesWithProfile(reqCtx *engine.RequestContext, allow map[strin
 		}
 		return clipRaw(raw)
 	}
-	add := func(group *[]InputPoint, input InputPoint) {
+	add := func(group []InputPoint, input InputPoint) []InputPoint {
 		if paramAllowlisted(input.Source, input.Name, allow) {
 			allowSkipped++
-			return
+			return group
 		}
-		*group = append(*group, input)
+		return append(group, input)
 	}
 	var uriStorage [2]InputPoint
 	uriInputs := uriStorage[:0]
-	var groupStorage [5][]InputPoint
-	groupStorage[0] = uriInputs
-	groups := groupStorage[:1]
+	var queryInputs []InputPoint
 	// Path only for ordinary traffic — avoid re-scanning the full RequestURI
 	// (which previously doubled work with per-param query extraction).
 	pathRaw := r.URL.EscapedPath()
@@ -1027,37 +1009,30 @@ func extractCandidatesWithProfile(reqCtx *engine.RequestContext, allow map[strin
 		pathRaw = r.URL.Path
 	}
 	if pathRaw != "" && pathRaw != "/" {
-		add(&uriInputs, InputPoint{Source: "uri", Name: "path", Raw: clipInput(pathRaw), Layers: rawLayersOnly})
+		uriInputs = add(uriInputs, InputPoint{Source: "uri", Name: "path", Raw: clipInput(pathRaw), Layers: rawLayersOnly})
 	}
 	// Custom-scheme request targets (for example javascript://...) have no
 	// normal URL path, so preserve the target as an explicit URI candidate. The
 	// XSS matcher still requires a complete executable scheme value; ordinary
 	// HTTP targets are untouched.
-	targetRaw := r.URL.RequestURI()
 	if r.URL.Scheme != "" {
-		targetRaw = r.URL.String()
-	} else if targetRaw == "" {
-		targetRaw = r.URL.String()
-	}
-	// Preserve only complete, executable custom-scheme targets. The helper parses
-	// the URL and validates javascript/data/vbscript payloads; ordinary paths and
-	// prose mentioning a scheme are intentionally not promoted to URI targets.
-	if r.URL.Scheme != "" && xssExecutableURLSchemeTarget(targetRaw) {
-		add(&uriInputs, InputPoint{Source: "uri", Name: "target", Raw: clipInput(targetRaw), Layers: rawLayersOnly})
+		if targetRaw := r.URL.String(); xssExecutableURLSchemeTarget(targetRaw) {
+			uriInputs = add(uriInputs, InputPoint{Source: "uri", Name: "target", Raw: clipInput(targetRaw), Layers: rawLayersOnly})
+		}
 	}
 	// url.Query() allocates a url.Values map even for an empty RawQuery, and the
 	// loop below would then iterate zero times. Skip the whole step instead.
 	if r.URL.RawQuery != "" {
 		var queryStorage [8]InputPoint
-		queryInputs := queryStorage[:0]
+		queryInputs = queryStorage[:0]
 		var pairStorage [maxSimpleQueryPairs]simpleQueryPair
 		pairs, simple := parseSimpleQuery(r.URL.RawQuery, pairStorage[:0])
 		if simple {
 			for i := 0; i < len(pairs); {
 				key := pairs[i].key
-				add(&queryInputs, InputPoint{Source: "query", Name: key, Raw: clipInput(key), Layers: rawLayersOnly})
+				queryInputs = add(queryInputs, InputPoint{Source: "query", Name: key, Raw: clipInput(key), Layers: rawLayersOnly})
 				for i < len(pairs) && pairs[i].key == key {
-					add(&queryInputs, InputPoint{Source: "query", Name: key, Raw: clipInput(pairs[i].value), Layers: rawLayersOnly})
+					queryInputs = add(queryInputs, InputPoint{Source: "query", Name: key, Raw: clipInput(pairs[i].value), Layers: rawLayersOnly})
 					i++
 				}
 			}
@@ -1078,72 +1053,78 @@ func extractCandidatesWithProfile(reqCtx *engine.RequestContext, allow map[strin
 			sort.Strings(keys)
 			for _, key := range keys {
 				values := queryValues[key]
-				add(&queryInputs, InputPoint{Source: "query", Name: key, Raw: clipInput(key), Layers: rawLayersOnly})
+				queryInputs = add(queryInputs, InputPoint{Source: "query", Name: key, Raw: clipInput(key), Layers: rawLayersOnly})
 				for _, value := range values {
-					add(&queryInputs, InputPoint{Source: "query", Name: key, Raw: clipInput(value), Layers: rawLayersOnly})
+					queryInputs = add(queryInputs, InputPoint{Source: "query", Name: key, Raw: clipInput(value), Layers: rawLayersOnly})
 				}
 			}
 		}
-		groups = append(groups, queryInputs)
 	}
 	// Suspicious raw query (shell glue) — keep a single fused candidate so
 	// payloads that standard ParseQuery splits still get analyzed.
 	if raw := r.URL.RawQuery; raw != "" && suspiciousRawQuery(raw) {
-		add(&uriInputs, InputPoint{Source: "uri", Name: "raw_query", Raw: clipInput(raw), Layers: rawLayersOnly})
+		uriInputs = add(uriInputs, InputPoint{Source: "uri", Name: "raw_query", Raw: clipInput(raw), Layers: rawLayersOnly})
 	}
-	groupStorage[0] = uriInputs
 
 	var headerStorage [4]InputPoint
 	headerInputs := headerStorage[:0]
-	if len(r.Header) > len(headerStorage) {
-		headerInputs = make([]InputPoint, 0, len(r.Header))
-	}
-	// Sort header keys for deterministic order.
-	headerKeys := make([]string, 0, len(r.Header))
+	// Size by the inspected headers, not by every transport header.
+	var keyStorage [8]string
+	headerKeys := keyStorage[:0]
 	for key := range r.Header {
 		if !skipHeader(key) {
 			headerKeys = append(headerKeys, key)
 		}
 	}
 	sort.Strings(headerKeys)
+	if len(headerKeys) > cap(headerInputs) {
+		headerInputs = make([]InputPoint, 0, len(headerKeys))
+	}
 	for _, key := range headerKeys {
 		for _, value := range r.Header[key] {
 			if plainBodyMediaTypeHeader(key, value) {
 				continue
 			}
-			add(&headerInputs, InputPoint{Source: "header", Name: key, Raw: clipInput(value), Layers: rawLayersOnly})
+			headerInputs = add(headerInputs, InputPoint{Source: "header", Name: key, Raw: clipInput(value), Layers: rawLayersOnly})
 		}
 	}
-	groups = append(groups, headerInputs)
 
 	cookies := r.Cookies()
 	cookieInputs := make([]InputPoint, 0, len(cookies))
 	for _, cookie := range cookies {
-		add(&cookieInputs, InputPoint{Source: "cookie", Name: cookie.Name, Raw: clipInput(cookie.Value), Layers: rawLayersOnly})
+		cookieInputs = add(cookieInputs, InputPoint{Source: "cookie", Name: cookie.Name, Raw: clipInput(cookie.Value), Layers: rawLayersOnly})
 	}
-	groups = append(groups, cookieInputs)
-	var bodyStorage [4]InputPoint
-	bodyGroup := bodyStorage[:0]
 	bodyPoints, bodyStatus := bodyInputsWithProtocolProfile(r, reqCtx.DecodedBody, profile)
 	if profile.Family == "websocket" {
 		if message := websocketMessage(reqCtx); message != "" {
 			bodyPoints = append(bodyPoints, InputPoint{Source: "websocket", Name: "message", Raw: clipInput(message), Layers: rawLayersOnly})
 		}
 	}
-	for _, input := range bodyPoints {
-		add(&bodyGroup, input)
+	// The body parser returns an owned slice. Filter it in place without
+	// copying the entire input list or changing the parser's separate budget.
+	if len(allow) != 0 {
+		filtered := bodyPoints[:0]
+		for _, input := range bodyPoints {
+			filtered = add(filtered, input)
+		}
+		bodyPoints = filtered
 	}
-	groups = append(groups, bodyGroup)
 	if bodyStatus.omitted {
 		markSemanticInputIncomplete(reqCtx, bodyStatus.reason)
 	}
 	if allowSkipped > 0 {
 		ProcessMetrics().RecordAllowlistSkip("param")
 	}
+	// The optional priority group has its own slot. Appending slices of
+	// scratch arrays to a growable slice makes those arrays escape to the heap.
+	storage := [...][]InputPoint{nil, uriInputs, queryInputs, headerInputs, cookieInputs, bodyPoints}
+	groups := storage[1:]
 	candidateBudgetExceeded := false
-	if totalInputPoints(groups) > maxCandidates {
+	expected := totalInputPoints(groups)
+	if expected > maxCandidates {
 		if priority := priorityInputPoints(groups); len(priority) > 0 {
-			groups = append([][]InputPoint{priority}, groups...)
+			storage[0] = priority
+			groups = storage[:]
 		}
 	}
 
@@ -1152,11 +1133,7 @@ func extractCandidatesWithProfile(reqCtx *engine.RequestContext, allow map[strin
 	// case is one variant per field, so reserving 64 slots allocated ~40x more
 	// than a typical request ever filled — that single line was 44% of all bytes
 	// allocated by the analyzer. The cap still bounds pathological requests.
-	expected := totalInputPoints(groups)
-	if expected > maxCandidates {
-		expected = maxCandidates
-	}
-	candidates := make([]semanticCandidate, 0, expected)
+	candidates := make([]semanticCandidate, 0, min(expected, maxCandidates))
 	// Dedup on a cheap 64-bit fingerprint of source+name+text instead of building
 	// a concatenated string key per variant (that concat was 3 allocs/req).
 	// Collisions only ever drop a duplicate-looking candidate, so guard with an
@@ -1172,11 +1149,11 @@ func extractCandidatesWithProfile(reqCtx *engine.RequestContext, allow map[strin
 	var seen map[uint64]struct{}
 	// Stack scratch: the overwhelmingly common case is exactly one variant.
 	var variantScratch [maxDecodeVariants]decodedVariant
-	var cursorStorage [6]fairInputCursor
-	cursors := cursorStorage[:len(groups)]
+	var cursorStorage [len(storage)]fairInputCursor
 	for i := range groups {
-		cursors[i] = fairInputCursor{inputs: groups[i], right: len(groups[i]) - 1}
+		cursorStorage[i] = fairInputCursor{inputs: groups[i], right: len(groups[i]) - 1}
 	}
+	cursors := cursorStorage[:len(groups)]
 	for {
 		progressed := false
 		for i := range cursors {
@@ -1190,11 +1167,18 @@ func extractCandidatesWithProfile(reqCtx *engine.RequestContext, allow map[strin
 				markSemanticInputIncomplete(reqCtx, variantStatus.reason)
 			}
 			for _, variant := range variants {
-				if len(candidates) >= maxCandidates {
-					break
-				}
 				text := strings.TrimSpace(variant.text)
 				if text == "" {
+					continue
+				}
+				if len(candidates) >= maxCandidates {
+					// The cursor has already consumed this field. A novel
+					// remaining representation is omitted even when all
+					// the other source cursors are exhausted.
+					if !dedupHit(candidates, input.Source, input.Name, text) {
+						candidateBudgetExceeded = true
+						break
+					}
 					continue
 				}
 				// Below the threshold the linear exact compare over a short slice
@@ -1207,12 +1191,12 @@ func extractCandidatesWithProfile(reqCtx *engine.RequestContext, allow map[strin
 						seen[candidateDedupKey(candidates[i].input.Source, candidates[i].input.Name, candidates[i].text)] = struct{}{}
 					}
 				}
-				key := candidateDedupKey(input.Source, input.Name, text)
 				if seen == nil {
 					if dedupHit(candidates, input.Source, input.Name, text) {
 						continue
 					}
 				} else {
+					key := candidateDedupKey(input.Source, input.Name, text)
 					if _, ok := seen[key]; ok && dedupHit(candidates, input.Source, input.Name, text) {
 						continue
 					}
@@ -1233,7 +1217,7 @@ func extractCandidatesWithProfile(reqCtx *engine.RequestContext, allow map[strin
 			}
 		}
 		if len(candidates) >= maxCandidates {
-			if hasUnconsumedNovelInput(cursors, candidates, decodeDepth) {
+			if !candidateBudgetExceeded && hasUnconsumedNovelInput(cursors, candidates, decodeDepth) {
 				candidateBudgetExceeded = true
 			}
 			break
@@ -1337,24 +1321,41 @@ func totalInputPoints(groups [][]InputPoint) int {
 	return total
 }
 
-func priorityInputPoints(groups [][]InputPoint) []InputPoint {
-	type rankedInput struct {
-		input InputPoint
-		score int
+type rankedInput struct {
+	input           InputPoint
+	score, position int
+}
+
+// Keep the same first maxCandidates entries as a stable descending sort.
+// The small, fixed number of possible scores makes insertion inexpensive;
+// when full, lower and tied scores never displace an earlier entry.
+func retainRanked(ranked []rankedInput, next rankedInput) []rankedInput {
+	n := len(ranked)
+	if n == maxCandidates {
+		if next.score <= ranked[n-1].score {
+			return ranked
+		}
+		n--
+	} else {
+		ranked = append(ranked, rankedInput{})
 	}
+	i := n
+	for i > 0 && next.score > ranked[i-1].score {
+		ranked[i] = ranked[i-1]
+		i--
+	}
+	ranked[i] = next
+	return ranked
+}
+
+func priorityInputPoints(groups [][]InputPoint) []InputPoint {
 	ranked := make([]rankedInput, 0, maxCandidates)
 	for _, group := range groups {
 		for _, input := range group {
-			score := inputCoverageScore(input)
-			if score == 0 {
-				continue
+			if score := inputCoverageScore(input); score > 0 {
+				ranked = retainRanked(ranked, rankedInput{input: input, score: score})
 			}
-			ranked = append(ranked, rankedInput{input: input, score: score})
 		}
-	}
-	sort.SliceStable(ranked, func(i, j int) bool { return ranked[i].score > ranked[j].score })
-	if len(ranked) > maxCandidates {
-		ranked = ranked[:maxCandidates]
 	}
 	out := make([]InputPoint, len(ranked))
 	for i := range ranked {
@@ -1794,6 +1795,11 @@ func bodyInputsWithProtocolProfile(r *http.Request, body []byte, profile semanti
 	if decoded, ok := decodeUTF16PayloadBytes(body); ok {
 		body = []byte(decoded)
 	}
+	if profile.Family == "grpc" || profile.Family == "graphql" || profile.Family == "soap" {
+		if protocolInputs, protocolStatus := protocolBodyInputsForProfile(r, body, profile); len(protocolInputs) > 0 {
+			return withBodyCoverageStatus(body, protocolInputs, protocolStatus), protocolStatus
+		}
+	}
 	// Pre-sized: growing from nil cost two reallocations for even a two-field
 	// body. Capacity does not affect the maxCandidates/maxJSONNodes budgets, which
 	// are all length checks, so this is purely fewer reallocations. Four is the
@@ -1801,13 +1807,7 @@ func bodyInputsWithProtocolProfile(r *http.Request, body []byte, profile semanti
 	// without inflating bytes/op for the common small body.
 	inputs := make([]InputPoint, 0, 4)
 	contentTypeHeader := r.Header.Get("Content-Type")
-	contentType := requestMediaType(contentTypeHeader)
-	if profile.Family == "grpc" || profile.Family == "graphql" || profile.Family == "soap" {
-		if protocolInputs, protocolStatus := protocolBodyInputsForProfile(r, body, profile); len(protocolInputs) > 0 {
-			return withBodyCoverageStatus(body, protocolInputs, protocolStatus), protocolStatus
-		}
-	}
-	switch contentType {
+	switch requestMediaType(contentTypeHeader) {
 	case "application/x-www-form-urlencoded":
 		if len(body) > maxInputRawBytes*maxCandidates {
 			status.mark(bodyInputLimitReason)

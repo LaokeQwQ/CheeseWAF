@@ -16,7 +16,7 @@ const (
 )
 
 // Metrics is a process-scoped, lock-light counter set for the staged analyzer.
-// Hot paths use atomics only; Snapshot takes a brief RLock for a consistent view.
+// Numeric counters are atomic. Category maps share a short read/write lock.
 type Metrics struct {
 	analyzed        atomic.Uint64
 	passed          atomic.Uint64
@@ -24,7 +24,6 @@ type Metrics struct {
 	blocked         atomic.Uint64
 	budgetExhausted atomic.Uint64
 	latencySumNs    atomic.Uint64
-	latencyCount    atomic.Uint64
 	// latency buckets: under 50µs, 200µs, 1ms, rest
 	latUnder50us  atomic.Uint64
 	latUnder200us atomic.Uint64
@@ -49,6 +48,7 @@ type Snapshot struct {
 	Hit                 uint64            `json:"hit"`
 	Blocked             uint64            `json:"blocked"`
 	BudgetExhausted     uint64            `json:"budget_exhausted"`
+	LatencySumNs        uint64            `json:"-"` // Prometheus needs the raw sum, not a rounded mean.
 	AvgLatencyNs        uint64            `json:"avg_latency_ns"`
 	LatencyBuckets      map[string]uint64 `json:"latency_buckets"`
 	HitByCategory       map[string]uint64 `json:"hit_by_category"`
@@ -78,16 +78,16 @@ func (m *Metrics) RecordAnalysis(duration time.Duration, outcome, category strin
 		return
 	}
 	m.analyzed.Add(1)
-	ns := uint64(duration.Nanoseconds())
-	if ns > 0 {
-		m.latencySumNs.Add(ns)
-		m.latencyCount.Add(1)
+	// Fast requests can complete within one clock tick. Histogram upper
+	// bounds are inclusive (le); a zero-duration measurement still counts.
+	if duration >= 0 {
+		m.latencySumNs.Add(uint64(duration.Nanoseconds()))
 		switch {
-		case duration < 50*time.Microsecond:
+		case duration <= 50*time.Microsecond:
 			m.latUnder50us.Add(1)
-		case duration < 200*time.Microsecond:
+		case duration <= 200*time.Microsecond:
 			m.latUnder200us.Add(1)
-		case duration < time.Millisecond:
+		case duration <= time.Millisecond:
 			m.latUnder1ms.Add(1)
 		default:
 			m.latOver1ms.Add(1)
@@ -176,7 +176,7 @@ func normalizeCategoryKey(category string) string {
 	return string(out)
 }
 
-// Snapshot returns a consistent copy of counters.
+// Snapshot returns independent counter samples, not a transaction across concurrent updates.
 func (m *Metrics) Snapshot() Snapshot {
 	if m == nil {
 		return Snapshot{
@@ -204,8 +204,15 @@ func (m *Metrics) Snapshot() Snapshot {
 		AllowlistPathSkips:  m.allowlistPathSkips.Load(),
 		AllowlistParamSkips: m.allowlistParamSkips.Load(),
 	}
-	if n := m.latencyCount.Load(); n > 0 {
-		s.AvgLatencyNs = m.latencySumNs.Load() / n
+	// The same buckets provide the observation count for the mean and
+	// for the histogram. Avoid one contended atomic increment per request.
+	s.LatencySumNs = m.latencySumNs.Load()
+	var n uint64
+	for _, count := range s.LatencyBuckets {
+		n += count
+	}
+	if n > 0 {
+		s.AvgLatencyNs = s.LatencySumNs / n
 	}
 	m.mu.RLock()
 	for k, v := range m.hitByCat {
@@ -229,7 +236,6 @@ func (m *Metrics) ResetForTest() {
 	m.blocked.Store(0)
 	m.budgetExhausted.Store(0)
 	m.latencySumNs.Store(0)
-	m.latencyCount.Store(0)
 	m.latUnder50us.Store(0)
 	m.latUnder200us.Store(0)
 	m.latUnder1ms.Store(0)
