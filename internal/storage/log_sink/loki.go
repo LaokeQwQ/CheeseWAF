@@ -360,6 +360,11 @@ func (s *LokiSink) Count(ctx context.Context, filter storage.LogFilter) (int64, 
 	return total, true, nil
 }
 
+func (s *LokiSink) LogTotals(ctx context.Context) (storage.LogTotals, bool, error) {
+	end := time.Now().UTC()
+	return storage.CountLogTotals(ctx, s, storage.LogFilter{StartTime: end.Add(-lokiDefaultQueryWindow), EndTime: end})
+}
+
 func lokiCountableFilter(filter storage.LogFilter) bool {
 	if strings.TrimSpace(filter.Search) != "" || len(filter.Tags) > 0 {
 		return false

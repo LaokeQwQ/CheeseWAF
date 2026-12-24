@@ -2,8 +2,10 @@ package handler
 
 import (
 	"encoding/json"
+	"maps"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -15,56 +17,57 @@ import (
 const maxLogQueryLimit = 1000
 
 func (h *Handler) ListLogs(w http.ResponseWriter, r *http.Request) {
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	query := r.URL.Query()
+	limit, _ := strconv.Atoi(query.Get("limit"))
 	if limit <= 0 {
 		limit = 50
 	}
 	if limit > maxLogQueryLimit {
 		limit = maxLogQueryLimit
 	}
-	startTime, ok := parseLogTimeQuery(w, r, "start")
+	startTime, ok := parseLogTimeQuery(w, query, "start")
 	if !ok {
 		return
 	}
-	endTime, ok := parseLogTimeQuery(w, r, "end")
+	endTime, ok := parseLogTimeQuery(w, query, "end")
 	if !ok {
 		return
 	}
-	afterTime, ok := parseLogTimeQuery(w, r, "after")
+	afterTime, ok := parseLogTimeQuery(w, query, "after")
 	if !ok {
 		return
 	}
-	beforeTime, ok := parseLogTimeQuery(w, r, "before")
+	beforeTime, ok := parseLogTimeQuery(w, query, "before")
 	if !ok {
 		return
 	}
-	watermarkTime, ok := parseLogTimeQuery(w, r, "watermark")
+	watermarkTime, ok := parseLogTimeQuery(w, query, "watermark")
 	if !ok {
 		return
 	}
-	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	offset, _ := strconv.Atoi(query.Get("offset"))
 	filter := storage.LogFilter{
-		ID:            r.URL.Query().Get("id"),
-		SiteID:        r.URL.Query().Get("site_id"),
-		ClientIP:      r.URL.Query().Get("client_ip"),
-		Category:      r.URL.Query().Get("category"),
-		Action:        r.URL.Query().Get("action"),
-		TraceID:       r.URL.Query().Get("trace_id"),
-		Search:        r.URL.Query().Get("search"),
-		Kind:          r.URL.Query().Get("kind"),
+		ID:            query.Get("id"),
+		SiteID:        query.Get("site_id"),
+		ClientIP:      query.Get("client_ip"),
+		Category:      query.Get("category"),
+		Action:        query.Get("action"),
+		TraceID:       query.Get("trace_id"),
+		Search:        query.Get("search"),
+		Kind:          query.Get("kind"),
 		StartTime:     startTime,
 		EndTime:       endTime,
 		AfterTime:     afterTime,
-		AfterID:       r.URL.Query().Get("after_id"),
+		AfterID:       query.Get("after_id"),
 		BeforeTime:    beforeTime,
-		BeforeID:      r.URL.Query().Get("before_id"),
+		BeforeID:      query.Get("before_id"),
 		WatermarkTime: watermarkTime,
-		WatermarkID:   r.URL.Query().Get("watermark_id"),
-		Ascending:     parseBoolQuery(r.URL.Query().Get("ascending")),
+		WatermarkID:   query.Get("watermark_id"),
+		Ascending:     parseBoolQuery(query.Get("ascending")),
 		Offset:        offset,
 		Limit:         limit,
 	}
-	for _, tag := range r.URL.Query()["tag"] {
+	for _, tag := range query["tag"] {
 		if strings.TrimSpace(tag) != "" {
 			filter.Tags = append(filter.Tags, strings.TrimSpace(tag))
 		}
@@ -116,6 +119,9 @@ func (h *Handler) enrichLogGeo(entries []storage.LogEntry) {
 		}
 		if entry.Metadata == nil {
 			entry.Metadata = map[string]any{}
+		} else {
+			// Cached pages can share metadata with other responses being encoded.
+			entry.Metadata = maps.Clone(entry.Metadata)
 		}
 		entry.Metadata["geo"] = metadata
 	}
@@ -196,8 +202,8 @@ func isPrivateOrReservedLogIP(value string) bool {
 	return len(ip) == net.IPv6len && ip[0] == 0x20 && ip[1] == 0x01 && ip[2] == 0x0d && ip[3] == 0xb8
 }
 
-func parseLogTimeQuery(w http.ResponseWriter, r *http.Request, name string) (time.Time, bool) {
-	raw := r.URL.Query().Get(name)
+func parseLogTimeQuery(w http.ResponseWriter, query url.Values, name string) (time.Time, bool) {
+	raw := query.Get(name)
 	if raw == "" {
 		return time.Time{}, true
 	}
