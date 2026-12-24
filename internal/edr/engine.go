@@ -85,7 +85,7 @@ type eventRecord struct {
 }
 
 // keyState keeps one bounded event window per subject key. Route fan-out is
-// derived from that window (see countDistinctRoutes) instead of a separate
+// derived from that window (see hasRouteFanout) instead of a separate
 // route map: an unbounded map keyed by attacker-controlled route_ref let a
 // scanner with many distinct paths grow the correlator without limit while
 // pruneLocked walked it on every event.
@@ -97,11 +97,12 @@ type keyState struct {
 // Engine is a bounded in-memory correlator. It deliberately has no
 // persistence and no external I/O.
 type Engine struct {
-	mu        sync.Mutex
-	states    map[string]*keyState
-	maxKeys   int
-	maxPerKey int
-	now       func() time.Time
+	mu         sync.Mutex
+	states     map[string]*keyState
+	oldestSeen time.Time // lower bound on the last event time of every tracked subject
+	maxKeys    int
+	maxPerKey  int
+	now        func() time.Time
 }
 
 // NewEngine creates a correlator with bounded state.
@@ -171,7 +172,7 @@ func (e *Engine) evaluateLocked(key string, state *keyState, event Event, now ti
 	case countEvents(state.events, now, 2*time.Minute, "rate_limit_exceeded") >= 1 &&
 		countEvents(state.events, now, 2*time.Minute, "origin_error") >= 1:
 		ruleID, score, confidence, band, disposition, window = "rate-limit-origin", 50, 55, "medium", "observe", 2*time.Minute
-	case countDistinctRoutes(state.events, now, 5*time.Minute) >= 20:
+	case hasRouteFanout(state.events, now, 5*time.Minute):
 		ruleID, score, confidence, band, disposition, window = "multi-route-probe", 55, 60, "medium", "review", 5*time.Minute
 	default:
 		return nil
@@ -198,11 +199,27 @@ func (e *Engine) evaluateLocked(key string, state *keyState, event Event, now ti
 	}
 }
 
+// Refreshing a subject can leave the lower bound stale, which only causes
+// an early sweep. A late event must lower it even for an existing subject.
 func (e *Engine) pruneLocked(now time.Time) {
+	if len(e.states) == 0 || now.Before(e.oldestSeen) {
+		e.oldestSeen = now
+		return
+	}
 	cutoff := now.Add(-30 * time.Minute)
+	if !e.oldestSeen.Before(cutoff) {
+		return
+	}
+	e.oldestSeen = now
 	for key, state := range e.states {
-		if len(state.events) > 0 && state.events[len(state.events)-1].at.Before(cutoff) {
+		if len(state.events) == 0 {
+			continue
+		}
+		last := state.events[len(state.events)-1].at
+		if last.Before(cutoff) {
 			delete(e.states, key)
+		} else if last.Before(e.oldestSeen) {
+			e.oldestSeen = last
 		}
 	}
 }
@@ -218,22 +235,25 @@ func countEvents(events []eventRecord, now time.Time, window time.Duration, kind
 	return total
 }
 
-// countDistinctRoutes counts the routes seen inside the window. It reads the
-// bounded per-key event window, so route tracking inherits maxEventsPerKey and
-// cannot grow beyond it; the 5 minute fan-out window is unchanged. The only
-// behaviour change is that a route whose last event has already been evicted by
-// the per-key event cap no longer counts - that is the point of the cap, and a
-// 20-route fan-out still trips long before 256 events.
-func countDistinctRoutes(events []eventRecord, now time.Time, window time.Duration) int {
+// hasRouteFanout needs only the threshold, not the full set of routes.
+// Leave the map small for repeated visits to the same route.
+func hasRouteFanout(events []eventRecord, now time.Time, window time.Duration) bool {
+	const threshold = 20
+	if len(events) < threshold {
+		return false
+	}
 	cutoff := now.Add(-window)
-	seen := make(map[string]struct{}, len(events))
+	seen := make(map[string]struct{})
 	for _, event := range events {
 		if event.route == "" || event.at.Before(cutoff) {
 			continue
 		}
 		seen[event.route] = struct{}{}
+		if len(seen) >= threshold {
+			return true
+		}
 	}
-	return len(seen)
+	return false
 }
 
 func stableHintID(key, rule string, now time.Time) string {
