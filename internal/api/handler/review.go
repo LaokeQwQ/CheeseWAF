@@ -2,10 +2,12 @@ package handler
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -167,6 +169,11 @@ func (h *Handler) completeReviewDecision(r *http.Request, id, decision string, c
 	item := claim.Item
 	application, err := h.applyReviewDecision(r, item, decision)
 	if err != nil {
+		if needsConfigReconciliation(err) {
+			// As for a failed undo after Complete, avoid admitting a
+			// second decision while the first may still be visible.
+			return nil, &reviewFailure{http.StatusInternalServerError, "REVIEW_CLEANUP_ERROR", err.Error()}
+		}
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
 		defer cancel()
 		if releaseErr := h.Store.ReleaseReviewItem(cleanup, item.ID, claim.Token); releaseErr != nil {
@@ -353,7 +360,7 @@ func (h *Handler) addSiteCustomRule(r *http.Request, item *storage.ReviewItem, r
 	if site == nil {
 		return "", fmt.Errorf("site not found")
 	}
-	existingRules := append([]storage.SiteCustomRule(nil), site.Advanced.CustomRules...)
+	existingRules := slices.Clone(site.Advanced.CustomRules)
 	existing := *site
 	existing.Advanced.CustomRules = existingRules
 	site.Advanced.CustomRules = append(append([]storage.SiteCustomRule(nil), existingRules...), rule)
@@ -414,6 +421,18 @@ func (h *Handler) saveReviewSite(r *http.Request, site *storage.Site, existing s
 		return err
 	}
 	if err := h.Store.UpdateSite(r.Context(), site); err != nil {
+		if errors.Is(err, storage.ErrSiteConflict) {
+			return err
+		}
+		// A failed acknowledgment can still mean the store committed. Do
+		// not publish an unconfirmed write or admit a duplicate decision.
+		check, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+		defer cancel()
+		current, readErr := h.Store.GetSite(check, site.ID)
+		if readErr != nil || current == nil || !current.UpdatedAt.Equal(existing.UpdatedAt) ||
+			!reflect.DeepEqual(current.Advanced, existing.Advanced) {
+			return &configReconciliationError{fmt.Errorf("review site update could not be confirmed: %w", err)}
+		}
 		return err
 	}
 	return h.syncSitesOrRollback(r, func() error {

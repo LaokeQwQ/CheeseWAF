@@ -47,10 +47,9 @@ func (m *SiteMutationLock) LockContext(ctx context.Context) error {
 // by payload. Standalone queues without a management API use a local lock.
 type PayloadRules struct {
 	Store storage.Store
-	// Publish reports whether runtime application or persistence was
-	// attempted. Only a known pre-publication failure can be undone by
-	// removing the store entry alone.
-	Publish          func([]config.SiteConfig) (attempted bool, err error)
+	// Publish reports whether the change may still be visible. On error,
+	// false means publication never began or was fully rolled back.
+	Publish          func([]config.SiteConfig) (mayBeVisible bool, err error)
 	CheckWrite       func() error
 	SiteLock         *SiteMutationLock
 	RequireAutoAgree bool
@@ -82,11 +81,10 @@ func (p *PayloadRules) Apply(ctx context.Context, item *storage.ReviewItem) (str
 	if err != nil {
 		return id, err
 	}
-	attempted, err := p.reload(ctx)
-	if err != nil && !attempted {
-		// No reader of the shared publication lock has seen this rule.
-		// Undo it before unlocking: a rejected configuration (for example
-		// an unreadable file) would reject a redundant second reload too.
+	mayBeVisible, err := p.reload(ctx)
+	if err != nil && !mayBeVisible {
+		// Only the store needs undo. Do it before unlocking: a persistent
+		// failure (e.g. unwritable history) would reject a second reload.
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if undoErr := p.removeRule(cleanup, item.SiteID, id); undoErr != nil {
