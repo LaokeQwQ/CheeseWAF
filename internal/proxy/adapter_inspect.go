@@ -30,27 +30,21 @@ func (s *Server) InspectAdapter(ctx context.Context, request adapterapi.Request)
 	if s == nil {
 		return adapterapi.Decision{}, errors.New("proxy server is required")
 	}
-	site := s.lb.SiteForHost(request.Authority)
+	// A disabled site explicitly allows inspection; an unknown host does not.
+	site, siteRT, pipeline := s.requestSite(request.Authority, true)
 	if site.ID == "" {
-		// SiteForHost only indexes enabled sites. Distinguish a configured
-		// disabled site (explicitly allow) from an unknown host (block).
-		site = s.lb.ConfiguredSiteForHost(request.Authority)
-		if site.ID == "" {
-			return adapterapi.Decision{
-				Action:     adapterapi.ActionBlock,
-				StatusCode: http.StatusForbidden,
-				Reason:     "no matching site",
-			}.Normalized(), nil
-		}
+		return adapterapi.Decision{
+			Action:     adapterapi.ActionBlock,
+			StatusCode: http.StatusForbidden,
+			Reason:     "no matching site",
+		}.Normalized(), nil
 	}
 	if !site.Enabled || !site.WAF.Enabled || strings.EqualFold(site.WAF.Mode, "off") {
 		return adapterapi.Decision{Action: adapterapi.ActionAllow}.Normalized(), nil
 	}
-	siteSet := s.siteRuntimes.Load()
-	if siteSet == nil || siteSet.byID[site.ID] == nil {
+	if siteRT == nil {
 		return adapterapi.Decision{}, errors.New("site runtime is unavailable")
 	}
-	siteRT := siteSet.byID[site.ID]
 
 	target, err := url.ParseRequestURI(request.Path)
 	if err != nil {
@@ -133,7 +127,6 @@ func (s *Server) InspectAdapter(ctx context.Context, request adapterapi.Request)
 		policy.WebAttack,
 	)
 
-	pipeline := s.currentPipeline()
 	if pipeline == nil {
 		return adapterapi.Decision{}, errors.New("detection pipeline is unavailable")
 	}

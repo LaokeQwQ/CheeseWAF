@@ -202,6 +202,68 @@ func TestLoadBalancerMatchesIPv6LiteralHosts(t *testing.T) {
 	}
 }
 
+func TestUpstreamKeyPreservesConfiguredPathOnly(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{"//origin.test", "http://origin.test"},
+		{"https://origin.test:8443", "https://origin.test:8443"},
+		{"ws://origin.test/", "http://origin.test/"},
+		{"wss://user@origin.test/team%2Fblue/?page=2#section", "https://origin.test/team%2Fblue/"},
+		{"http://[fe80::1%25eth0]:8080/books", "http://[fe80::1%25eth0]:8080/books"},
+	} {
+		target, err := url.Parse(tc.raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := upstreamKeyFromURL(target); got != tc.want {
+			t.Errorf("upstream key for %q = %q, want %q", tc.raw, got, tc.want)
+		}
+		if target.String() != tc.raw {
+			t.Errorf("key generation changed target %q", tc.raw)
+		}
+	}
+}
+
+func TestUpstreamKeySeparatesPathsAcrossReloadAndRetry(t *testing.T) {
+	const first = "https://origin.test/catalog/"
+	const second = "https://origin.test/catalog"
+	site := config.SiteConfig{
+		ID: "paths", LoadBalance: "least_conn",
+		Upstreams: []config.UpstreamConfig{{Address: first}, {Address: second}},
+	}
+	sites := []config.SiteConfig{site}
+	health := NewHealthRegistry(sites)
+	lb := NewLoadBalancer(sites).WithHealth(health)
+	busy, err := lb.Next(site, "")
+	if err != nil || busy.String() != first {
+		t.Fatalf("initial selection = %v, %v; want %s", busy, err, first)
+	}
+	release := lb.Track(busy)
+	lb.UpdateSites(sites, health)
+	idle, err := lb.Next(site, "")
+	release()
+	if err != nil || idle.String() != second {
+		t.Errorf("least_conn after reload = %v, %v; want %s", idle, err, second)
+	}
+
+	skip := map[string]struct{}{upstreamKeyFromURL(busy): {}}
+	retry, err := lb.nextExcluding(site, "", skip)
+	if err != nil || retry.String() != second {
+		t.Errorf("retry = %v, %v; want %s", retry, err, second)
+	} else {
+		skip[upstreamKeyFromURL(retry)] = struct{}{}
+		if _, err := lb.nextExcluding(site, "", skip); err != ErrNoUpstream {
+			t.Errorf("all upstreams tried: got %v, want ErrNoUpstream", err)
+		}
+	}
+
+	server := &Server{health: health}
+	server.markUpstreamForSite(site.ID, busy, false)
+	health.UpdateSites(sites)
+	if health.HealthyForSite(site.ID, first) || !health.HealthyForSite(site.ID, second) {
+		t.Error("passive health observation should apply only to the selected path after reload")
+	}
+}
+
 func TestLoadBalancerNormalizesWebSocketUpstreamSchemes(t *testing.T) {
 	site := config.SiteConfig{ID: "ws", Enabled: true, Upstreams: []config.UpstreamConfig{
 		{Address: "ws://127.0.0.1:8080"},

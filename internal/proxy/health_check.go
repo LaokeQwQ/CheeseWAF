@@ -182,10 +182,9 @@ func (h *HealthChecker) Start(ctx context.Context) {
 		ctx = context.Background()
 	}
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.parent = ctx
-	old := h.restartLocked()
-	h.mu.Unlock()
-	waitHealthGeneration(old)
+	h.restartLocked()
 }
 
 // UpdateSites replaces the checker generation after the previous loops exit.
@@ -194,17 +193,20 @@ func (h *HealthChecker) UpdateSites(sites []config.SiteConfig) {
 		return
 	}
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.sites = append([]config.SiteConfig(nil), sites...)
-	var old *healthGeneration
 	if h.parent != nil {
-		old = h.restartLocked()
+		h.restartLocked()
 	}
-	h.mu.Unlock()
-	waitHealthGeneration(old)
 }
 
-func (h *HealthChecker) restartLocked() *healthGeneration {
-	old := h.generation
+func (h *HealthChecker) restartLocked() {
+	// Only Start/UpdateSites take mu. Drain old probes before a new
+	// generation can publish health for the same upstream and site ID.
+	if old := h.generation; old != nil {
+		old.cancel()
+		old.wg.Wait()
+	}
 	ctx, cancel := context.WithCancel(h.parent)
 	next := &healthGeneration{cancel: cancel}
 	for _, site := range h.sites {
@@ -219,15 +221,6 @@ func (h *HealthChecker) restartLocked() *healthGeneration {
 		}()
 	}
 	h.generation = next
-	return old
-}
-
-func waitHealthGeneration(generation *healthGeneration) {
-	if generation == nil {
-		return
-	}
-	generation.cancel()
-	generation.wg.Wait()
 }
 
 func (h *HealthChecker) loop(ctx context.Context, site config.SiteConfig) {
