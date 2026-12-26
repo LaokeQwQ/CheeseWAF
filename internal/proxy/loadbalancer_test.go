@@ -264,6 +264,44 @@ func TestUpstreamKeySeparatesPathsAcrossReloadAndRetry(t *testing.T) {
 	}
 }
 
+func TestConfiguredUpstreamKeyMatchesTrackedTargetForLeastConnAndRetry(t *testing.T) {
+	first := "http://a.test/catalog%2Fblue?key=1"
+	second := "http://b.test/catalog?key=2"
+	site := config.SiteConfig{ID: "query-key", LoadBalance: "least_conn", Upstreams: []config.UpstreamConfig{
+		{Address: first}, {Address: second},
+	}}
+	lb := NewLoadBalancer([]config.SiteConfig{site})
+	busy, err := url.Parse(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := lb.Track(busy)
+	defer release()
+	if got := lb.inflightLocked(first); got != 1 {
+		t.Fatalf("inflight for tracked upstream = %d, want 1", got)
+	}
+	selected, err := lb.Next(site, "")
+	if err != nil || selected.Host != "b.test" {
+		t.Fatalf("least_conn selection = %v, %v; want b.test", selected, err)
+	}
+	retry, err := lb.nextExcluding(site, "", map[string]struct{}{upstreamKeyFromURL(busy): {}})
+	if err != nil || retry.Host != "b.test" {
+		t.Fatalf("retry selection = %v, %v; want b.test", retry, err)
+	}
+}
+
+func TestConfiguredUpstreamKeyNormalizesAddressForms(t *testing.T) {
+	for _, tc := range []struct{ address, want string }{
+		{"origin.test/catalog%2Fblue?key=1#frag", "http://origin.test/catalog%2Fblue"},
+		{"ws://origin.test/catalog?key=1", "http://origin.test/catalog"},
+		{"wss://user@origin.test/catalog?key=1", "https://origin.test/catalog"},
+	} {
+		if got := upstreamKeyFromAddress(tc.address); got != tc.want {
+			t.Errorf("upstreamKeyFromAddress(%q) = %q, want %q", tc.address, got, tc.want)
+		}
+	}
+}
+
 func TestLoadBalancerNormalizesWebSocketUpstreamSchemes(t *testing.T) {
 	site := config.SiteConfig{ID: "ws", Enabled: true, Upstreams: []config.UpstreamConfig{
 		{Address: "ws://127.0.0.1:8080"},

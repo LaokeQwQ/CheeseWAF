@@ -32,9 +32,31 @@ log_dir="$(cd -- "$log_dir" && pwd -P)"
 # can exit successfully even if its optional report could not be written.
 stage="$(mktemp -d "${log_dir%/}/.eval-shards.XXXXXXXX")"
 publishing=false
+reclaiming=false
+reclaim_token="$$.$RANDOM.$RANDOM"
 cleanup() {
   if [[ "$publishing" == true ]]; then
-    rmdir -- "$log_dir/.eval-publish"
+    lock="$log_dir/.eval-publish"
+    owner=""
+    if [[ -r "$lock/owner" ]]; then
+      IFS= read -r owner < "$lock/owner" || true
+    fi
+    if [[ "$owner" == "$$" ]]; then
+      released="$log_dir/.eval-publish.release.$$.$RANDOM"
+      if mv -- "$lock" "$released" 2>/dev/null; then
+        rm -rf -- "$released"
+      fi
+    fi
+  fi
+  if [[ "$reclaiming" == true ]]; then
+    reclaim_lock="$log_dir/.eval-publish.reclaim"
+    owner=""
+    if [[ -r "$reclaim_lock/owner" ]]; then
+      IFS= read -r owner < "$reclaim_lock/owner" || true
+    fi
+    if [[ "$owner" == "$reclaim_token" ]]; then
+      rm -rf -- "$reclaim_lock"
+    fi
   fi
   rm -f -- "$stage"/report-shard-*.json "$stage/merged-report.json"
   rmdir -- "$stage"
@@ -88,11 +110,69 @@ fi
 
 # Publish only after validation, with the merged file renamed last. Keep the
 # documented report-shard-*.json glob usable when the shard count shrinks.
-if ! mkdir -- "$log_dir/.eval-publish"; then
-  echo "::error::cannot acquire publication lock in $log_dir" >&2
-  exit 1
+publish_lock="$log_dir/.eval-publish"
+if ! mkdir -- "$publish_lock" 2>/dev/null; then
+  owner=""
+  if [[ -r "$publish_lock/owner" ]]; then
+    IFS= read -r owner < "$publish_lock/owner" || true
+  fi
+  if [[ "$owner" =~ ^[1-9][0-9]*$ ]] && kill -0 "$owner" 2>/dev/null; then
+    echo "::error::cannot acquire publication lock in $log_dir (owned by live process $owner)" >&2
+    exit 1
+  fi
+  if [[ ! "$owner" =~ ^[1-9][0-9]*$ ]]; then
+    echo "::error::cannot determine publication lock owner in $log_dir; inspect or remove $publish_lock" >&2
+    exit 1
+  fi
+  # Serialize stale-lock recovery. Rename alone is insufficient: a second
+  # publisher could observe the same dead owner, pause, and then move the new
+  # live lock created by the first publisher. A crashed reclaimer deliberately
+  # requires manual inspection/removal rather than unsafe automatic takeover.
+  reclaim_lock="$log_dir/.eval-publish.reclaim"
+  if ! mkdir -- "$reclaim_lock" 2>/dev/null; then
+    echo "::error::publication lock recovery is already in progress (or stale) in $log_dir; inspect or remove $reclaim_lock" >&2
+    exit 1
+  fi
+  printf '%s\n' "$reclaim_token" > "$reclaim_lock/owner"
+  reclaiming=true
+
+  # Re-read under the recovery mutex because another contender may have
+  # completed stale recovery while this process was waiting to enter.
+  owner=""
+  if [[ -r "$publish_lock/owner" ]]; then
+    IFS= read -r owner < "$publish_lock/owner" || true
+  fi
+  if [[ "$owner" =~ ^[1-9][0-9]*$ ]] && kill -0 "$owner" 2>/dev/null; then
+    echo "::error::cannot acquire publication lock in $log_dir (owned by live process $owner)" >&2
+    exit 1
+  fi
+  if [[ ! "$owner" =~ ^[1-9][0-9]*$ ]]; then
+    echo "::error::cannot determine publication lock owner in $log_dir; inspect or remove $publish_lock" >&2
+    exit 1
+  fi
+  stale="$log_dir/.eval-publish.stale.$$.$RANDOM"
+  if ! mv -- "$publish_lock" "$stale" 2>/dev/null; then
+    echo "::error::publication lock changed while reclaiming it in $log_dir" >&2
+    exit 1
+  fi
+  rm -rf -- "$stale"
+  if ! mkdir -- "$publish_lock" 2>/dev/null; then
+    echo "::error::cannot acquire publication lock in $log_dir" >&2
+    exit 1
+  fi
 fi
+printf '%s\n' "$$" > "$publish_lock/owner"
 publishing=true
+if [[ "$reclaiming" == true ]]; then
+  reclaim_owner=""
+  if [[ -r "$log_dir/.eval-publish.reclaim/owner" ]]; then
+    IFS= read -r reclaim_owner < "$log_dir/.eval-publish.reclaim/owner" || true
+  fi
+  if [[ "$reclaim_owner" == "$reclaim_token" ]]; then
+    rm -rf -- "$log_dir/.eval-publish.reclaim"
+  fi
+  reclaiming=false
+fi
 for old in "$log_dir"/report-shard-*.json "$log_dir/merged-report.json"; do
   leaf="${old##*/}"
   # Retire a stale aggregate as well when python3 is unavailable this time.

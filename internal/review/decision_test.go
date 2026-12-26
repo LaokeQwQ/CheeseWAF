@@ -113,6 +113,7 @@ func TestAutoAgreeDecisionLifecycle(t *testing.T) {
 			q := &Queue{
 				Store: store, AutoAgree: func(string) bool { return true },
 				ApplyBlock: rules.Apply, RollbackBlock: rules.Rollback,
+				FinalizeBlock: rules.Finalize,
 				AnalyzeItem: func(context.Context, *storage.ReviewItem) *ai.AttackAnalysis {
 					return &ai.AttackAnalysis{Summary: "reviewed", Risk: "high", AIUsed: true}
 				},
@@ -127,6 +128,12 @@ func TestAutoAgreeDecisionLifecycle(t *testing.T) {
 			}
 			if (tc.mode == "success" && notifications != 1) || (tc.mode != "success" && notifications != 0) {
 				t.Fatalf("unexpected notifications: %d", notifications)
+			}
+			rules.ownershipMu.Lock()
+			ownershipCount := len(rules.owned)
+			rules.ownershipMu.Unlock()
+			if ownershipCount != 0 {
+				t.Fatalf("decision lifecycle retained %d transient ownership records", ownershipCount)
 			}
 			now, err := store.GetReviewItem(ctx, item.ID)
 			if err != nil || now == nil {

@@ -303,6 +303,52 @@ func TestReviewUnconfirmedRuntimeRollbackKeepsClaim(t *testing.T) {
 	}
 }
 
+func TestReviewRollbackRefreshesWhenProvisionalChangeIsAlreadyAbsent(t *testing.T) {
+	h, store, site := newSiteTestHandler(t)
+	peer := site
+	peer.ID, peer.Name, peer.Domains = "remaining", "remaining", []string{"remaining.test"}
+	if err := store.CreateSite(t.Context(), &peer); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteSite(t.Context(), site.ID); err != nil {
+		t.Fatal(err)
+	}
+	var published []config.SiteConfig
+	h.OnSitesChanged = func(sites []config.SiteConfig) error {
+		published = slices.Clone(sites)
+		return nil
+	}
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/review", nil)
+	if err := h.rollbackSiteDecision(r, site.ID, func(*storage.Site) bool {
+		t.Fatal("a deleted site must not be mutated")
+		return false
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if len(published) != 1 || published[0].ID != peer.ID {
+		t.Fatalf("published sites = %#v; want only %q", published, peer.ID)
+	}
+}
+
+func TestReviewRollbackRefreshesWhenProvisionalRuleIsAlreadyAbsent(t *testing.T) {
+	h, _, site := newSiteTestHandler(t)
+	called := false
+	h.OnSitesChanged = func(sites []config.SiteConfig) error {
+		called = true
+		if len(sites) != 1 || sites[0].ID != site.ID {
+			t.Fatalf("unexpected site snapshot: %#v", sites)
+		}
+		return nil
+	}
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/review", nil)
+	if err := h.rollbackSiteDecision(r, site.ID, func(*storage.Site) bool { return false }); err != nil {
+		t.Fatal(err)
+	}
+	if !called {
+		t.Fatal("must republish even when the provisional rule is already absent")
+	}
+}
+
 type uncertainSiteUpdateStore struct {
 	storage.Store
 	write, failRead, attempted bool

@@ -36,7 +36,7 @@ func NewHealthRegistry(sites []config.SiteConfig) *HealthRegistry {
 }
 
 func siteHealthKey(siteID, address string) string {
-	return siteID + "\x00" + normalizeUpstream(address)
+	return siteID + "\x00" + upstreamKeyFromAddress(address)
 }
 func (r *HealthRegistry) Healthy(address string) bool {
 	if r == nil {
@@ -44,8 +44,9 @@ func (r *HealthRegistry) Healthy(address string) bool {
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	canonical := upstreamKeyFromAddress(address)
 	for key, state := range r.states {
-		if key == normalizeUpstream(address) || strings.HasSuffix(key, "\x00"+normalizeUpstream(address)) {
+		if key == canonical || strings.HasSuffix(key, "\x00"+canonical) {
 			if !state.healthy {
 				return false
 			}
@@ -95,8 +96,9 @@ func (r *HealthRegistry) Set(address string, healthy bool) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	canonical := upstreamKeyFromAddress(address)
 	for key, state := range r.states {
-		if key == normalizeUpstream(address) || strings.HasSuffix(key, "\x00"+normalizeUpstream(address)) {
+		if key == canonical || strings.HasSuffix(key, "\x00"+canonical) {
 			r.states[key] = updateHealth(state, healthy)
 		}
 	}

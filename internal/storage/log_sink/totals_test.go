@@ -102,17 +102,15 @@ func TestFileSinkLogTotalsConcurrentWrites(t *testing.T) {
 	}
 }
 
-func TestLokiLogTotalsPinOneWindow(t *testing.T) {
+func TestLokiLogTotalsUseOneAtomicQuery(t *testing.T) {
 	recorder := newLokiRecorder(func(r lokiRequest) (int, string) {
-		count := "7"
-		query := r.query.Get("query")
-		switch {
-		case strings.Contains(query, "block"):
-			count = "2"
-		case strings.Contains(query, "challenge"):
-			count = "3"
+		if r.path != lokiQueryPath {
+			return http.StatusNotFound, ""
 		}
-		return http.StatusOK, `{"status":"success","data":{"result":[{"value":[1,"` + count + `"]}]}}`
+		return http.StatusOK, `{"status":"success","data":{"resultType":"vector","result":[` +
+			`{"metric":{"cw_totals":"requests"},"value":[1,"7"]},` +
+			`{"metric":{"cw_totals":"blocked"},"value":[1,"2"]},` +
+			`{"metric":{"cw_totals":"challenges"},"value":[1,"3"]}]}}`
 	})
 	server := httptest.NewServer(recorder)
 	defer server.Close()
@@ -123,13 +121,13 @@ func TestLokiLogTotalsPinOneWindow(t *testing.T) {
 		t.Fatalf("got %+v supported=%t err=%v; want %+v", got, ok, err, want)
 	}
 	requests := recorder.snapshot()
-	if len(requests) != 3 {
-		t.Fatalf("got %d requests; want 3", len(requests))
+	if len(requests) != 1 {
+		t.Fatalf("got %d requests; want one atomic instant query", len(requests))
 	}
-	end := requests[0].query.Get("time")
-	for _, r := range requests {
-		if end == "" || r.query.Get("time") != end || !strings.Contains(r.query.Get("query"), "[86400000ms]") {
-			t.Fatalf("expected same 24-hour window ending %q, got %v", end, r.query)
-		}
+	query := requests[0].query.Get("query")
+	if requests[0].query.Get("time") == "" || strings.Count(query, "count_over_time(") != 3 ||
+		strings.Count(query, "[86400000ms]") != 3 || strings.Count(query, " or ") != 2 ||
+		!strings.Contains(query, `"cw_totals", "blocked"`) || !strings.Contains(query, `"cw_totals", "challenges"`) {
+		t.Fatalf("expected one pinned query with all three counters, got %v", requests[0].query)
 	}
 }

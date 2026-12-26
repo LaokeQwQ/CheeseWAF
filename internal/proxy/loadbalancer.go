@@ -141,7 +141,7 @@ func (lb *LoadBalancer) nextExcluding(site config.SiteConfig, clientIP string, s
 	if len(skip) > 0 {
 		filtered := make([]config.UpstreamConfig, 0, len(candidates))
 		for _, candidate := range candidates {
-			if _, skipped := skip[normalizeUpstream(candidate.Address)]; skipped {
+			if _, skipped := skip[upstreamKeyFromAddress(candidate.Address)]; skipped {
 				continue
 			}
 			filtered = append(filtered, candidate)
@@ -245,7 +245,7 @@ func (lb *LoadBalancer) inflightLocked(address string) int {
 	if lb.inflight == nil {
 		return 0
 	}
-	return lb.inflight[normalizeUpstream(address)]
+	return lb.inflight[upstreamKeyFromAddress(address)]
 }
 
 func ipHashIndex(clientIP string, candidates []config.UpstreamConfig) int {
@@ -268,8 +268,24 @@ func rendezvousScore(clientIP, address string) uint64 {
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(clientIP))
 	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(normalizeUpstream(address)))
+	_, _ = h.Write([]byte(upstreamKeyFromAddress(address)))
 	return h.Sum64()
+}
+
+// upstreamKeyFromAddress gives configured addresses the same identity used
+// for an in-flight target. Query, fragment and userinfo are intentionally not
+// part of upstream identity; path and RawPath are. Keep all consumers (health,
+// retry and least-conn) on this one canonicalization path.
+func upstreamKeyFromAddress(address string) string {
+	normalized := normalizeUpstream(address)
+	target, err := url.Parse(normalized)
+	if err != nil {
+		return normalized
+	}
+	if key := upstreamKeyFromURL(target); key != "" {
+		return key
+	}
+	return normalized
 }
 
 func upstreamKeyFromURL(target *url.URL) string {

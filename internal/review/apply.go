@@ -54,6 +54,8 @@ type PayloadRules struct {
 	SiteLock         *SiteMutationLock
 	RequireAutoAgree bool
 	local            SiteMutationLock
+	ownershipMu      sync.Mutex
+	owned            map[string]bool
 }
 
 func (p *PayloadRules) siteLock() *SiteMutationLock {
@@ -77,19 +79,23 @@ func (p *PayloadRules) Apply(ctx context.Context, item *storage.ReviewItem) (str
 			return "", err
 		}
 	}
-	id, err := addPayloadRule(ctx, p.Store, item, p.RequireAutoAgree)
+	id, created, err := addPayloadRuleResult(ctx, p.Store, item, p.RequireAutoAgree)
 	if err != nil {
 		return id, err
 	}
+	p.setOwnership(item.ID, id, created)
 	mayBeVisible, err := p.reload(ctx)
 	if err != nil && !mayBeVisible {
 		// Only the store needs undo. Do it before unlocking: a persistent
 		// failure (e.g. unwritable history) would reject a second reload.
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		if undoErr := p.removeRule(cleanup, item.SiteID, id); undoErr != nil {
-			return id, errors.Join(err, undoErr)
+		if created {
+			if undoErr := p.removeRule(cleanup, item.SiteID, id); undoErr != nil {
+				return id, errors.Join(err, undoErr)
+			}
 		}
+		p.forgetOwnership(item.ID, id)
 		return "", err
 	}
 	return id, err
@@ -98,6 +104,13 @@ func (p *PayloadRules) Apply(ctx context.Context, item *storage.ReviewItem) (str
 func (p *PayloadRules) Rollback(ctx context.Context, item *storage.ReviewItem, id string) error {
 	if p == nil || p.Store == nil || p.Publish == nil || item == nil || !strings.HasPrefix(id, "review-") || id == item.AppliedRuleID {
 		return fmt.Errorf("expected a new review rule")
+	}
+	p.ownershipMu.Lock()
+	owned, known := p.owned[ownershipKey(item.ID, id)]
+	p.ownershipMu.Unlock()
+	if known && !owned {
+		p.forgetOwnership(item.ID, id)
+		return nil
 	}
 	lock := p.siteLock()
 	if err := lock.LockContext(ctx); err != nil {
@@ -109,7 +122,25 @@ func (p *PayloadRules) Rollback(ctx context.Context, item *storage.ReviewItem, i
 		return err
 	}
 	_, err := p.reload(ctx)
+	if err == nil {
+		p.forgetOwnership(item.ID, id)
+	}
 	return err
+}
+
+// Finalize forgets process-local rollback bookkeeping after the store has
+// confirmed the review decision. It performs no rule mutation.
+func (p *PayloadRules) Finalize(item *storage.ReviewItem, id string) {
+	if p == nil || item == nil || id == "" {
+		return
+	}
+	p.forgetOwnership(item.ID, id)
+}
+
+func (p *PayloadRules) forgetOwnership(itemID, ruleID string) {
+	p.ownershipMu.Lock()
+	defer p.ownershipMu.Unlock()
+	delete(p.owned, ownershipKey(itemID, ruleID))
 }
 
 // Other processes need not share this lock. Rebase on the newest site
@@ -160,26 +191,31 @@ func AddPayloadRule(ctx context.Context, store storage.Store, item *storage.Revi
 }
 
 func addPayloadRule(ctx context.Context, store storage.Store, item *storage.ReviewItem, requireAutoAgree bool) (string, error) {
+	id, _, err := addPayloadRuleResult(ctx, store, item, requireAutoAgree)
+	return id, err
+}
+
+func addPayloadRuleResult(ctx context.Context, store storage.Store, item *storage.ReviewItem, requireAutoAgree bool) (string, bool, error) {
 	if store == nil || item == nil {
-		return "", fmt.Errorf("review apply requires store and item")
+		return "", false, fmt.Errorf("review apply requires store and item")
 	}
 	payload := strings.TrimSpace(item.Payload)
 	if payload == "" {
-		return "", fmt.Errorf("payload is empty")
+		return "", false, fmt.Errorf("payload is empty")
 	}
 	if strings.TrimSpace(item.SiteID) == "" {
-		return "", fmt.Errorf("site_id is required")
+		return "", false, fmt.Errorf("site_id is required")
 	}
 	site, err := store.GetSite(ctx, item.SiteID)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	if site == nil {
-		return "", fmt.Errorf("site not found")
+		return "", false, fmt.Errorf("site not found")
 	}
 	// The setting may have changed while the worker waited for the lock.
 	if requireAutoAgree && !site.Advanced.SemanticPolicy.AutoAgree {
-		return "", fmt.Errorf("site auto-agree disabled")
+		return "", false, fmt.Errorf("site auto-agree disabled")
 	}
 	rule := storage.SiteCustomRule{
 		ID:       "review-" + uuid.NewString(),
@@ -194,6 +230,19 @@ func addPayloadRule(ctx context.Context, store storage.Store, item *storage.Revi
 	if strings.TrimSpace(item.Severity) != "" {
 		rule.Severity = item.Severity
 	}
+	if strings.HasPrefix(item.AppliedRuleID, "review-auto-") {
+		rule.ID = item.AppliedRuleID
+		for _, existing := range site.Advanced.CustomRules {
+			if existing.ID == rule.ID {
+				if existing.Name != rule.Name || existing.Pattern != rule.Pattern || existing.Location != rule.Location ||
+					existing.Action != rule.Action || existing.Severity != rule.Severity ||
+					existing.Enabled != rule.Enabled || existing.Priority != rule.Priority {
+					return "", false, fmt.Errorf("auto-review rule id already belongs to different content")
+				}
+				return rule.ID, false, nil
+			}
+		}
+	}
 	site.Advanced.CustomRules = append(append([]storage.SiteCustomRule(nil), site.Advanced.CustomRules...), rule)
 	if err := store.UpdateSite(ctx, site); err != nil {
 		// A version conflict means no write occurred. A speculative
@@ -201,11 +250,22 @@ func addPayloadRule(ctx context.Context, store storage.Store, item *storage.Revi
 		// the claim if that unrelated reload fails. Other errors may
 		// still represent an ambiguous commit: preserve the ID for undo.
 		if errors.Is(err, storage.ErrSiteConflict) {
-			return "", err
+			return "", false, err
 		}
-		return rule.ID, err
+		return rule.ID, true, err
 	}
-	return rule.ID, nil
+	return rule.ID, true, nil
+}
+
+func ownershipKey(itemID, ruleID string) string { return itemID + "\x00" + ruleID }
+
+func (p *PayloadRules) setOwnership(itemID, ruleID string, owned bool) {
+	p.ownershipMu.Lock()
+	defer p.ownershipMu.Unlock()
+	if p.owned == nil {
+		p.owned = make(map[string]bool)
+	}
+	p.owned[ownershipKey(itemID, ruleID)] = owned
 }
 
 func HighConfidence(risk string, aiUsed bool) bool {

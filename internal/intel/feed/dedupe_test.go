@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -157,6 +158,93 @@ func TestDedupeFilter(t *testing.T) {
 	}
 }
 
+func TestDedupeFilterWithCommitFailureCanRetry(t *testing.T) {
+	dedupe := NewDedupe()
+	item := dedupeItem("adv-commit", "persist after retry")
+	commitErr := errors.New("temporary store failure")
+	accepted, rejected, err := dedupe.FilterWithCommit("vendor", 1, []FeedItem{item}, func(batch []FeedItem) error {
+		if len(batch) != 1 || batch[0].ExternalID != item.ExternalID {
+			t.Fatalf("commit batch = %+v, want the normalized item", batch)
+		}
+		return commitErr
+	})
+	if !errors.Is(err, commitErr) {
+		t.Fatalf("commit error = %v, want %v", err, commitErr)
+	}
+	if len(accepted) != 1 || len(rejected) != 0 {
+		t.Fatalf("failed commit accepted=%d rejected=%d, want 1/0", len(accepted), len(rejected))
+	}
+
+	var retryCalls atomic.Int32
+	accepted, rejected, err = dedupe.FilterWithCommit("vendor", 2, []FeedItem{item}, func(batch []FeedItem) error {
+		retryCalls.Add(1)
+		if len(batch) != 1 || batch[0].ContentHash == "" {
+			t.Fatalf("retry batch = %+v, want one normalized item", batch)
+		}
+		return nil
+	})
+	if err != nil || len(accepted) != 1 || len(rejected) != 0 || retryCalls.Load() != 1 {
+		t.Fatalf("retry accepted=%d rejected=%d calls=%d err=%v, want 1/0/1/nil", len(accepted), len(rejected), retryCalls.Load(), err)
+	}
+
+	accepted, rejected = dedupe.Filter("vendor", 3, []FeedItem{item})
+	if len(accepted) != 0 || len(rejected) != 1 || !errors.Is(rejected[0].Err, ErrDuplicate) {
+		t.Fatalf("post-commit accepted=%d rejected=%+v, want duplicate", len(accepted), rejected)
+	}
+}
+
+func TestDedupeFilterWithCommitSerializesSameSource(t *testing.T) {
+	dedupe := NewDedupe()
+	item := dedupeItem("adv-concurrent", "one same-source item")
+	commitStarted := make(chan struct{})
+	releaseCommit := make(chan struct{})
+	type result struct {
+		accepted []FeedItem
+		rejected []Rejection
+		err      error
+	}
+	firstDone := make(chan result, 1)
+	secondDone := make(chan result, 1)
+	var commitCalls atomic.Int32
+
+	go func() {
+		accepted, rejected, err := dedupe.FilterWithCommit("vendor", 1, []FeedItem{item}, func([]FeedItem) error {
+			commitCalls.Add(1)
+			close(commitStarted)
+			<-releaseCommit
+			return nil
+		})
+		firstDone <- result{accepted: accepted, rejected: rejected, err: err}
+	}()
+	<-commitStarted
+
+	go func() {
+		accepted, rejected, err := dedupe.FilterWithCommit("vendor", 2, []FeedItem{item}, func([]FeedItem) error {
+			commitCalls.Add(1)
+			return nil
+		})
+		secondDone <- result{accepted: accepted, rejected: rejected, err: err}
+	}()
+
+	select {
+	case <-secondDone:
+		t.Fatal("second same-source batch completed while first commit was in flight")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(releaseCommit)
+	first := <-firstDone
+	second := <-secondDone
+	if first.err != nil || len(first.accepted) != 1 || len(first.rejected) != 0 {
+		t.Fatalf("first result = %+v, want one committed item", first)
+	}
+	if second.err != nil || len(second.accepted) != 0 || len(second.rejected) != 1 || !errors.Is(second.rejected[0].Err, ErrDuplicate) {
+		t.Fatalf("second result = %+v, want duplicate only", second)
+	}
+	if commitCalls.Load() != 1 {
+		t.Fatalf("commit calls = %d, want 1", commitCalls.Load())
+	}
+}
+
 func TestDedupeReset(t *testing.T) {
 	deduper := NewDedupe()
 	item := dedupeItem("adv-1", "one")
@@ -209,10 +297,14 @@ func TestDedupeBoundsRetainedEntries(t *testing.T) {
 			t.Fatalf("accept %d: %v", i, err)
 		}
 	}
+	d.mu.Lock()
 	state := d.sources["source"]
+	d.mu.Unlock()
 	if state == nil {
 		t.Fatal("source state missing")
 	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
 	if len(state.ids) > maxDedupeEntries || len(state.hashes) > maxDedupeEntries || len(state.order) > maxDedupeEntries {
 		t.Fatalf("retained state grew past bound: ids=%d hashes=%d order=%d", len(state.ids), len(state.hashes), len(state.order))
 	}

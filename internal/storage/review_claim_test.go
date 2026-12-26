@@ -98,3 +98,123 @@ func TestReviewDecisionClaimRollsBackOnScanError(t *testing.T) {
 		})
 	}
 }
+
+func TestReviewDecisionClaimRecoveryFencesStaleWorker(t *testing.T) {
+	for _, adapter := range []string{"sqlite", "postgres-adapter"} {
+		t.Run(adapter, func(t *testing.T) {
+			ctx := context.Background()
+			path := filepath.Join(t.TempDir(), "review-lease.db")
+			store, err := storage.OpenSQLite(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			if err := store.Migrate(ctx); err != nil {
+				t.Fatal(err)
+			}
+			db, err := sql.Open("sqlite", path+"?_time_format=sqlite")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			var reviews storage.ReviewStore = store
+			var claims storage.ReviewAutomaticClaimStore = store
+			var recovery storage.ReviewClaimRecoveryStore = store
+			if adapter == "postgres-adapter" {
+				pg, err := postgres.New(db)
+				if err != nil {
+					t.Fatal(err)
+				}
+				reviews, claims, recovery = pg, pg, pg
+			}
+			item := &storage.ReviewItem{SiteID: "site-a", URI: "/lease", Payload: "probe", Status: "pending", DecidedAt: time.Now().UTC()}
+			if err := store.CreateReviewItem(ctx, item); err != nil {
+				t.Fatal(err)
+			}
+			old, err := claims.ClaimReviewItemForAutomation(ctx, item.ID, "block_payload")
+			if err != nil || old == nil {
+				t.Fatalf("claim: %+v %v", old, err)
+			}
+			if _, err := db.ExecContext(ctx, "UPDATE review_items SET decision_claim_expires_at=? WHERE id=?", "2000-01-01T00:00:00Z", item.ID); err != nil {
+				t.Fatal(err)
+			}
+			recovered, err := recovery.RecoverExpiredReviewClaims(ctx, time.Now().UTC(), 10)
+			if err != nil || len(recovered) != 1 || recovered[0].ID != item.ID {
+				t.Fatalf("recover: %+v %v", recovered, err)
+			}
+			newClaim, err := claims.ClaimReviewItemForAutomation(ctx, item.ID, "block_payload")
+			if err != nil || newClaim == nil || newClaim.Token == old.Token {
+				t.Fatalf("reclaim: old=%+v new=%+v err=%v", old, newClaim, err)
+			}
+			if completed, err := reviews.CompleteReviewItem(ctx, item.ID, old.Token, storage.ReviewDecision{Decision: "block_payload", AppliedRuleID: "stale"}); err != nil || completed != nil {
+				t.Fatalf("stale worker completed after fencing: item=%+v err=%v", completed, err)
+			}
+			if err := reviews.ReleaseReviewItem(ctx, item.ID, newClaim.Token); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestReviewDecisionClaimRecoveryIgnoresExpiredManualClaims(t *testing.T) {
+	for _, adapter := range []string{"sqlite", "postgres-adapter"} {
+		t.Run(adapter, func(t *testing.T) {
+			ctx := context.Background()
+			path := filepath.Join(t.TempDir(), "review-manual-lease.db")
+			store, err := storage.OpenSQLite(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer store.Close()
+			if err := store.Migrate(ctx); err != nil {
+				t.Fatal(err)
+			}
+			db, err := sql.Open("sqlite", path+"?_time_format=sqlite")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			var reviews storage.ReviewStore = store
+			var recovery storage.ReviewClaimRecoveryStore = store
+			if adapter == "postgres-adapter" {
+				pg, err := postgres.New(db)
+				if err != nil {
+					t.Fatal(err)
+				}
+				reviews = pg
+				recovery = pg
+			}
+			item := &storage.ReviewItem{SiteID: "site-a", URI: "/manual", Payload: "probe", Status: "pending", AIVerdict: `{"ai_used":true,"risk":"high"}`, DecidedAt: time.Now().UTC()}
+			if err := store.CreateReviewItem(ctx, item); err != nil {
+				t.Fatal(err)
+			}
+			manual, err := reviews.ClaimReviewItem(ctx, item.ID, "allow")
+			if err != nil || manual == nil {
+				t.Fatalf("manual claim: %+v %v", manual, err)
+			}
+			if _, err := db.ExecContext(ctx, "UPDATE review_items SET decision_claim_expires_at=? WHERE id=?", "2000-01-01T00:00:00Z", item.ID); err != nil {
+				t.Fatal(err)
+			}
+			recovered, err := recovery.RecoverExpiredReviewClaims(ctx, time.Now().UTC(), 10)
+			if err != nil || len(recovered) != 0 {
+				t.Fatalf("manual claim must not enter automatic recovery: %+v %v", recovered, err)
+			}
+			var token string
+			var automatic bool
+			if err := db.QueryRowContext(ctx, "SELECT decision_claim,decision_claim_auto FROM review_items WHERE id=?", item.ID).Scan(&token, &automatic); err != nil {
+				t.Fatal(err)
+			}
+			if token != manual.Token || automatic {
+				t.Fatalf("manual claim provenance changed: token=%q automatic=%t", token, automatic)
+			}
+			// Expired manual claims remain reclaimable by a later manual request.
+			retry, err := reviews.ClaimReviewItem(ctx, item.ID, "allow")
+			if err != nil || retry == nil || retry.Token == manual.Token {
+				t.Fatalf("expired manual claim was not reclaimable: old=%+v retry=%+v err=%v", manual, retry, err)
+			}
+			if err := reviews.ReleaseReviewItem(ctx, item.ID, retry.Token); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

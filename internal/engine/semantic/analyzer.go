@@ -837,7 +837,7 @@ const (
 
 // The ranking regexp has a large set of alternatives. Scanning every
 // ordinary catalog label is expensive. Each branch needs either a distinct
-// literal (both bits) or two fragments. For example, an order label alone
+// literal, two fragments, or an operator with plausible neighbors. For example, an order label alone
 // is not enough; a second fragment must exist somewhere in the input.
 //
 // Fragments need not be related, adjacent or in order. A positive hint
@@ -866,9 +866,7 @@ var rawCoverageHints = [256][]coverageHint{
 	'/': {{"/id_r", coverageReady}},
 	'0': {{"0x", coverageReady}},
 	':': {{"://", coverageReady}, {":", coverageCompanion}},
-	';': {{";", coverageReady}},
 	'<': {{"<", coverageReady}},
-	'=': {{"=", coverageReady}},
 	'@': {{"@@", coverageReady}},
 	'a': {{"account/", coverageReady}},
 	'b': {{"by", coverageCompanion}},
@@ -900,9 +898,42 @@ func mayHaveRawCoverage[T string | []byte](raw T) bool {
 	return rawCoverageEvidence(raw) == coverageReady
 }
 
+// Lone delimiters are common in binary frames and key=value labels.
+// A command separator needs a possible word start after optional space.
+// Include non-ASCII leading bytes for Unicode simple folds, not UTF-8
+// continuation bytes, which cannot begin a letter immediately after ';'.
+// The numeric comparison needs digits or spacing on both sides of '=':
+// an encoded space ends in '0' and starts with '%'. The separate markup
+// alternative containing '=' already requires '<'.
+func coverageSpace(b byte) bool {
+	return b == ' ' || b >= '\t' && b <= '\r'
+}
+
+func coverageCommandStart(b byte) bool {
+	return coverageSpace(b) || b >= 0xc0 || coverageLower(b) >= 'a' && coverageLower(b) <= 'z'
+}
+
+func coverageNumberEdge(b byte) bool {
+	return coverageSpace(b) || b >= '0' && b <= '9'
+}
+
+func coverageNumberStart(b byte) bool {
+	return b == '%' || coverageNumberEdge(b)
+}
+
 func rawCoverageEvidence[T string | []byte](raw T) coverageEvidence {
 	var evidence coverageEvidence
 	for i := 0; i < len(raw); i++ {
+		switch raw[i] {
+		case ';':
+			if i+1 < len(raw) && coverageCommandStart(raw[i+1]) {
+				return coverageReady
+			}
+		case '=':
+			if i > 0 && i+1 < len(raw) && coverageNumberEdge(raw[i-1]) && coverageNumberStart(raw[i+1]) {
+				return coverageReady
+			}
+		}
 	next:
 		for _, entry := range rawCoverageHints[coverageLower(raw[i])] {
 			hint := entry.text

@@ -16,6 +16,7 @@ import (
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/api/middleware"
 	"github.com/LaokeQwQ/CheeseWAF/internal/config"
+	"github.com/LaokeQwQ/CheeseWAF/internal/review"
 	"github.com/LaokeQwQ/CheeseWAF/internal/storage"
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -166,6 +167,8 @@ func (h *Handler) completeReviewDecision(r *http.Request, id, decision string, c
 	if claim == nil || claim.Item == nil {
 		return nil, &reviewFailure{http.StatusConflict, "REVIEW_ALREADY_DECIDED", "review item is already being decided"}
 	}
+	stopRenew := review.StartReviewClaimRenewal(r.Context(), h.Store, id, claim.Token)
+	defer stopRenew()
 	item := claim.Item
 	application, err := h.applyReviewDecision(r, item, decision)
 	if err != nil {
@@ -318,15 +321,18 @@ func (h *Handler) rollbackReviewDecision(r *http.Request, item *storage.ReviewIt
 
 func (h *Handler) rollbackSiteDecision(r *http.Request, siteID string, mutate func(*storage.Site) bool) error {
 	site, err := h.Store.GetSite(r.Context(), siteID)
-	if err != nil || site == nil {
+	if err != nil {
 		return err
 	}
-	if !mutate(site) {
-		return nil
+	if site != nil && mutate(site) {
+		if err := h.Store.UpdateSite(r.Context(), site); err != nil {
+			return err
+		}
 	}
-	if err := h.Store.UpdateSite(r.Context(), site); err != nil {
-		return err
-	}
+	// A concurrent writer may already have removed the provisional change, or
+	// deleted the site entirely. In either case the persisted state is not proof
+	// that this process has published it; refresh the complete site snapshot
+	// before releasing the review claim.
 	return h.syncSites(r)
 }
 

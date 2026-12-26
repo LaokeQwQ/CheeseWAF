@@ -514,6 +514,10 @@ func runServe(ctx context.Context) error {
 	reviewRules := apiHandler.ReviewPayloadRules()
 	reviewQueue.ApplyBlock = reviewRules.Apply
 	reviewQueue.RollbackBlock = reviewRules.Rollback
+	reviewQueue.FinalizeBlock = reviewRules.Finalize
+	if err := reviewQueue.RecoverExpiredClaims(runtimeCtx); err != nil {
+		log.Printf("review claim recovery failed: %v", err)
+	}
 	proxyServer.SetReviewQueue(reviewQueue)
 	// The serving runtime owns renewal even if ACME is enabled later through
 	// settings. Each scan reads the live configuration and skips disabled ACME.

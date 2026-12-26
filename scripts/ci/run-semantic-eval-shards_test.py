@@ -59,6 +59,42 @@ printf '{"timestamp":"%s","sources":{"fixture":{"benign_total":1}}}' "$FIXTURE_M
         shim = ci / "python3"
         shim.write_text('#!/usr/bin/env bash\nexec "$FIXTURE_PYTHON" "$@"\n', encoding="utf-8", newline="\n")
         shim.chmod(0o755)
+        # Gate the stale-lock rename in the concurrency regression below. The
+        # second mover waits until a new owner appears, recreating the old
+        # TOCTOU window in which it could move that live lock.
+        mover = ci / "mv"
+        mover.write_text(
+            """#!/usr/bin/env bash
+set -eu
+if [[ -n "${FIXTURE_RECLAIM_BARRIER:-}" && "${2:-}" == */.eval-publish && "${3:-}" == *.stale.* ]]; then
+  barrier="$FIXTURE_RECLAIM_BARRIER"
+  old_owner=""
+  if [[ -r "$2/owner" ]]; then IFS= read -r old_owner < "$2/owner" || true; fi
+  printf '%s\\n' "$$" >> "$barrier/arrivals"
+  if mkdir "$barrier/first" 2>/dev/null; then
+    for _ in {1..100}; do
+      count=0
+      [[ ! -f "$barrier/arrivals" ]] || count=$(wc -l < "$barrier/arrivals")
+      [[ "$count" -ge 2 ]] && break
+      sleep 0.01
+    done
+  else
+    for _ in {1..200}; do
+      owner=""
+      if [[ -r "$2/owner" ]]; then IFS= read -r owner < "$2/owner" || true; fi
+      if [[ "$owner" =~ ^[1-9][0-9]*$ && "$owner" != "$old_owner" ]]; then
+        : > "$barrier/stole-live-lock"
+        break
+      fi
+      sleep 0.01
+    done
+  fi
+fi
+exec /usr/bin/mv "$@"
+""",
+            encoding="utf-8", newline="\n",
+        )
+        mover.chmod(0o755)
 
     def evaluate(self, shards, mode="ok", *, relative=False):
         env = dict(
@@ -93,7 +129,7 @@ printf '{"timestamp":"%s","sources":{"fixture":{"benign_total":1}}}' "$FIXTURE_M
                 {f"report-shard-{i}.json" for i in range(count)},
             )
 
-    def test_concurrent_publisher_does_not_replace_reports_or_release_another_lock(self):
+    def test_unowned_publisher_does_not_replace_reports_or_release_unknown_lock(self):
         initial = self.evaluate(1)
         self.assertEqual(initial.returncode, 0, initial.stderr)
         lock = self.output / ".eval-publish"
@@ -101,10 +137,63 @@ printf '{"timestamp":"%s","sources":{"fixture":{"benign_total":1}}}' "$FIXTURE_M
         previous = (self.output / "merged-report.json").read_bytes()
         run = self.evaluate(2)
         self.assertNotEqual(run.returncode, 0)
-        self.assertIn("cannot acquire publication lock", run.stderr)
+        self.assertIn("cannot determine publication lock owner", run.stderr)
         self.assertTrue(lock.is_dir())
         self.assertEqual((self.output / "merged-report.json").read_bytes(), previous)
         self.assertFalse((self.output / "report-shard-1.json").exists())
+
+    def test_dead_publisher_lock_is_reclaimed_after_crash(self):
+        lock = self.output / ".eval-publish"
+        lock.mkdir(parents=True)
+        (lock / "owner").write_text("2147483647", encoding="ascii")
+        run = self.evaluate(2)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertFalse(lock.exists())
+        self.assertTrue((self.output / "merged-report.json").is_file())
+        self.assertTrue((self.output / "report-shard-1.json").is_file())
+
+    def test_stale_reclaimer_is_not_taken_over_automatically(self):
+        lock = self.output / ".eval-publish"
+        lock.mkdir(parents=True)
+        (lock / "owner").write_text("2147483647", encoding="ascii")
+        reclaim = self.output / ".eval-publish.reclaim"
+        reclaim.mkdir()
+        (reclaim / "owner").write_text("stale-reclaimer-token", encoding="ascii")
+        run = self.evaluate(1)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("publication lock recovery is already in progress", run.stderr)
+        self.assertTrue(lock.is_dir())
+        self.assertTrue(reclaim.is_dir())
+        self.assertFalse((self.output / "report-shard-0.json").exists())
+
+    def test_concurrent_publishers_cannot_move_a_reclaimed_live_lock(self):
+        lock = self.output / ".eval-publish"
+        lock.mkdir(parents=True)
+        (lock / "owner").write_text("2147483647", encoding="ascii")
+        barrier = self.root / "lock-race"
+        barrier.mkdir()
+        env = dict(
+            os.environ,
+            SEMANTIC_EVAL_SHARDS="1",
+            SEMANTIC_EVAL_LOG_DIR=self.output.as_posix(),
+            FIXTURE_MODE="race",
+            FIXTURE_PYTHON=Path(sys.executable).as_posix(),
+            FIXTURE_RECLAIM_BARRIER=barrier.name,
+            PATH=str(self.root / "scripts" / "ci") + os.pathsep + os.environ["PATH"],
+            GIT_DIR=str(self.root / "no-git"),
+        )
+        command = [bash_executable(), "scripts/ci/" + RUNNER]
+        runners = [
+            subprocess.Popen(command, cwd=self.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            for _ in range(2)
+        ]
+        results = [runner.communicate(timeout=30) for runner in runners]
+        codes = [runner.returncode for runner in runners]
+        if sum(code == 0 for code in codes) != 1:
+            self.fail(f"expected exactly one publisher, exit codes={codes}, stderr={[result[1] for result in results]}")
+        self.assertFalse((barrier / "stole-live-lock").exists(), "a contender tried to move a new live publication lock")
+        self.assertTrue((self.output / "merged-report.json").is_file())
+        self.assertFalse(lock.exists())
 
     def test_unsuccessful_run_preserves_previous_reports(self):
         initial = self.evaluate(3)

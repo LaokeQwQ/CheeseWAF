@@ -2,6 +2,7 @@ package review
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -92,6 +93,81 @@ func TestAddPayloadRuleAndAutoAgree(t *testing.T) {
 	updated, err := store.GetSite(ctx, site.ID)
 	if err != nil || updated == nil || len(updated.Advanced.CustomRules) != 1 {
 		t.Fatalf("expected live rule, site=%+v err=%v", updated, err)
+	}
+}
+
+func TestRecoverExpiredClaimReusesStoredHighVerdictAndRule(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "recover-applied-rule.db")
+	store, err := storage.OpenSQLite(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	site := &storage.Site{ID: "site-recover", Name: "recover", Domains: []string{"recover.test"}, Enabled: true}
+	if err := store.CreateSite(ctx, site); err != nil {
+		t.Fatal(err)
+	}
+	item := &storage.ReviewItem{SiteID: site.ID, URI: "/search", Category: "webshell", Payload: "eval", Source: "query", Status: "pending"}
+	if err := store.CreateReviewItem(ctx, item); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetReviewAIVerdict(ctx, item.ID, formatVerdict(&ai.AttackAnalysis{Risk: "high", AIUsed: true, Summary: "persisted high verdict"})); err != nil {
+		t.Fatal(err)
+	}
+	old, err := store.ClaimReviewItemForAutomation(ctx, item.ID, "block_payload")
+	if err != nil || old == nil {
+		t.Fatalf("claim: %+v %v", old, err)
+	}
+	applyItem := *old.Item
+	applyItem.AppliedRuleID = "review-auto-" + item.ID
+	if id, err := AddPayloadRule(ctx, store, &applyItem); err != nil || id != applyItem.AppliedRuleID {
+		t.Fatalf("simulate pre-crash applied rule id=%q err=%v", id, err)
+	}
+	db, err := sql.Open("sqlite", path+"?_time_format=sqlite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, "UPDATE review_items SET decision_claim_expires_at=? WHERE id=?", "2000-01-01T00:00:00Z", item.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	var modelCalls int
+	done := make(chan struct{}, 1)
+	rules := &PayloadRules{Store: store, Publish: func([]config.SiteConfig) (bool, error) { return true, nil }}
+	q := &Queue{
+		Store: store, AutoAgree: func(string) bool { return true },
+		AnalyzeItem: func(context.Context, *storage.ReviewItem) *ai.AttackAnalysis {
+			modelCalls++
+			return &ai.AttackAnalysis{Risk: "low", AIUsed: true, Summary: "changed model answer"}
+		},
+		ApplyBlock: rules.Apply, RollbackBlock: rules.Rollback, FinalizeBlock: rules.Finalize,
+		Notify: func(context.Context, string, string, string) { done <- struct{}{} },
+	}
+	if err := q.RecoverExpiredClaims(ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		q.Stop()
+		t.Fatal("recovered auto-review decision did not complete")
+	}
+	q.Stop()
+	if modelCalls != 0 {
+		t.Fatalf("recovery called model %d times; want persisted verdict", modelCalls)
+	}
+	decided, err := store.GetReviewItem(ctx, item.ID)
+	if err != nil || decided == nil || decided.Status != "blocked" || decided.AppliedRuleID != applyItem.AppliedRuleID {
+		t.Fatalf("recovered decision=%+v err=%v", decided, err)
+	}
+	updated, err := store.GetSite(ctx, site.ID)
+	if err != nil || updated == nil || len(updated.Advanced.CustomRules) != 1 || updated.Advanced.CustomRules[0].ID != applyItem.AppliedRuleID {
+		t.Fatalf("rules after recovery=%+v err=%v", updated, err)
 	}
 }
 
