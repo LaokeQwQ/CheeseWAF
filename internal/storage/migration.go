@@ -15,6 +15,11 @@ var ErrSQLiteSchemaTooNew = errors.New("newer SQLite schema version")
 
 const sqliteSchemaVersion = 9
 
+// CurrentSQLiteSchemaVersion is the latest management SQLite schema supported
+// by this build. Higher-level migration snapshots use this value to stay in
+// lockstep with the runtime database migrations.
+const CurrentSQLiteSchemaVersion = sqliteSchemaVersion
+
 type sqliteMigration struct {
 	version int
 	name    string

@@ -740,6 +740,58 @@ func TestProductionManagementSnapshotVerificationAcceptsExactRowsAndRejectsMutat
 	}
 }
 
+func TestManagementSnapshotPreservesReviewClaimLeaseAndProvenance(t *testing.T) {
+	ctx := context.Background()
+	db, err := openMigratedSQLite(ctx, filepath.Join(t.TempDir(), "review-claim-snapshot.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	createdAt := time.Date(2026, 9, 10, 10, 0, 0, 0, time.UTC)
+	claimExpiresAt := createdAt.Add(storage.ReviewDecisionClaimLease)
+	_, err = db.ExecContext(ctx, `INSERT INTO review_items (id, decision_claim, decision_claim_expires_at, decision_claim_auto, created_at) VALUES (?, ?, ?, ?, ?)`,
+		"review-claim", "claim-token", claimExpiresAt.Format(time.RFC3339Nano), 1, createdAt.Format(time.RFC3339Nano))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	state, err := captureManagementTables(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	table, ok := snapshotTableNamed(state, "review_items")
+	if !ok || len(table.Rows) != 1 {
+		t.Fatalf("review snapshot table/rows missing: found=%t rows=%d", ok, len(table.Rows))
+	}
+	leaseIndex := columnIndex(table.Columns, "decision_claim_expires_at")
+	automaticIndex := columnIndex(table.Columns, "decision_claim_auto")
+	if leaseIndex < 0 || automaticIndex < 0 {
+		t.Fatalf("review claim columns missing from snapshot: %v", table.Columns)
+	}
+	if got := table.Rows[0][leaseIndex]; got.Kind != "text" || got.Text != claimExpiresAt.Format(time.RFC3339Nano) {
+		t.Fatalf("claim lease snapshot=%+v", got)
+	}
+	if got := table.Rows[0][automaticIndex]; got.Kind != "integer" || got.Integer != 1 {
+		t.Fatalf("automatic claim provenance snapshot=%+v", got)
+	}
+
+	values, err := pgSnapshotValues(table, table.Rows[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := values[automaticIndex].(bool); !ok || !got {
+		t.Fatalf("PostgreSQL automatic claim provenance=%v (%T)", values[automaticIndex], values[automaticIndex])
+	}
+	if got, ok := values[leaseIndex].(time.Time); !ok || !got.Equal(claimExpiresAt) {
+		t.Fatalf("PostgreSQL claim lease=%v (%T)", values[leaseIndex], values[leaseIndex])
+	}
+	canonical, err := canonicalProductionValue("decision_claim_auto", values[automaticIndex])
+	if err != nil || canonical.Kind != "integer" || canonical.Integer != 1 {
+		t.Fatalf("canonical automatic claim provenance=%+v err=%v", canonical, err)
+	}
+}
+
 func TestVerifyRecoveryCredentialSupportsPasswordAndOneShotTOTPWithoutSession(t *testing.T) {
 	ctx := context.Background()
 	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "credential.db"))
