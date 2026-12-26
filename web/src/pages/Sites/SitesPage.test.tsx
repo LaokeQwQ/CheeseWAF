@@ -192,16 +192,108 @@ describe('SitesPage query states', () => {
     await waitFor(() => expect(screen.queryByRole('alert')).toBeNull());
   });
 
-  it('renders bounded desktop cells and a mobile card for long site values', async () => {
+  it('renders a single responsive row with complete long addresses and explicit management links', async () => {
     const longValue = `gateway-${'segment-'.repeat(24)}end`;
-    apiMocks.fetchSites.mockResolvedValue([makeSite('site-long', longValue)]);
+    apiMocks.fetchSites.mockResolvedValue([makeSite('site long', longValue)]);
     renderSites();
 
-    const desktopLink = (await screen.findAllByTitle(longValue)).find((element) => element.classList.contains('site-table-link'));
-    expect(desktopLink).toBeTruthy();
-    expect(desktopLink?.classList.contains('site-table-link')).toBe(true);
-    expect(document.querySelector('.sites-mobile-card')).toBeTruthy();
-    expect(document.querySelectorAll('.site-table-text').length).toBe(2);
+    expect((await screen.findByRole('link', { name: longValue })).getAttribute('href')).toBe('/sites/site%20long');
+    expect(screen.getByRole('link', { name: `sites.manage · ${longValue}` }).getAttribute('href')).toBe('/sites/site%20long');
+    expect(screen.getByTitle(`${longValue}.example.com`)).toBeTruthy();
+    expect(screen.getByTitle('127.0.0.1:9000')).toBeTruthy();
+    expect(screen.getAllByRole('row')).toHaveLength(2);
+  });
+});
+
+describe('SitesPage site directory', () => {
+  it('groups configured modes separately from stopped sites and explicitly disabled WAFs', async () => {
+    apiMocks.fetchSites.mockResolvedValue([
+      makeSite('01', 'shop'),
+      { ...makeSite('02', 'docs'), waf_mode: 'monitor' },
+      { ...makeSite('03', 'old'), enabled: false },
+      { ...makeSite('04', 'app'), waf_enabled: false },
+      { ...makeSite('05', 'api'), waf_mode: 'off' },
+    ]);
+    renderSites();
+    await screen.findByRole('link', { name: 'shop' });
+    const select = (name: string) => fireEvent.click(screen.getByRole('button', { name }));
+    select('sites.modeBlock 1');
+    expect(screen.getByRole('link', { name: 'shop' })).toBeTruthy();
+    expect(screen.getAllByRole('row')).toHaveLength(2);
+    select('sites.modeMonitor 1');
+    expect(screen.getByRole('link', { name: 'docs' })).toBeTruthy();
+    select('sites.disabled 1');
+    expect(screen.getByRole('link', { name: 'old' })).toBeTruthy();
+    select('sites.wafOff 2');
+    expect(screen.getByRole('link', { name: 'app' })).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'api' })).toBeTruthy();
+    expect(screen.getByRole('button', { name: 'sites.wafOff 2' }).getAttribute('aria-pressed')).toBe('true');
+    select('sites.allSites 5');
+    expect(screen.getAllByRole('row')).toHaveLength(6);
+    expect(apiMocks.fetchSites).toHaveBeenCalledTimes(1);
+  });
+
+  it('matches secondary addresses, combines filters locally and can reset an empty result', async () => {
+    apiMocks.fetchSites.mockResolvedValue([
+      {
+        ...makeSite('01', 'Shop'),
+        domains: ['www.example.com', 'pay.example.com'],
+        upstreams: ['10.0.0.1:80', '10.0.0.2:80'],
+      },
+      { ...makeSite('02', 'Archive'), enabled: false },
+    ]);
+    renderSites();
+    const search = await screen.findByRole('searchbox', { name: 'sites.searchSites' });
+    fireEvent.change(search, { target: { value: '  PAY.examPle  ' } });
+    expect(screen.getByText('pay.example.com')).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'Archive' })).toBeNull();
+    fireEvent.change(search, { target: { value: '10.0.0.2' } });
+    expect(screen.getByText('10.0.0.2:80')).toBeTruthy();
+    fireEvent.change(search, { target: { value: 'sHOp' } });
+    expect(screen.getByRole('link', { name: 'Shop' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'sites.disabled 0' }));
+    expect(screen.getByText('sites.noMatches')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'sites.clearFilters' }));
+    expect((search as HTMLInputElement).value).toBe('');
+    expect(screen.getAllByRole('row')).toHaveLength(3);
+    expect(apiMocks.fetchSites).toHaveBeenCalledTimes(1);
+  });
+
+  it('pages large lists locally and searches the entire directory, not just the page', async () => {
+    apiMocks.fetchSites.mockResolvedValue(Array.from({ length: 27 }, (_, index) => makeSite(String(index), `site-${index}`)));
+    renderSites();
+    const next = await screen.findByRole('button', { name: 'common.nextPage' });
+    expect(screen.getByText('1–25 / 27')).toBeTruthy();
+    expect(screen.queryByRole('link', { name: 'site-26' })).toBeNull();
+    fireEvent.click(next);
+    expect((next as HTMLButtonElement).disabled).toBe(true);
+    expect(screen.getByText('26–27 / 27')).toBeTruthy();
+    expect(screen.getByRole('link', { name: 'site-26' })).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'common.prev' }));
+    expect(screen.getByRole('link', { name: 'site-0' })).toBeTruthy();
+    fireEvent.change(screen.getByRole('searchbox'), { target: { value: 'site-26' } });
+    expect(screen.getByRole('link', { name: 'site-26' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'common.nextPage' })).toBeNull();
+    expect(apiMocks.fetchSites).toHaveBeenCalledTimes(1);
+  });
+
+  it('reveals and collapses every configured origin and domain without opening the site editor', async () => {
+    apiMocks.fetchSites.mockResolvedValue([{
+      ...makeSite('01', 'portal'),
+      domains: ['portal.example.com', 'admin.example.com'],
+      upstreams: ['10.0.0.1:80', '10.0.0.2:80'],
+    }]);
+    renderSites();
+    const details = await screen.findByRole('button', { name: 'sites.connectionDetails · portal' });
+    expect(details.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(details);
+    const row = document.getElementById(details.getAttribute('aria-controls')!);
+    expect(details.getAttribute('aria-expanded')).toBe('true');
+    expect(row?.textContent).toContain('admin.example.com');
+    expect(row?.textContent).toContain('10.0.0.2:80');
+    fireEvent.click(details);
+    expect(screen.queryByText('admin.example.com')).toBeNull();
+    expect(navigateMock).not.toHaveBeenCalled();
   });
 });
 

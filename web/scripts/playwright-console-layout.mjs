@@ -112,11 +112,15 @@ try {
   if (iconAlign.found && iconAlign.hasSvg && iconAlign.delta > 4) report.ok = false;
 
   // Empty-ish pages smoke
-  for (const path of ['/ip', '/ssl', '/edge', '/updates', '/cluster', '/operations', '/system']) {
+  for (const path of ['/ip', '/ssl', '/edge', '/updates', '/cluster', '/ops', '/system']) {
     await go(path);
     const metrics = await page.evaluate(() => {
       const surface = document.querySelector('.page-surface');
-      const overflowX = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+      const workspace = document.querySelector('.console-body');
+      const overflowX = Math.max(
+        document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        workspace ? workspace.scrollWidth - workspace.clientWidth : 0,
+      );
       const panels = document.querySelectorAll('.page-surface .table-panel, .page-surface .panel, .page-surface .system-card, .page-surface .system-fieldset').length;
       return {
         hasSurface: !!surface,

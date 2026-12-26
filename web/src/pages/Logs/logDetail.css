@@ -1,0 +1,117 @@
+.log-detail-page {
+  container: log-record / inline-size;
+  color: var(--text);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+
+.record-back,
+.record-heading,
+.record-heading h2,
+.record-request {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.record-back {
+  padding: 8px 12px;
+  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 9px;
+  font-size: 13px;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.record-back:hover { background: var(--accent-soft); color: var(--accent-strong); }
+.record-surface, .log-detail-page .policy-decision-card {
+  padding: clamp(16px, 2cqi, 24px);
+  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 14px;
+  box-shadow: none;
+  overflow-wrap: anywhere;
+}
+
+.record-heading { flex-wrap: wrap; }
+.record-heading h2 { margin: 0; font-size: 16px; font-weight: 600; }
+.record-heading svg { flex-shrink: 0; color: var(--accent-strong); }
+.record-severity, .record-heading time, .record-empty { color: var(--text-muted); font-size: 13px; }
+.record-heading time, .record-analysis button { margin-inline-start: auto; }
+.record-analysis { padding-block: 14px; }
+.record-analysis button { padding-inline: 22px; border-radius: 8px; font-size: 13px; }
+
+.record-request {
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  padding: 13px 15px;
+  margin-block: 18px;
+  background: var(--app-bg);
+  border-radius: 8px;
+}
+
+.record-request > strong { font-size: 12px; font-weight: 650; color: var(--accent-strong); }
+.record-request code {
+  color: var(--text);
+  font-family: ui-monospace, Consolas, monospace;
+  font-size: 13px;
+  flex: 1 1 16em;
+  min-width: 0;
+}
+
+.record-request > span { color: var(--text-muted); font-size: 12px; }
+.record-request b { margin-inline-start: 4px; color: var(--text); font-weight: 550; }
+
+.record-facts {
+  display: grid;
+  gap: 18px;
+  grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
+  margin: 16px 0 0;
+}
+
+.record-surface dt { color: var(--text-muted); font-size: 12px; }
+.record-surface dd { margin: 0; }
+.record-facts dd { margin-top: 5px; font-size: 13px; font-weight: 500; }
+.record-signals {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 10px 22px;
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+}
+.record-signals h3 { font-size: 13px; font-weight: 550; margin: 0; }
+.record-signals .record-facts { display: flex; flex-wrap: wrap; gap: 5px 24px; margin: 0; }
+.record-signals dt, .record-signals dd { display: inline; }
+.record-signals dd { margin-inline-start: 7px; }
+.record-evidence { margin: 18px 0 0; }
+.record-evidence > div {
+  display: grid;
+  grid-template-columns: 130px minmax(0, 1fr);
+  align-items: baseline;
+  gap: 12px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.record-evidence > div + div { margin-top: 14px; }
+.record-evidence pre {
+  font: 13px/1.6 ui-monospace, Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  margin: 0;
+  overflow: auto;
+  max-height: 320px;
+}
+
+@container log-record (max-width: 660px) {
+  .log-heading h1 { font-size: 22px; }
+  .record-heading time { width: 100%; }
+  .record-request code { flex-basis: calc(100% - 64px); }
+  .record-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .record-facts > :last-child:nth-child(odd) { grid-column: 1 / -1; }
+  .record-evidence > div { grid-template-columns: minmax(0, 1fr); gap: 7px; }
+  .record-analysis button { padding-inline: 14px; }
+}

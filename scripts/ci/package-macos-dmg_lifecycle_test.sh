@@ -29,7 +29,9 @@ create)
     create-fail) echo 'hdiutil: create failed - I/O error' >&2; exit 5 ;;
     create-timeout)
       echo 'hdiutil: create failed - Resource busy' >&2
-      while :; do :; done
+      # Model the signal status returned by a timed-out hdiutil invocation
+      # without relying on platform-specific process-group signal delivery.
+      exit 143
       ;;
   esac
   echo $((count+1)) >"$seq"

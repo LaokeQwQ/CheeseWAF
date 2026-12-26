@@ -41,7 +41,7 @@ import {
 } from '@/components/ui';
 import { APIRequestError, apiClient, captureSetupTokenFromFragment, hasSetupToken, sanitizeInternalReturnPath, setSetupTokenForSession, setupAdmin, unwrapAPIResponse } from '../../api/client';
 import BrandLogo from '../../components/BrandLogo';
-import i18n, { ensureLanguage, readPersistedLanguage } from '../../i18n';
+import { ensureLanguage, readPersistedLanguage } from '../../i18n';
 import { useAppStore, type Language } from '../../stores';
 import { themeOptions, type ThemeName } from '../../themes/tokens';
 import { classifyPassword, passwordClassCount, passwordPolicyErrorKey } from '../../utils/passwordPolicy';
@@ -596,20 +596,6 @@ export default function SetupPage() {
       void ensureLanguage(language === 'zh-CN' ? 'en-US' : 'zh-CN');
     }
   }, [step, language]);
-
-  useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      await ensureLanguage(language);
-      if (cancelled) return;
-      await i18n.changeLanguage(language);
-      if (cancelled) return;
-      document.documentElement.lang = language === 'zh-CN' ? 'zh-CN' : 'en';
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [language]);
 
   // Accept the one-time URL fragment without ever retaining it in the address
   // bar. A direct /setup visit stays at this gate until the operator pastes the
@@ -1209,7 +1195,7 @@ export default function SetupPage() {
                 </div>
               </div>
               <Select value={theme} onValueChange={(value) => setTheme(value as ThemeName)}>
-                <SelectTrigger className="setup-theme-select" aria-label={t('setup.appearanceTitle')}>
+                <SelectTrigger data-preference="theme" className="setup-theme-select" aria-label={t('setup.appearanceTitle')}>
                   <span className="setup-theme-select-value">
                     <SunMoon size={15} aria-hidden="true" />
                     <SelectValue />

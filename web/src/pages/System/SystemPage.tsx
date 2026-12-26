@@ -329,7 +329,7 @@ export default function SystemPage() {
                     <label>
                       <span>{t('system.theme')}</span>
                       <Select value={theme} onValueChange={(value) => setTheme(value as ThemeName)}>
-                        <SelectTrigger><SelectValue /></SelectTrigger>
+                        <SelectTrigger data-preference="theme"><SelectValue /></SelectTrigger>
                         <SelectContent>
                           {themeOptions.map((option) => <SelectItem key={option.value} value={option.value}>{t(option.labelKey)}</SelectItem>)}
                         </SelectContent>

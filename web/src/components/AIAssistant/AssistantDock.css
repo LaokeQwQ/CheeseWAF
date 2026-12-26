@@ -1,0 +1,87 @@
+.assistant-dock {
+  flex: 0 0 36px;
+  display: inline-grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+}
+
+.assistant-dock[data-dragging='true'] {
+  outline: 1px dashed var(--accent);
+  background: var(--accent-soft);
+}
+
+.assistant-dock .console-assistant,
+.assistant-portal .assistant-float {
+  touch-action: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+  color: color-mix(in srgb, var(--accent-purple) 65%, var(--accent));
+}
+
+.assistant-dock .console-assistant[aria-expanded='true'] {
+  background: var(--accent-soft);
+}
+
+.assistant-dock .console-assistant svg,
+.assistant-portal .assistant-float svg {
+  width: 19px;
+  height: 19px;
+  fill: color-mix(in srgb, currentColor 14%, transparent);
+}
+
+/* The body portal must follow the toolbar's inert state during mobile navigation. */
+body:has(.console-bar[inert]) > .assistant-portal {
+  display: none;
+}
+
+.assistant-portal .assistant-float {
+  position: fixed;
+  z-index: calc(var(--z-sticky) - 1);
+  display: inline-grid;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  cursor: grab;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--surface-raised);
+  box-shadow: 0 4px 14px var(--shadow-color);
+}
+
+.assistant-portal button.assistant-float:hover {
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+}
+
+.assistant-portal button.assistant-float[aria-expanded="true"] {
+  z-index: calc(var(--z-sticky) - 2);
+}
+
+.assistant-portal .assistant-drag-preview {
+  pointer-events: none;
+  z-index: var(--z-ai-panel);
+}
+
+.assistant-dock [data-moving='true'],
+.assistant-portal [data-moving='true'] {
+  opacity: 0.25;
+  cursor: grabbing;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  :is(.assistant-dock, .assistant-portal) [data-working='true'] svg {
+    animation: assistant-working 1.2s ease-in-out infinite alternate;
+  }
+
+  @keyframes assistant-working {
+    to { opacity: 0.55; }
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .assistant-dock .animate-spin,
+  .assistant-portal .animate-spin {
+    animation: none;
+  }
+}

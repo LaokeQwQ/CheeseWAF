@@ -7,7 +7,6 @@ import {
   DialogFooter,
   DialogHeader,
   DialogTitle,
-  Empty,
   Input,
   Select,
   SelectContent,
@@ -15,17 +14,11 @@ import {
   SelectTrigger,
   SelectValue,
   Switch,
-  Table,
-  TableBody,
-  TableCell,
-  TableHead,
-  TableHeader,
-  TableRow,
   Textarea,
   toast,
 } from '@/components/ui';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { CheckCircle2, FileDown, LockKeyhole, Network, Plus, Route, Server, ShieldCheck } from 'lucide-react';
+import { CheckCircle2, FileDown, LockKeyhole, Network, Plus, Route, ShieldCheck } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router';
@@ -41,6 +34,7 @@ import {
   nginxImportRows,
   splitList,
 } from './siteModel';
+import SiteDirectory from './SiteDirectory';
 import './SitesPage.css';
 
 type WizardDraft = {
@@ -152,7 +146,7 @@ export default function SitesPage() {
   const [nginxResults, setNginxResults] = useState<NginxOutcome[]>([]);
   const [parsing, setParsing] = useState(false);
   const [importing, setImporting] = useState(false);
-  const { data, error, isError, isLoading, refetch } = useQuery({
+  const { data, error, isError, isLoading, isFetching, refetch } = useQuery({
     queryKey: ['sites'],
     queryFn: fetchSites,
     retry: false,
@@ -244,7 +238,6 @@ export default function SitesPage() {
     setNginxSelection((current) => (checked ? [...current, index] : current.filter((item) => item !== index)));
   };
 
-  const rows = data ?? [];
   const nginxBlockedRows = nginxRows.filter((row) => row.issue).length;
   const basicStepValid = useMemo(
     () => Boolean(draft.name.trim() && splitList(draft.domains).length && splitList(draft.upstreams).length),
@@ -343,123 +336,32 @@ export default function SitesPage() {
   ];
 
   return (
-    <section className="page-surface">
-      <header className="page-header">
-        <div>
-          <h1>{t('sites.title')}</h1>
-          <p>{t('sites.subtitle')}</p>
-        </div>
+    <section className="page-surface sites-workspace">
+      <header className="sites-heading">
+        <h1>{t('sites.title')}</h1>
         <div className="sites-header-actions">
           <Button variant="outline" onClick={() => { resetNginx(); setNginxOpen(true); }}>
-            <FileDown size={16} />
+            <FileDown size={16} aria-hidden="true" />
             {t('sites.import.action')}
           </Button>
           <Button onClick={() => setOpen(true)}>
-            <Plus size={16} />
+            <Plus size={16} aria-hidden="true" />
             {t('sites.create')}
           </Button>
         </div>
       </header>
 
-      <section className="table-panel sites-list-panel">
-        {isError && (
-          <div className="inline-error sites-query-error" role="alert">
-            <span>{queryErrorMessage(error, t('common.noData'))}</span>
-            <Button size="sm" onClick={() => refetch()}>{t('common.retry')}</Button>
-          </div>
-        )}
-        <div className="sites-desktop-table">
-          {isLoading ? (
-            <div className="skeleton-list" role="status" />
-          ) : rows.length === 0 ? (
-            <Empty description={t('common.noData')} />
-          ) : (
-            <Table className="sites-table">
-              <TableHeader>
-                <TableRow>
-                  <TableHead>{t('sites.name')}</TableHead>
-                  <TableHead>{t('sites.domain')}</TableHead>
-                  <TableHead>{t('sites.upstream')}</TableHead>
-                  <TableHead className="w-[88px]">{t('sites.listen')}</TableHead>
-                  <TableHead className="w-[100px]">{t('sites.mode')}</TableHead>
-                  <TableHead className="w-[96px]">{t('sites.status')}</TableHead>
-                  <TableHead className="w-[104px]">{t('common.actions')}</TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {rows.map((site) => {
-                  const domains = site.domains?.join(', ') || '-';
-                  const upstreams = site.upstreams?.join(', ') || '-';
-                  return (
-                    <TableRow key={site.id}>
-                      <TableCell>
-                        <button className="table-link site-table-link" title={site.name} type="button" onClick={() => navigate(`/sites/${site.id}`)}>
-                          <Server size={16} />
-                          <span>{site.name}</span>
-                        </button>
-                      </TableCell>
-                      <TableCell>
-                        <span className="site-table-text" title={domains}>{domains}</span>
-                      </TableCell>
-                      <TableCell>
-                        <span className="site-table-text" title={upstreams}>{upstreams}</span>
-                      </TableCell>
-                      <TableCell>
-                        <code>{site.listen_port == null || site.listen_port === 0 ? '—' : `:${site.listen_port}`}</code>
-                      </TableCell>
-                      <TableCell>
-                        <Badge variant={site.waf_mode === 'block' ? 'success' : site.waf_mode === 'monitor' ? 'warning' : 'secondary'}>
-                          {renderMode(site.waf_mode)}
-                        </Badge>
-                      </TableCell>
-                      <TableCell>
-                        <Badge variant={site.enabled ? 'success' : 'secondary'}>
-                          {site.enabled ? t('common.online') : t('sites.disabled')}
-                        </Badge>
-                      </TableCell>
-                      <TableCell>
-                        <div className="site-table-actions">
-                          <Button size="sm" variant="outline" onClick={() => navigate(`/sites/${site.id}`)}>
-                            {t('sites.manage')}
-                          </Button>
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
-              </TableBody>
-            </Table>
-          )}
+      {isError && (
+        <div className="inline-error sites-query-error" role="alert">
+          <span>{queryErrorMessage(error, t('common.loadFailed'))}</span>
+          <Button size="sm" loading={isFetching} onClick={() => void refetch()}>{t('common.retry')}</Button>
         </div>
-        <div className="sites-mobile-list">
-          {isLoading ? <div className="skeleton-list" /> : rows.length ? rows.map((site) => {
-            const domains = site.domains?.join(', ') || '-';
-            const upstreams = site.upstreams?.join(', ') || '-';
-            return (
-              <article className="mobile-data-card sites-mobile-card" key={site.id}>
-                <header>
-                  <button className="sites-mobile-title" title={site.name} type="button" onClick={() => navigate(`/sites/${site.id}`)}>
-                    <Server size={17} />
-                    <strong>{site.name}</strong>
-                  </button>
-                  <Badge variant={site.enabled ? 'success' : 'secondary'}>
-                    {site.enabled ? t('common.online') : t('sites.disabled')}
-                  </Badge>
-                </header>
-                <dl>
-                  <div><dt>{t('sites.domain')}</dt><dd title={domains}>{domains}</dd></div>
-                  <div><dt>{t('sites.upstream')}</dt><dd title={upstreams}>{upstreams}</dd></div>
-                  <div><dt>{t('sites.listen')}</dt><dd><code>{site.listen_port == null || site.listen_port === 0 ? '—' : `:${site.listen_port}`}</code></dd></div>
-                  <div><dt>{t('sites.mode')}</dt><dd>{renderMode(site.waf_mode)}</dd></div>
-                </dl>
-                <footer>
-                  <Button onClick={() => navigate(`/sites/${site.id}`)}>{t('sites.manage')}</Button>
-                </footer>
-              </article>
-            );
-          }) : !isError ? <Empty description={t('common.noData')} /> : null}
-        </div>
-      </section>
+      )}
+      {isLoading ? (
+        <div className="skeleton-list" role="status" aria-label={t('common.loading')} />
+      ) : !isError || data?.length ? (
+        <SiteDirectory sites={data ?? []} />
+      ) : null}
 
       <Dialog open={open} onOpenChange={(next) => { if (!next) closeWizard(); else setOpen(true); }}>
         <DialogContent className="site-wizard-modal max-w-2xl max-h-[90vh] overflow-y-auto">

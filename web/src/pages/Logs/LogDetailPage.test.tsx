@@ -55,6 +55,16 @@ afterEach(() => {
 });
 
 describe('LogDetailPage', () => {
+  it('returns to the same filters without carrying unrelated query parameters', async () => {
+    renderDetail('trace-1?kind=all&category=api-security&action=block&site_id=shop%2Fa&search=abc&limit=100&before_id=old');
+    const backLink = await screen.findByRole('link', { name: 'logs.backToLogs' });
+    const href = new URL(backLink.getAttribute('href')!, 'https://example.test');
+    expect(href.pathname).toBe('/logs');
+    expect(Object.fromEntries(href.searchParams)).toEqual({
+      kind: 'all', category: 'api_security', action: 'block', site_id: 'shop/a', search: 'abc',
+    });
+  });
+
   it('preserves a route reference containing a literal percent sign', async () => {
     renderDetail('trace%25ref');
     await waitFor(() => expect(apiMocks.fetchLogEvent).toHaveBeenCalledWith('trace%ref'));
@@ -65,6 +75,34 @@ describe('LogDetailPage', () => {
     expect(await screen.findByText('/api/login')).toBeTruthy();
     expect(screen.getByText('union select blocked')).toBeTruthy();
     expect(screen.getByText('203.0.113.9')).toBeTruthy();
+  });
+
+  it('shows available evidence, keeps operations signals and runs analysis only on request', async () => {
+    apiMocks.fetchLogEvent.mockResolvedValueOnce({
+      id: 'event-23',
+      trace_id: 'trace-23',
+      timestamp: '2026-07-17T10:00:00Z',
+      client_ip: '203.0.113.10',
+      method: 'GET',
+      uri: '/api/reports',
+      action: 'block',
+      status_code: 403,
+      user_agent: 'Test client',
+      metadata: { semantic_anomaly_score: 0.72 },
+    });
+    apiMocks.analyzeLogReferenceStream.mockResolvedValueOnce({
+      log_id: 'event-23', risk: 'low', summary: 'Report ready', ai_used: true, evidence: [], recommended_actions: [],
+    });
+    renderDetail('trace-23');
+    expect(await screen.findByText('logs.viewSecurity')).toBeTruthy();
+    expect(screen.getByText('Test client')).toBeTruthy();
+    expect(screen.queryByText('logs.payload')).toBeNull();
+    expect(screen.getByText('0.72')).toBeTruthy();
+    expect(apiMocks.analyzeLogReferenceStream).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'ai.run' }));
+    expect(await screen.findByText('Report ready')).toBeTruthy();
+    expect(apiMocks.analyzeLogReferenceStream.mock.calls[0][0]).toBe('trace-23');
+    expect(screen.getByRole('button', { name: 'ai.reanalyze' })).toBeTruthy();
   });
 
   it('shows error state when event is missing', async () => {

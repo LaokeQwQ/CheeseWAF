@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 50 414 360" fill="none">
+  <defs>
+    <radialGradient id="ocean" cx="75%" cy="62%" r="68%">
+      <stop stop-color="#79bfff" stop-opacity=".1"/>
+      <stop offset=".84" stop-color="#3685ee" stop-opacity=".17"/>
+      <stop offset="1" stop-color="#6acbff" stop-opacity=".3"/>
+    </radialGradient>
+  </defs>
+  <g stroke="#609df4" stroke-opacity=".35">
+    <circle cx="244" cy="358" r="247" fill="url(#ocean)" stroke-width="1.3"/>
+    <circle cx="244" cy="358" r="254" stroke-opacity=".18"/>
+    <circle cx="244" cy="358" r="278" stroke-dasharray="1 5" stroke-linecap="round"/>
+  </g>
+</svg>

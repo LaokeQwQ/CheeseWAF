@@ -1,0 +1,89 @@
+/* Theme: reveal the new palette from the actual appearance control. The
+   captured outgoing page stays intact outside the moving circle. */
+:root[data-preference-motion]::view-transition {
+  pointer-events: none;
+}
+
+:root[data-preference-motion="theme"] *,
+:root[data-preference-motion="theme"] *::before,
+:root[data-preference-motion="theme"] *::after {
+  transition-duration: 0s !important;
+}
+
+:root[data-preference-motion="theme"]::view-transition-old(root),
+:root[data-preference-motion="theme"]::view-transition-new(root) {
+  animation: none;
+  mix-blend-mode: normal;
+}
+
+:root[data-preference-motion="theme"]::view-transition-new(root) {
+  animation: palette-reveal 610ms cubic-bezier(.18, .7, .22, 1) both;
+}
+
+:root[data-preference-motion="theme"] [data-preference="theme"] svg:first-child {
+  animation: appearance-flip 540ms cubic-bezier(.18, .75, .22, 1) both;
+}
+
+@keyframes palette-reveal {
+  from { clip-path: circle(0 at var(--reveal-center)); }
+  to { clip-path: circle(var(--reveal-radius) at var(--reveal-center)); }
+}
+
+@keyframes appearance-flip {
+  from { transform: rotate(-105deg) scale(.65); }
+  70% { transform: rotate(9deg) scale(1.12); }
+  to { transform: rotate(0) scale(1); }
+}
+
+/* Locale: change the typography in layers without moving the shell or
+   replacing inputs. Each of the two groups has one owner per route. */
+:root[data-preference-motion="language"] :is(.signin-content, .console-body, .setup-panel) {
+  view-transition-name: workspace-copy;
+}
+
+:root[data-preference-motion="language"] :is(.signin-product, .console-navigation) {
+  view-transition-name: supporting-copy;
+}
+
+:root[data-preference-motion="language"]::view-transition-group(*) {
+  animation-duration: 400ms;
+  animation-timing-function: var(--motion-ease-standard);
+}
+
+:root[data-preference-motion="language"]::view-transition-old(workspace-copy),
+:root[data-preference-motion="language"]::view-transition-old(supporting-copy) {
+  animation: copy-depart 125ms ease-out both;
+  mix-blend-mode: normal;
+}
+
+:root[data-preference-motion="language"]::view-transition-new(workspace-copy),
+:root[data-preference-motion="language"]::view-transition-new(supporting-copy) {
+  animation: copy-arrive var(--motion-duration-language) 113ms var(--motion-ease-enter) both;
+  mix-blend-mode: normal;
+}
+
+:root[data-preference-motion="language"]::view-transition-new(supporting-copy) {
+  animation-delay: 92ms;
+}
+
+.language-transition-in :is(.signin-content, .console-body, .setup-panel, .signin-product, .console-navigation) {
+  animation: copy-arrive var(--motion-duration-language) var(--motion-ease-enter) both;
+}
+
+@keyframes copy-depart {
+  from { opacity: 1; transform: translateY(0); }
+  to { opacity: 0; transform: translateY(-9px); filter: blur(2px); }
+}
+
+@keyframes copy-arrive {
+  from { opacity: 0; transform: translateY(13px); filter: blur(2px); }
+  to { opacity: 1; transform: translateY(0); filter: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root[data-preference-motion]::view-transition-group(*),
+  :root[data-preference-motion]::view-transition-old(*),
+  :root[data-preference-motion]::view-transition-new(*) {
+    animation: none !important;
+  }
+}
