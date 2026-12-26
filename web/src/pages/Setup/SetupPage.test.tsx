@@ -910,6 +910,42 @@ describe('SetupPage', () => {
     expect(screen.getByText('setup.integrationsSummaryNone')).toBeTruthy();
   });
 
+  it('opens the first invalid integration and links the focused input to its error', async () => {
+    await advanceToIntegrationsStep();
+    fireEvent.click(screen.getByTestId('setup-integration-postgres-toggle'));
+    const username = screen.getByLabelText('setup.integrationsPostgresUsername');
+    const host = screen.getByLabelText('setup.integrationsPostgresHost');
+    fireEvent.change(host, { target: { value: '  ' } });
+    fireEvent.click(screen.getByTestId('setup-integration-prometheus-toggle'));
+    const path = screen.getByLabelText('setup.integrationsPrometheusPath');
+    fireEvent.change(path, { target: { value: 'metrics' } });
+    vi.mocked(apiClient.patch).mockClear();
+
+    clickNext();
+    expect(username.closest('[inert]')).toBeNull();
+    expect(document.activeElement).toBe(username);
+    expect(username.getAttribute('aria-invalid')).toBe('true');
+    expect(username.getAttribute('aria-describedby')).toBe(screen.getByRole('alert').id);
+    expect(host.hasAttribute('aria-invalid')).toBe(false);
+
+    fireEvent.change(username, { target: { value: 'operator' } });
+    expect(username.hasAttribute('aria-invalid')).toBe(false);
+    expect(username.hasAttribute('aria-describedby')).toBe(false);
+    expect(screen.queryByRole('alert')).toBeNull();
+    clickNext();
+    expect(document.activeElement).toBe(host);
+
+    fireEvent.change(host, { target: { value: 'localhost' } });
+    clickNext();
+    expect(document.activeElement).toBe(path);
+    expect(path.closest('[inert]')).toBeNull();
+    expect(screen.getByRole('alert').textContent).toBe('setup.integrationsPathInvalid');
+    expect(apiClient.patch).not.toHaveBeenCalled();
+    fireEvent.change(path, { target: { value: '/metrics' } });
+    clickNext();
+    expect(await screen.findByText('setup.summaryTitle')).toBeTruthy();
+  });
+
   it('uses expandable PostgreSQL fields and validates the port before continuing', async () => {
     await advanceToIntegrationsStep();
     fireEvent.click(screen.getByTestId('setup-integration-postgres-toggle'));
@@ -935,7 +971,12 @@ describe('SetupPage', () => {
     vi.mocked(apiClient.post).mockClear();
     clickConnectionTest();
     expect(apiClient.post).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(port);
+    expect(port.getAttribute('aria-describedby')).toBe(screen.getByRole('alert').id);
+    fireEvent.click(screen.getByText('setup.integrationsPostgresTitle'));
     clickNext();
+    expect(port.closest('[inert]')).toBeNull();
+    expect(document.activeElement).toBe(port);
     expect(screen.getByRole('alert').textContent).toBe('setup.integrationsPostgresPortInvalid');
   });
 
@@ -957,8 +998,10 @@ describe('SetupPage', () => {
     expect(screen.getByRole('alert').textContent).toBe('setup.integrationsEndpointRequired');
     expect(screen.queryByText('setup.summaryTitle')).toBeNull();
 
-    fireEvent.click(screen.getByText('setup.integrationsVictoriaTitle'));
-    fireEvent.change(screen.getByLabelText('setup.integrationsVictoriaEndpoint'), {
+    const endpoint = screen.getByLabelText('setup.integrationsVictoriaEndpoint');
+    expect(endpoint.closest('[inert]')).toBeNull();
+    expect(document.activeElement).toBe(endpoint);
+    fireEvent.change(endpoint, {
       target: { value: ' http://127.0.0.1:9428/insert/jsonline ' },
     });
     apiMocks.unwrapAPIResponse.mockResolvedValueOnce({ connected: true, status_code: 405 });
