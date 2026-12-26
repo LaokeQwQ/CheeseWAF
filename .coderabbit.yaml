@@ -25,6 +25,7 @@ reviews:
     - "internal/engine/pipeline.go"
     - "internal/engine/sandbox.go"
     - "internal/engine/types.go"
+    - "scripts/corpus/**"
     - "scripts/ci/**"
     - "deploy/docker/**"
     - ".github/workflows/**"
