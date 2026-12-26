@@ -1,7 +1,8 @@
+import { QueryClient, QueryObserver } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AuditEntry, Notification } from '../types/api';
-import { buildSearchResults, createRealtimeInvalidationScheduler, navigationForAccount, NotificationPanel, realtimeQueryKeys, shellCapabilities, withStableNotificationKeys } from './MainLayout';
+import { buildSearchResults, createRealtimeInvalidationScheduler, invalidateRealtimeQuery, navigationForAccount, NotificationPanel, realtimeQueryKeys, shellCapabilities, withStableNotificationKeys } from './MainLayout';
 
 vi.mock('react-i18next', async (importOriginal) => {
   const actual = await importOriginal<typeof import('react-i18next')>();
@@ -168,6 +169,32 @@ describe('shell authorization and realtime invalidation', () => {
     expect(realtimeQueryKeys('alert')).toEqual([['notifications']]);
     expect(realtimeQueryKeys('stats')).toContainEqual(['monitor-summary']);
     expect(realtimeQueryKeys('unknown')).toEqual([]);
+  });
+
+  it('leaves active dashboard windows on their own interval and marks inactive windows stale', async () => {
+    const client = new QueryClient();
+    const period = ['dashboard-period-logs', 60];
+    const history = ['dashboard-period-logs', 360];
+    const notifications = ['notifications'];
+    for (const key of [period, history, notifications]) client.setQueryData(key, 1);
+    const loadWindow = vi.fn(async () => 2);
+    const loadNotifications = vi.fn(async () => 2);
+    const watchWindow = new QueryObserver(client, { queryKey: period, queryFn: loadWindow, staleTime: Infinity });
+    const watchNotifications = new QueryObserver(client, { queryKey: notifications, queryFn: loadNotifications, staleTime: Infinity });
+    const stopWindow = watchWindow.subscribe(noop);
+    const stopNotifications = watchNotifications.subscribe(noop);
+    try {
+      await invalidateRealtimeQuery(client, ['dashboard-period-logs']);
+      expect(loadWindow).not.toHaveBeenCalled();
+      expect(client.getQueryState(period)?.isInvalidated).toBe(false);
+      expect(client.getQueryState(history)?.isInvalidated).toBe(true);
+      await invalidateRealtimeQuery(client, notifications);
+      expect(loadNotifications).toHaveBeenCalledTimes(1);
+    } finally {
+      stopWindow();
+      stopNotifications();
+      client.clear();
+    }
   });
 
   it('coalesces realtime invalidations for one second and flushes each query once', () => {

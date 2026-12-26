@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/storage"
@@ -186,7 +187,7 @@ func TestSetTokenRotatesCredentialWithoutRestart(t *testing.T) {
 	}
 }
 
-// A body at the contract maximum must survive base64 + JSON framing. The old
+// A body at the service budget must survive base64 + JSON framing. The old
 // limit rejected anything above roughly 24.75 MiB before validation ran.
 func TestInspectAcceptsBodyAtContractLimit(t *testing.T) {
 	if testing.Short() {
@@ -217,5 +218,54 @@ func TestInspectAcceptsBodyAtContractLimit(t *testing.T) {
 	handler.ServeHTTP(recorder, request)
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("contract-limit body status = %d body=%s", recorder.Code, recorder.Body.String()[:min(200, recorder.Body.Len())])
+	}
+}
+
+func TestInspectRejectsRequestsOverLocalPathAndQueryBudgets(t *testing.T) {
+	tests := []struct {
+		name   string
+		mutate func(*Request)
+	}{
+		{
+			name: "path",
+			mutate: func(request *Request) {
+				request.Path = "/" + strings.Repeat("p", maxInspectPathBytes)
+			},
+		},
+		{
+			name: "query",
+			mutate: func(request *Request) {
+				request.Query = strings.Repeat("q", maxInspectQueryBytes+1)
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			inspector := &fakeInspector{decision: Decision{Action: ActionAllow}}
+			handler := newTestHandler(t, inspector, "token", &fakeSink{})
+			payload := Request{
+				ContractVersion: Version,
+				Source:          SourceGeneric,
+				Method:          http.MethodGet,
+				Path:            "/",
+				BodyState:       BodyStateAbsent,
+			}
+			tc.mutate(&payload)
+			body, err := json.Marshal(payload)
+			if err != nil {
+				t.Fatal(err)
+			}
+			request := httptest.NewRequest(http.MethodPost, "/api/v1/adapter/inspect", bytes.NewReader(body))
+			request.RemoteAddr = "203.0.113.10:54321"
+			request.Header.Set("X-CheeseWAF-Adapter-Token", "token")
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, request)
+			if recorder.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, body=%s; want 400", recorder.Code, recorder.Body.String())
+			}
+			if inspector.got.Method != "" {
+				t.Fatal("over-budget request reached the inspector")
+			}
+		})
 	}
 }

@@ -108,7 +108,7 @@ build-darwin:
 ## build-all: Build for all platforms (Linux amd64/arm64, macOS amd64/arm64, Windows amd64/arm64, LoongArch)
 build-all:
 	@echo "Building for all platforms..."
-	@for goos in linux darwin windows; do \
+	@set -e; for goos in linux darwin windows; do \
 		for goarch in amd64 arm64; do \
 			ext=""; \
 			if [ "$$goos" = "windows" ]; then ext=".exe"; fi; \

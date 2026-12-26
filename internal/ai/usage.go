@@ -82,6 +82,7 @@ type UsageStore struct {
 	clock     func() time.Time
 	maxEvents int
 	events    []UsageEvent
+	head      int // Oldest insertion, overwritten once the store is full.
 	closed    bool
 }
 
@@ -131,11 +132,15 @@ func (s *UsageStore) Record(event UsageEvent) {
 	if s.closed {
 		return
 	}
-	if len(s.events) >= s.maxEvents {
-		copy(s.events, s.events[len(s.events)-s.maxEvents+1:])
-		s.events = s.events[:s.maxEvents-1]
+	if len(s.events) < s.maxEvents {
+		s.events = append(s.events, event)
+		return
 	}
-	s.events = append(s.events, event)
+	s.events[s.head] = event
+	s.head++
+	if s.head == s.maxEvents {
+		s.head = 0
+	}
 }
 
 // Snapshot returns aggregate totals for the requested bounded window.
@@ -274,8 +279,16 @@ func (s *UsageStore) UsageEvents() []UsageEvent {
 		return nil
 	}
 	s.mu.RLock()
-	defer s.mu.RUnlock()
-	result := append([]UsageEvent(nil), s.events...)
+	if len(s.events) == 0 {
+		s.mu.RUnlock()
+		return nil
+	}
+	// Restore insertion order before the stable sort so tied times keep
+	// their original order even when they straddle the ring boundary.
+	result := make([]UsageEvent, len(s.events))
+	n := copy(result, s.events[s.head:])
+	copy(result[n:], s.events[:s.head])
+	s.mu.RUnlock()
 	sort.SliceStable(result, func(i, j int) bool { return result[i].At.Before(result[j].At) })
 	return result
 }

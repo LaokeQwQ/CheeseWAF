@@ -27,9 +27,8 @@ const defaultRequestBodyLimit = 8 << 20
 // an unbounded goroutine leak.
 const maxInflightBodyReads = 256
 
-// Keep a noisy site from consuming every body-reader worker while other sites
-// are active. When this is the only active site, admission may use otherwise
-// idle global capacity; the global pool remains the hard process bound.
+// Each site has a fixed ceiling, even when other sites are idle. The global
+// pool independently bounds simultaneous reads across sites.
 const maxInflightBodyReadsPerSite = 32
 
 var bodyReadSlots = make(chan struct{}, maxInflightBodyReads)
@@ -48,6 +47,7 @@ const (
 	maxBodyBytesPerSite = 64 << 20
 	maxBodyBytesGlobal  = 256 << 20
 	bodyReadChunkBytes  = 32 << 10
+	minBodyBufferBytes  = 32
 	bodyReadIdleTimeout = 10 * time.Second
 )
 
@@ -253,6 +253,22 @@ func (c *RequestContext) EnsureBodyContext(ctx context.Context) error {
 
 	originalBody := c.Request.Body
 	encoding := strings.ToLower(strings.TrimSpace(c.Request.Header.Get("Content-Encoding")))
+	lengthHint := c.Request.ContentLength
+	// Only the net/http sentinel proves there is no I/O to schedule. A live
+	// reader with ContentLength == 0 can still deliver bytes. Non-identity
+	// encodings must go through the normal decoder, even for an empty body.
+	if !requestBodyNeedsSnapshot(originalBody) && (encoding == "" || encoding == "identity") {
+		c.rawBody, c.DecodedBody = nil, nil
+		c.bodyErr = ctx.Err()
+		if c.bodyErr == nil {
+			c.Request.GetBody = func() (io.ReadCloser, error) { return http.NoBody, nil }
+			c.Request.ContentLength = 0
+		}
+		c.bodyLoaded = true
+		err := c.bodyErr
+		c.bodyMu.Unlock()
+		return err
+	}
 	done := make(chan struct{})
 	closeOnce := &sync.Once{}
 	c.bodyReadDone = done
@@ -277,7 +293,7 @@ func (c *RequestContext) EnsureBodyContext(ctx context.Context) error {
 	}
 	select {
 	case bodyReadSlots <- struct{}{}:
-		go c.readBodyWorker(originalBody, done, maxBodyBytes, encoding, closeOnce, siteToken)
+		go c.readBodyWorker(originalBody, done, maxBodyBytes, lengthHint, encoding, closeOnce, siteToken)
 		return waitBodyRead(ctx, done, originalBody, closeOnce, c)
 	default:
 		// Admission failure did not consume the source, so leave Request.Body and
@@ -481,7 +497,7 @@ func closeBodyReadSource(body io.Closer, closeOnce *sync.Once) {
 	closeOnce.Do(func() { _ = body.Close() })
 }
 
-func (c *RequestContext) readBodyWorker(originalBody io.ReadCloser, done chan struct{}, maxBodyBytes int64, encoding string, closeOnce *sync.Once, siteToken siteAdmissionToken) {
+func (c *RequestContext) readBodyWorker(originalBody io.ReadCloser, done chan struct{}, maxBodyBytes, lengthHint int64, encoding string, closeOnce *sync.Once, siteToken siteAdmissionToken) {
 	defer func() { <-bodyReadSlots }()
 	defer siteToken.release()
 	defer closeBodyReadSource(originalBody, closeOnce)
@@ -494,7 +510,7 @@ func (c *RequestContext) readBodyWorker(originalBody io.ReadCloser, done chan st
 				readErr = fmt.Errorf("request body reader panic: %v", recovered)
 			}
 		}()
-		raw, readErr = c.readBodyWithBudget(originalBody, maxBodyBytes)
+		raw, readErr = c.readBodyWithBudget(originalBody, maxBodyBytes, lengthHint)
 	}()
 	if readErr != nil {
 		var maxErr *http.MaxBytesError
@@ -516,7 +532,13 @@ func (c *RequestContext) readBodyWorker(originalBody io.ReadCloser, done chan st
 	c.finishBodyRead(raw, decoded, readErr, done, originalBody, closeOnce)
 }
 
-func (c *RequestContext) readBodyWithBudget(body io.Reader, maxBodyBytes int64) ([]byte, error) {
+func (c *RequestContext) readBodyWithBudget(body io.Reader, maxBodyBytes, lengthHint int64) ([]byte, error) {
+	// HTTP/2 can provide a live reader even for an empty request. Use a
+	// minimal, charged first read for a declared zero, not the 32 KiB
+	// streaming chunk. A nonempty reader still grows normally after it.
+	if lengthHint == 0 {
+		lengthHint = minBodyBufferBytes
+	}
 	// Match bufio's tolerance for Readers that temporarily return (0, nil).
 	const maxConsecutiveEmptyReads = 100
 	emptyReads := 0
@@ -528,45 +550,38 @@ func (c *RequestContext) readBodyWithBudget(body io.Reader, maxBodyBytes int64) 
 		if aborted != nil {
 			return nil, aborted
 		}
-		if int64(len(buffer)) >= maxBodyBytes {
+		var n int
+		var err error
+		atLimit := int64(len(buffer)) >= maxBodyBytes
+		if atLimit || (lengthHint > 0 && int64(len(buffer)) == lengthHint && len(buffer) == cap(buffer)) {
+			// Check EOF without doubling an exactly-sized allocation. The
+			// hint is not a boundary: preserve a byte beyond it unless the
+			// actual configured maximum has also been reached.
 			var probe [1]byte
-			n, err := body.Read(probe[:])
+			n, err = body.Read(probe[:])
 			if n > 0 {
-				return nil, ErrRequestBodyTooLarge
+				if atLimit {
+					return nil, ErrRequestBodyTooLarge
+				}
+				buffer = c.growBodyBuffer(buffer, maxBodyBytes, 0)
+				if buffer == nil {
+					return nil, ErrRequestBodyReadOverload
+				}
+				buffer = append(buffer, probe[0])
 			}
-			if errors.Is(err, io.EOF) {
-				return c.compactBodyBuffer(buffer), nil
+		} else {
+			if len(buffer) == cap(buffer) {
+				buffer = c.growBodyBuffer(buffer, maxBodyBytes, lengthHint)
+				if buffer == nil {
+					return nil, ErrRequestBodyReadOverload
+				}
 			}
-			if err != nil {
-				return nil, err
-			}
-			emptyReads++
-			if emptyReads >= maxConsecutiveEmptyReads {
-				return buffer, io.ErrNoProgress
-			}
-			continue
+			end := min(int64(cap(buffer)), maxBodyBytes)
+			n, err = body.Read(buffer[len(buffer):int(end)])
+			buffer = buffer[:len(buffer)+n]
 		}
-		if len(buffer) == cap(buffer) {
-			capacity := max(bodyReadChunkBytes, 2*cap(buffer))
-			if int64(capacity) > maxBodyBytes {
-				capacity = int(maxBodyBytes)
-			}
-			// Avoid tiny allocator batching, for which runtime cleanup is not
-			// guaranteed even after the snapshot becomes unreachable.
-			capacity = max(capacity, 32)
-			if !c.reserveBodyBudget(int64(capacity - cap(buffer))) {
-				return nil, ErrRequestBodyReadOverload
-			}
-			grown := make([]byte, len(buffer), capacity)
-			copy(grown, buffer)
-			buffer = grown
-		}
-		end := min(int64(cap(buffer)), maxBodyBytes)
-		readBuffer := buffer[len(buffer):int(end)]
-		n, err := body.Read(readBuffer)
 		if n > 0 {
 			emptyReads = 0
-			buffer = buffer[:len(buffer)+n]
 			c.bodyMu.Lock()
 			c.bodyReadProgress = time.Now()
 			c.bodyMu.Unlock()
@@ -586,8 +601,26 @@ func (c *RequestContext) readBodyWithBudget(body io.Reader, maxBodyBytes int64) 
 	}
 }
 
+func (c *RequestContext) growBodyBuffer(buffer []byte, maxBodyBytes, lengthHint int64) []byte {
+	// Only shrink a normal growth step. Never reserve an untrusted,
+	// potentially very large Content-Length at the start of a transfer.
+	capacity := min(int64(max(bodyReadChunkBytes, 2*cap(buffer))), maxBodyBytes)
+	if lengthHint > int64(len(buffer)) && lengthHint < capacity {
+		capacity = lengthHint
+	}
+	// Avoid tiny allocator batching, for which runtime cleanup is not
+	// guaranteed even after the snapshot becomes unreachable.
+	capacity = max(capacity, minBodyBufferBytes)
+	if !c.reserveBodyBudget(capacity - int64(cap(buffer))) {
+		return nil
+	}
+	grown := make([]byte, len(buffer), capacity)
+	copy(grown, buffer)
+	return grown
+}
+
 func (c *RequestContext) compactBodyBuffer(buffer []byte) []byte {
-	capacity := max(len(buffer), 32)
+	capacity := max(len(buffer), minBodyBufferBytes)
 	if len(buffer) == 0 {
 		capacity = 0
 	}
@@ -732,7 +765,7 @@ func (c *RequestContext) decodeHTTPContentEncoding(raw []byte, encoding string, 
 	if ratioCap := int64(len(raw)) * maxDecompressionRatio; ratioCap > 0 && ratioCap < limit {
 		limit = ratioCap
 	}
-	return c.readBodyWithBudget(reader, limit)
+	return c.readBodyWithBudget(reader, limit, -1)
 }
 
 // newDeflateReader accepts both "deflate" dialects: RFC 1950 zlib-wrapped

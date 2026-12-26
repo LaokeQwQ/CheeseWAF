@@ -75,14 +75,15 @@ type attackMapEvent struct {
 // for the map views. It deliberately omits payload, user-agent, and arbitrary
 // metadata so a frequently refreshed display cannot pull large evidence blobs.
 func (h *Handler) AttackMapAggregate(w http.ResponseWriter, r *http.Request) {
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+	query := r.URL.Query()
+	limit, _ := strconv.Atoi(query.Get("limit"))
 	if limit <= 0 {
 		limit = defaultAttackMapAggregateLimit
 	}
 	if limit > maxAttackMapAggregateLimit {
 		limit = maxAttackMapAggregateLimit
 	}
-	after, ok := parseLogTimeQuery(w, r, "after")
+	after, ok := parseLogTimeQuery(w, query, "after")
 	if !ok {
 		return
 	}
@@ -90,7 +91,7 @@ func (h *Handler) AttackMapAggregate(w http.ResponseWriter, r *http.Request) {
 		writeData(w, attackMapAggregateResponse{Items: []attackMapAggregate{}, Events: []attackMapEvent{}, GeneratedAt: time.Now().UTC()})
 		return
 	}
-	afterID := strings.TrimSpace(r.URL.Query().Get("after_id"))
+	afterID := strings.TrimSpace(query.Get("after_id"))
 	incremental := !after.IsZero() || afterID != ""
 	entries, total, err := h.Sink.Query(r.Context(), storage.LogFilter{
 		Kind:      "security",

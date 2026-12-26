@@ -31,6 +31,16 @@ func (adapterBlockDetector) Detect(_ context.Context, request *engine.RequestCon
 	}, nil
 }
 
+type adapterStaticResultDetector struct{ result engine.DetectionResult }
+
+func (d adapterStaticResultDetector) ID() string    { return "adapter-static" }
+func (d adapterStaticResultDetector) Name() string  { return "adapter static result detector" }
+func (d adapterStaticResultDetector) Priority() int { return 300 }
+func (d adapterStaticResultDetector) Detect(context.Context, *engine.RequestContext) (*engine.DetectionResult, error) {
+	result := d.result
+	return &result, nil
+}
+
 func TestInspectAdapterUsesSitePipeline(t *testing.T) {
 	cfg := config.Default()
 	cfg.Sites = []config.SiteConfig{{
@@ -75,6 +85,39 @@ func TestInspectAdapterUsesSitePipeline(t *testing.T) {
 	}
 	if decision.Action != adapterapi.ActionBlock || decision.StatusCode != http.StatusForbidden {
 		t.Fatalf("blocked decision = %+v", decision)
+	}
+}
+
+func TestInspectAdapterBoundsAndSanitizesDecisionText(t *testing.T) {
+	cfg := config.Default()
+	cfg.Sites = []config.SiteConfig{{
+		ID: "site-1", Name: "adapter output", Domains: []string{"app.example"}, Enabled: true,
+		WAF: config.WAFConfig{Enabled: true, Mode: "block", ParanoiaLevel: 3},
+	}}
+	message := strings.Repeat("é", 3000) + "\r\nforged-log-line"
+	detector := adapterStaticResultDetector{result: engine.DetectionResult{
+		Detected: true, DetectorID: "detector\nforged", Category: "sqli", Severity: engine.SeverityHigh,
+		Action: engine.ActionBlock, Message: message,
+	}}
+	server, err := NewServer(&cfg, engine.NewPipeline(detector), noopSink{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	decision, err := server.InspectAdapter(context.Background(), adapterapi.Request{
+		ContractVersion: adapterapi.Version, Source: adapterapi.SourceGeneric, Method: http.MethodGet,
+		Scheme: "https", Authority: "app.example", Path: "/blocked", BodyState: adapterapi.BodyStateAbsent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := decision.Validate(); err != nil {
+		t.Fatalf("normalized decision violates canonical contract: %v (decision=%+v)", err, decision)
+	}
+	if len(decision.Reason) > 4*1024 || strings.ContainsAny(decision.Reason, "\r\n") {
+		t.Fatalf("decision reason is not bounded and sanitized: bytes=%d reason=%q", len(decision.Reason), decision.Reason)
+	}
+	if decision.RuleID != "detector\\u000Aforged" {
+		t.Fatalf("decision rule id = %q, want escaped control", decision.RuleID)
 	}
 }
 

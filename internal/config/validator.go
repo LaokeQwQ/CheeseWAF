@@ -769,7 +769,7 @@ func Validate(cfg *Config) error {
 					return fmt.Errorf("notifier %q headers.from is invalid: %w", notifier.ID, err)
 				}
 			}
-		} else if err := validateNotifierEndpoint(notifier.Endpoint, notifier.AllowPrivateEndpoint); err != nil {
+		} else if err := validateNotifierEndpointWithHeaders(notifier.Endpoint, notifier.AllowPrivateEndpoint, notifier.Headers); err != nil {
 			return fmt.Errorf("notifier %q endpoint is invalid: %w", notifier.ID, err)
 		}
 	}
@@ -2662,14 +2662,34 @@ func validateRemoteWriteEndpoint(raw string, allowPrivate bool) error {
 	return err
 }
 
-func validateNotifierEndpoint(raw string, allowPrivate bool) error {
-	_, err := netguard.ValidateURL(raw, netguard.URLPolicy{
+// validateNotifierEndpointWithHeaders keeps the long-standing plaintext HTTP
+// option for credential-free integrations, but never sends operator-supplied
+// headers over an unencrypted connection. Header names are provider-specific
+// and may carry credentials even when they do not look like common API-key
+// names, so the check is intentionally value-agnostic.
+func validateNotifierEndpointWithHeaders(raw string, allowPrivate bool, headers map[string]string) error {
+	parsed, err := netguard.ValidateURL(raw, netguard.URLPolicy{
 		Purpose:        "notifier",
 		HostPurpose:    "notifier endpoint",
 		AllowedSchemes: []string{"http", "https"},
 		AllowPrivate:   allowPrivate,
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	if (notifierHeadersConfigured(headers) || parsed.RawQuery != "") && !strings.EqualFold(parsed.Scheme, "https") {
+		return fmt.Errorf("custom headers or URL query require an HTTPS notifier endpoint")
+	}
+	return nil
+}
+
+func notifierHeadersConfigured(headers map[string]string) bool {
+	for _, value := range headers {
+		if value != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func validateLogSinkEndpoint(raw string, allowPrivate bool, purpose string) error {

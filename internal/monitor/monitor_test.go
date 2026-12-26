@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/config"
+	"github.com/LaokeQwQ/CheeseWAF/internal/engine/semantic"
 	"github.com/LaokeQwQ/CheeseWAF/internal/storage"
 )
 
@@ -137,6 +138,61 @@ func TestIntelValuesPreserveResultLabel(t *testing.T) {
 	} {
 		if _, ok := values[key]; !ok {
 			t.Fatalf("missing key %q", key)
+		}
+	}
+}
+
+func TestRenderPrometheusGroupsLabeledMetricFamilies(t *testing.T) {
+	metrics := semantic.ProcessMetrics()
+	metrics.ResetForTest()
+	t.Cleanup(metrics.ResetForTest)
+	metrics.RecordAnalysis(time.Millisecond, semantic.OutcomeBlock, "bot")
+	metrics.RecordAnalysis(time.Millisecond, semantic.OutcomeBlock, "ratelimit")
+	metrics.RecordAnalysis(time.Millisecond, semantic.OutcomeHit, "bot")
+	out := string(RenderPrometheus(Snapshot{
+		StatusCodes: map[int]int{404: 3, 200: 20},
+		Categories:  map[string]int{"ratelimit": 2, "bot": 5},
+		DiskUsage:   map[string]int64{"logs": 100, "data": 20},
+	}))
+	for _, tc := range []struct {
+		name, typ, first, second string
+	}{
+		{"cheesewaf_status_total", "counter", "{code=\"200\"} 20", "{code=\"404\"} 3"},
+		{"cheesewaf_attack_category_total", "counter", "{category=\"bot\"} 5", "{category=\"ratelimit\"} 2"},
+		{"cheesewaf_disk_usage_bytes", "gauge", "{area=\"data\"} 20", "{area=\"logs\"} 100"},
+		{"cheesewaf_semantic_hit_by_category_total", "counter", "{category=\"bot\"} 2", "{category=\"ratelimit\"} 1"},
+		{"cheesewaf_semantic_block_by_category_total", "counter", "{category=\"bot\"} 1", "{category=\"ratelimit\"} 1"},
+	} {
+		for _, kind := range []string{"HELP", "TYPE"} {
+			if n := strings.Count(out, "# "+kind+" "+tc.name+" "); n != 1 {
+				t.Errorf("%s %s count = %d, want 1", tc.name, kind, n)
+			}
+		}
+		want := "# TYPE " + tc.name + " " + tc.typ + "\n" + tc.name + tc.first + "\n" + tc.name + tc.second + "\n"
+		if !strings.Contains(out, want) || strings.Count(out, "\n"+tc.name+"{") != 2 {
+			t.Errorf("expected exactly two sorted samples below one header:\n%s", want)
+		}
+	}
+}
+
+func TestSemanticHistogramBoundariesAndExactSum(t *testing.T) {
+	metrics := semantic.ProcessMetrics()
+	metrics.ResetForTest()
+	t.Cleanup(metrics.ResetForTest)
+	for _, d := range []time.Duration{0, 50 * time.Microsecond, 200 * time.Microsecond, time.Millisecond, 2*time.Millisecond + time.Nanosecond} {
+		metrics.RecordAnalysis(d, semantic.OutcomePass, "")
+	}
+	output := string(RenderPrometheus(Snapshot{}))
+	for _, line := range []string{
+		"bucket{le=\"0.00005\"} 2",
+		"bucket{le=\"0.0002\"} 3",
+		"bucket{le=\"0.001\"} 4",
+		"bucket{le=\"+Inf\"} 5",
+		"count 5",
+		"sum 0.003250001",
+	} {
+		if !strings.Contains(output, "cheesewaf_semantic_latency_seconds_"+line+"\n") {
+			t.Errorf("missing histogram line %s", line)
 		}
 	}
 }

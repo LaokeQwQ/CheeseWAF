@@ -8,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime"
 	"net/http"
 	"regexp"
+	"regexp/syntax"
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/config"
 	"github.com/LaokeQwQ/CheeseWAF/internal/engine"
@@ -30,7 +32,11 @@ var inspectionMemory atomic.Int64
 
 var errInspectionMemory = errors.New("response inspection memory budget exhausted")
 
-type inspectionReservation struct{ held int64 }
+type inspectionReservation struct {
+	held        int64
+	probe       [1]byte
+	replayProbe bool
+}
 
 func (r *inspectionReservation) reserve(size int64) bool {
 	for {
@@ -52,28 +58,40 @@ func (r *inspectionReservation) release(size int64) {
 
 // readInspectionBytes reserves each new allocation before growing. The old
 // buffer remains charged during the copy, and encoded/decoded buffers share r.
-func readInspectionBytes(reader io.Reader, limit int64, r *inspectionReservation) ([]byte, error) {
+func readInspectionBytes(reader io.Reader, limit, lengthHint int64, r *inspectionReservation) ([]byte, error) {
 	var body []byte
 	emptyReads := 0
 	for int64(len(body)) < limit {
-		if len(body) == cap(body) {
-			capacity := int64(cap(body)) * 2
-			if capacity == 0 {
-				capacity = 32 << 10
+		var n int
+		var err error
+		if len(body) == cap(body) && lengthHint > 0 && int64(len(body)) == lengthHint {
+			// A reader can return its final bytes before EOF. Probe once
+			// rather than growing an exact fit just to discover EOF.
+			n, err = reader.Read(r.probe[:])
+			if n > 0 {
+				if err != nil && err != io.EOF {
+					return body, err
+				}
+				next := r.grow(body, limit, 0)
+				if next == nil {
+					// Preserve the byte between this prefix and the unread
+					// stream when the site elects to serve a partial inspection.
+					r.replayProbe = true
+					return body, errInspectionMemory
+				}
+				body = append(next, r.probe[0])
 			}
-			if capacity > limit {
-				capacity = limit
+		} else {
+			if len(body) == cap(body) {
+				next := r.grow(body, limit, lengthHint)
+				if next == nil {
+					return body, errInspectionMemory
+				}
+				body = next
 			}
-			if !r.reserve(capacity) {
-				return body, errInspectionMemory
-			}
-			next := make([]byte, len(body), int(capacity))
-			copy(next, body)
-			r.release(int64(cap(body)))
-			body = next
+			n, err = reader.Read(body[len(body):cap(body)])
+			body = body[:len(body)+n]
 		}
-		n, err := reader.Read(body[len(body):cap(body)])
-		body = body[:len(body)+n]
 		if err == io.EOF {
 			return body, nil
 		}
@@ -90,6 +108,22 @@ func readInspectionBytes(reader io.Reader, limit int64, r *inspectionReservation
 		}
 	}
 	return body, nil
+}
+
+func (r *inspectionReservation) grow(body []byte, limit, lengthHint int64) []byte {
+	// A length hint may only reduce this growth step. Neither large
+	// declarations nor undersized ones change the inspection limit.
+	capacity := min(max(int64(cap(body))*2, 32<<10), limit)
+	if lengthHint > int64(len(body)) && lengthHint < capacity {
+		capacity = lengthHint
+	}
+	if !r.reserve(capacity) {
+		return nil
+	}
+	next := make([]byte, len(body), int(capacity))
+	copy(next, body)
+	r.release(int64(cap(body)))
+	return next
 }
 
 type Finding struct {
@@ -113,7 +147,7 @@ type Inspector struct {
 	enabled  bool
 	maxBody  int64
 	failMode string
-	rules    []*regexp.Regexp
+	rules    []responseRule
 	verifier *tamper.Verifier
 }
 
@@ -154,7 +188,7 @@ func New(cfg config.ResponseInspectionConfig) (*Inspector, error) {
 		if err != nil {
 			return nil, fmt.Errorf("compile response pattern %q: %w", pattern, err)
 		}
-		inspector.rules = append(inspector.rules, safe.Regexp())
+		inspector.rules = append(inspector.rules, responseRule{Regexp: safe.Regexp(), prefix: foldedPrefix(pattern)})
 	}
 	if len(cfg.TamperSnapshots) > 0 {
 		snapshots := make([]tamper.Snapshot, 0, len(cfg.TamperSnapshots))
@@ -187,12 +221,66 @@ func (i *Inspector) FailMode() string {
 	return i.failMode
 }
 
+type responseRule struct {
+	*regexp.Regexp
+	prefix []byte
+}
+
+// Go's regexp engine already accelerates case-sensitive literal prefixes.
+// For a folded leading literal, derive a necessary condition from the parsed
+// expression, not from pattern text. Never infer a prefix across alternatives,
+// repetitions, captures or assertions.
+func foldedPrefix(pattern string) []byte {
+	re, err := syntax.Parse(pattern, syntax.Perl)
+	if err != nil {
+		return nil
+	}
+	if re.Op == syntax.OpConcat {
+		re = re.Sub[0]
+	}
+	if re.Op != syntax.OpLiteral || re.Flags&syntax.FoldCase == 0 {
+		return nil
+	}
+	var word [8]byte
+	n := 0
+	for _, r := range re.Rune {
+		if n == len(word) || r >= utf8.RuneSelf || !unicode.IsLetter(r) {
+			break
+		}
+		word[n] = byte(unicode.ToLower(r))
+		n++
+	}
+	if n < 3 {
+		return nil
+	}
+	return word[:n]
+}
+
+// Short and non-ASCII values take the original matcher (Unicode simple
+// folding can map non-ASCII runes to ASCII). A possible match must still
+// pass the original complete regexp in the original rule order.
+func (rule responseRule) mayMatch(body []byte) bool {
+	prefix := rule.prefix
+	if len(prefix) == 0 || len(body) < 64 {
+		return true
+	}
+	for i, c := range body {
+		if c >= utf8.RuneSelf {
+			return true
+		}
+		if c|0x20 == prefix[0] && len(body)-i >= len(prefix) && bytes.EqualFold(body[i:i+len(prefix)], prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func (i *Inspector) Inspect(body []byte) *Finding {
 	if !i.Enabled() {
 		return nil
 	}
 	for _, rule := range i.rules {
-		if rule.Match(body) {
+		if rule.mayMatch(body) && rule.Match(body) {
 			return &Finding{
 				Pattern: rule.String(), Message: "sensitive response data matched",
 				DetectorID: "response.inspector", Category: "response", Severity: "high",
@@ -260,8 +348,11 @@ func (i *Inspector) InspectHTTPForRequest(resp *http.Response, request *http.Req
 	defer func() { reservation.release(reservation.held) }()
 	originalBody := resp.Body
 	// Read transfer-encoded bytes; keep them for the client.
-	raw, err := readInspectionBytes(originalBody, limit+1, reservation)
+	raw, err := readInspectionBytes(originalBody, limit+1, resp.ContentLength, reservation)
 	if errors.Is(err, errInspectionMemory) {
+		if reservation.replayProbe {
+			originalBody = replayThenClose(reservation.probe[:], originalBody)
+		}
 		resp.Body = replayThenClose(raw, originalBody)
 		if tamperTarget {
 			return tamperUnavailableFinding(resourceURL, "memory_budget"), nil
@@ -281,7 +372,7 @@ func (i *Inspector) InspectHTTPForRequest(resp *http.Response, request *http.Req
 	originalBody.Close()
 	resp.Body = io.NopCloser(newReplayReader(raw))
 	resp.ContentLength = int64(len(raw))
-	resp.Header.Set("Content-Length", fmt.Sprintf("%d", len(raw)))
+	resp.Header.Set("Content-Length", strconv.Itoa(len(raw)))
 
 	inspectBody := raw
 	complete := true
@@ -404,11 +495,8 @@ func tamperUnavailableFinding(resourceURL, reason string) *Finding {
 
 // IsStreamingContentType identifies responses that must not be fully buffered.
 func IsStreamingContentType(contentType string) bool {
-	mediaType, _, err := mime.ParseMediaType(contentType)
-	if err != nil {
-		mediaType = strings.TrimSpace(strings.Split(contentType, ";")[0])
-	}
-	mediaType = strings.ToLower(mediaType)
+	mediaType, _, _ := strings.Cut(contentType, ";")
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
 	return mediaType == "text/event-stream" ||
 		mediaType == "multipart/x-mixed-replace" ||
 		strings.HasPrefix(mediaType, "application/grpc") ||
@@ -442,7 +530,7 @@ func decodeResponseContent(raw []byte, encoding string, maxPlain int64, reservat
 	if ratioCap := int64(len(raw)) * maxDecompressionRatio; ratioCap > 0 && ratioCap < limit {
 		limit = ratioCap
 	}
-	plain, err := readInspectionBytes(reader, limit+1, reservation)
+	plain, err := readInspectionBytes(reader, limit+1, 0, reservation)
 	if err != nil {
 		return nil, false, err
 	}

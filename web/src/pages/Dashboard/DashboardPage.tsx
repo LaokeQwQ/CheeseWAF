@@ -22,12 +22,13 @@ import {
 } from '@/components/ui';
 import { fetchLogs, fetchMonitorSummary, fetchSites, reclaimSystemResources } from '../../api/client';
 import QueryErrorState from '../../components/QueryErrorState';
-import type { LogEntry, LogQuery } from '../../types/api';
+import type { LogEntry, LogQuery, LogResponse } from '../../types/api';
 import { displayAction, displayCategory, formatLogLocation } from '../../utils/display';
-import { usePollingVisibility } from '../../hooks/usePollingVisibility';
+import { usePageVisibility } from '../../hooks/usePollingVisibility';
 
 const threatColors = ['var(--accent-danger)', 'var(--accent-warning)', 'var(--accent-purple)', 'var(--accent-info)'];
 const realtimeWindowSeconds = 60;
+const periodLogLimit = 1000; // ListLogs caps the page independently of the matching total.
 const totalsRefreshMs = 10_000;
 const refreshOptions = [1000, 3000, 5000, 10000];
 const customStatsRangeValue = -1;
@@ -61,15 +62,11 @@ export default function DashboardPage() {
   /** 1 = full period; lower = wheel-zoom into the latest segment. */
   const [chartWindowRatio, setChartWindowRatio] = useState(1);
   const totalsChartRef = useRef<HTMLDivElement | null>(null);
-  // Hooks must run unconditionally, so the visibility-aware intervals are
-  // always computed and the pause flag is applied to the results afterwards.
   const [livePaused, setLivePaused] = useState(false);
-  const liveVisibility = usePollingVisibility(refreshMs);
-  const totalsVisibility = usePollingVisibility(totalsRefreshMs);
-  const sitesVisibility = usePollingVisibility(60_000);
-  const liveRefreshInterval = livePaused ? false : liveVisibility;
-  const totalsRefreshInterval = livePaused ? false : totalsVisibility;
-  const sitesRefreshInterval = livePaused ? false : sitesVisibility;
+  const pageVisible = usePageVisibility();
+  // Disabling just the interval still lets realtime invalidations refetch the
+  // dashboard. Disabled observers retain their data and allow manual refetch.
+  const autoRefresh = pageVisible && !livePaused;
 
   useEffect(() => {
     const el = totalsChartRef.current;
@@ -93,28 +90,33 @@ export default function DashboardPage() {
   const { data: monitor, isLoading: loadingMonitor, isFetching: fetchingMonitor, isError: monitorError, refetch: refetchMonitor } = useQuery({
     queryKey: ['monitor-summary'],
     queryFn: fetchMonitorSummary,
-    refetchInterval: liveRefreshInterval,
+    enabled: autoRefresh,
+    refetchInterval: refreshMs,
     retry: false,
     staleTime: Math.max(1000, Math.floor(refreshMs * 0.8)),
   });
   const { data: periodLogs, isLoading: loadingPeriod, isFetching: fetchingPeriod, isError: periodLogsError, dataUpdatedAt: periodUpdatedAt, refetch: refetchPeriodLogs } = useQuery({
-    queryKey: ['dashboard-period-logs', statsRange, customRange],
-    queryFn: () => fetchLogs(buildStatsQuery(statsRange, customRange, statsRange === customStatsRangeValue ? 2500 : 1500)),
-    refetchInterval: totalsRefreshInterval,
+    queryKey: ['dashboard-period-logs', statsRange, statsRange === customStatsRangeValue ? customRange : null],
+    queryFn: () => fetchLogs(buildStatsQuery(statsRange, customRange, periodLogLimit)),
+    // A manually selected, uncached window still needs its first page when paused.
+    enabled: (query) => autoRefresh || (pageVisible && query.state.status === 'pending'),
+    refetchInterval: totalsRefreshMs,
     retry: false,
-    staleTime: 20_000,
+    staleTime: totalsRefreshMs,
   });
   const { data: liveLogs, isLoading: loadingLive, isFetching: fetchingLive, isError: liveLogsError, refetch: refetchLiveLogs } = useQuery({
     queryKey: ['dashboard-live-logs'],
     queryFn: () => fetchLogs(buildWindowQuery(realtimeWindowSeconds, 180)),
-    refetchInterval: liveRefreshInterval,
+    enabled: autoRefresh,
+    refetchInterval: refreshMs,
     retry: false,
     staleTime: Math.max(1000, Math.floor(refreshMs * 0.8)),
   });
   const { data: sites, refetch: refetchSites } = useQuery({
     queryKey: ['sites'],
     queryFn: fetchSites,
-    refetchInterval: sitesRefreshInterval,
+    enabled: autoRefresh,
+    refetchInterval: 60_000,
     retry: false,
     staleTime: 60_000,
   });
@@ -133,34 +135,25 @@ export default function DashboardPage() {
     onError: (error) => toast.error(error.message),
   });
   const snapshot = monitor?.snapshot;
-  const entries = Array.isArray(periodLogs?.items) ? periodLogs.items : [];
-  const liveEntries = Array.isArray(liveLogs?.items) ? liveLogs.items : [];
+  const period = useMemo(() => summarizeLogs(periodLogs), [periodLogs]);
+  const live = useMemo(() => summarizeLogs(liveLogs), [liveLogs]);
+  const { entries } = period;
+  const periodSample = period.sampled ? t('dashboard.sampleSize', { size: entries.length }) : null;
   const siteItems = Array.isArray(sites) ? sites : [];
   const hasSiteItems = Array.isArray(sites);
   // Recompute relative windows whenever period logs refetch so the chart end advances with "now".
-  const statsWindow = useMemo(() => statsWindowFromState(statsRange, customRange), [customRange, statsRange, periodUpdatedAt]);
+  const statsWindow = useMemo(() => statsWindowFromState(statsRange, customRange, periodUpdatedAt), [customRange, statsRange, periodUpdatedAt]);
   const customRangeLocal = useMemo(() => customRange.map(toDateTimeLocalValue) as [string, string], [customRange]);
   const traffic = useMemo(() => buildTraffic(entries, statsWindow.start, statsWindow.end), [entries, statsWindow.end, statsWindow.start]);
   const visibleTraffic = useMemo(() => sliceVisibleTraffic(traffic, chartWindowRatio), [chartWindowRatio, traffic]);
   const securityEntries = useMemo(() => entries.filter(isSecurityEvent), [entries]);
   const visibleSecurityEntries = useMemo(() => securityEntries.slice(0, 6), [securityEntries]);
-  const liveSeries = useMemo(() => buildRealtimeSeries(liveEntries, realtimeWindowSeconds), [liveEntries]);
+  const liveSeries = useMemo(() => buildRealtimeSeries(live.entries, realtimeWindowSeconds), [live.entries]);
   const threats = useMemo(() => buildThreatMix(entries, t), [entries, t]);
   const averageLatency = useMemo(() => averageRequestLatency(entries), [entries]);
-  const periodRequests = traffic.reduce((sum, point) => sum + point.count, 0);
-  const periodBlockedCount = useMemo(() => {
-    const startTime = statsWindow.start.getTime();
-    const endTime = statsWindow.end.getTime();
-    return entries.filter((entry) => {
-      if (entry.action !== 'block') {
-        return false;
-      }
-      const time = Date.parse(entry.timestamp);
-      return Number.isFinite(time) && time >= startTime && time <= endTime + 60_000;
-    }).length;
-  }, [entries, statsWindow.end, statsWindow.start]);
-  const liveRequests = typeof liveLogs?.total === 'number' ? liveLogs.total : liveEntries.length;
-  const liveBlockedCount = liveEntries.filter((entry) => entry.action === 'block').length;
+  const periodRate = period.blocked != null && period.total != null && !period.sampled
+    ? `${blockRate(period.blocked, period.total)}%`
+    : '—';
   const siteCount = hasSiteItems ? siteItems.length : snapshot?.sites ?? 0;
   const enabledSiteCount = siteItems.filter((site) => site.enabled !== false).length;
   const siteDelta = hasSiteItems
@@ -234,9 +227,9 @@ export default function DashboardPage() {
 
       <div className="metric-grid">
         {[
-          { label: t('dashboard.totalRequests'), value: formatNumber(periodRequests), delta: rangeLabel(statsRange, customRange, t), icon: Zap },
-          { label: t('dashboard.totalBlocked'), value: formatNumber(periodBlockedCount), delta: `${blockRate(periodBlockedCount, periodRequests)}%`, icon: ShieldCheck },
-          { label: t('dashboard.responseSpeed'), value: formatLatency(averageLatency), delta: t('dashboard.responseSpeedHint'), icon: Activity },
+          { label: t('dashboard.totalRequests'), value: formatNumber(period.total), delta: rangeLabel(statsRange, customRange, t), icon: Zap },
+          { label: period.sampled ? t('dashboard.sampleBlocked') : t('dashboard.totalBlocked'), value: formatNumber(period.blocked), delta: periodSample ?? periodRate, icon: ShieldCheck },
+          { label: t('dashboard.responseSpeed'), value: formatLatency(averageLatency), delta: periodSample ?? t('dashboard.responseSpeedHint'), icon: Activity },
           { label: t('dashboard.sites'), value: formatNumber(siteCount), delta: siteDelta, icon: HardDrive },
         ].map((item) => {
           const Icon = item.icon;
@@ -257,7 +250,7 @@ export default function DashboardPage() {
             <div className="panel-heading dashboard-chart-heading">
               <div className="dashboard-chart-copy">
                 <h2>{t('dashboard.totals')}</h2>
-                <p>{t('dashboard.totalsHint')}</p>
+                <p>{periodSample ?? t('dashboard.totalsHint')}</p>
               </div>
               <div
                 className={statsRange === customStatsRangeValue ? 'dashboard-chart-toolbar dashboard-chart-toolbar-custom' : 'dashboard-chart-toolbar'}
@@ -434,7 +427,7 @@ export default function DashboardPage() {
               {periodLogsError ? (
                 <QueryErrorState onRetry={() => void refetchPeriodLogs()} retrying={fetchingPeriod} />
               ) : visibleSecurityEntries.length === 0 ? (
-                <div className="empty-state">{t('dashboard.noSecurityEvents')}</div>
+                <div className="empty-state">{period.sampled ? t('dashboard.noSampleSecurityEvents') : t('dashboard.noSecurityEvents')}</div>
               ) : (
                 <div className="event-list event-list-table" role="table" aria-label={t('dashboard.events')}>
                   <div className="event-row event-row-head" role="row">
@@ -515,19 +508,22 @@ export default function DashboardPage() {
                 <div className="realtime-summary">
                   <div>
                     <span>{t('dashboard.liveRequests')}</span>
-                    <strong>{formatNumber(liveRequests)}</strong>
+                    <strong>{formatNumber(live.total)}</strong>
                   </div>
                   <div>
-                    <span>{t('dashboard.liveBlocked')}</span>
-                    <strong>{formatNumber(liveBlockedCount)}</strong>
+                    <span>{live.sampled ? t('dashboard.sampleBlocked') : t('dashboard.liveBlocked')}</span>
+                    <strong>{formatNumber(live.blocked)}</strong>
                   </div>
                   <div>
                     <span>{t('dashboard.liveRate')}</span>
-                    <strong>{formatRate(liveRequests / realtimeWindowSeconds)}</strong>
+                    <strong>{live.total == null ? '—' : formatRate(live.total / realtimeWindowSeconds)}</strong>
                   </div>
                 </div>
                 <RealtimeLineChart points={liveSeries} />
-                <span className="realtime-window">{t('dashboard.last60s')}</span>
+                <span className="realtime-window">
+                  {t('dashboard.last60s')}
+                  {live.sampled && ` · ${t('dashboard.sampleSize', { size: live.entries.length })}`}
+                </span>
               </div>
             )}
           </section>
@@ -628,6 +624,7 @@ export default function DashboardPage() {
           <section className="panel">
             <div className="panel-heading">
               <h2>{t('dashboard.threatMix')}</h2>
+              {periodSample && <Badge variant="outline">{periodSample}</Badge>}
             </div>
             <div className="threat-list">
               {periodLogsError ? (
@@ -655,6 +652,17 @@ export default function DashboardPage() {
   );
 }
 
+function summarizeLogs(logs: LogResponse | undefined) {
+  const entries = Array.isArray(logs?.items) ? logs.items : [];
+  // Never infer an entire window's traffic or block rate from a single page.
+  const total = logs && Number.isSafeInteger(logs.total) && logs.total >= entries.length ? logs.total : null;
+  const sampled = !!logs && total !== entries.length;
+  const blocked = entries.length === 0 && total !== 0
+    ? null
+    : entries.reduce((count, entry) => count + (entry.action === 'block' ? 1 : 0), 0);
+  return { entries, total, blocked, sampled };
+}
+
 function buildWindowQuery(windowSeconds: number, limit: number, action?: string): LogQuery {
   const end = new Date();
   const start = new Date(end.getTime() - windowSeconds * 1000);
@@ -677,11 +685,11 @@ function buildStatsQuery(rangeMinutes: number, customRange: [string, string], li
   return buildWindowQuery(rangeMinutes * 60, limit);
 }
 
-function statsWindowFromState(rangeMinutes: number, customRange: [string, string]) {
+function statsWindowFromState(rangeMinutes: number, customRange: [string, string], updatedAt: number) {
   if (rangeMinutes === customStatsRangeValue && validCustomRange(customRange)) {
     return { start: new Date(customRange[0]), end: new Date(customRange[1]) };
   }
-  const end = new Date();
+  const end = new Date(updatedAt || Date.now());
   const start = new Date(end.getTime() - rangeMinutes * 60 * 1000);
   return { start, end };
 }
@@ -797,15 +805,13 @@ function buildThreatMix(entries: LogEntry[], t: Translator) {
 function averageRequestLatency(entries: LogEntry[]) {
   const values = entries.map((entry) => Number(entry.latency)).filter((value) => Number.isFinite(value) && value > 0);
   if (values.length === 0) {
-    return 0;
+    return null;
   }
   return values.reduce((sum, value) => sum + value, 0) / values.length;
 }
 
-function formatLatency(nanoseconds: number) {
-  if (nanoseconds <= 0) {
-    return '0ms';
-  }
+function formatLatency(nanoseconds: number | null) {
+  if (nanoseconds == null) return '—';
   return `${(nanoseconds / 1_000_000).toFixed(1)}ms`;
 }
 
@@ -847,7 +853,8 @@ function clampPercent(value: number) {
   return Math.max(0, Math.min(100, Math.round(value)));
 }
 
-function formatNumber(value: number) {
+function formatNumber(value: number | null) {
+  if (value == null) return '—';
   return new Intl.NumberFormat(undefined, { notation: value >= 10000 ? 'compact' : 'standard' }).format(value);
 }
 

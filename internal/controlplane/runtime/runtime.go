@@ -75,6 +75,9 @@ type Runtime struct {
 	closeDeps            func() error
 	httpServer           *http.Server
 	listener             net.Listener
+	shutdownHTTP         func() error
+	activeHTTP           int // Includes handlers left running after a forced connection close.
+	closeAfterHTTP       func() error
 	closed               bool
 }
 
@@ -185,6 +188,10 @@ func OpenWithDependencies(ctx context.Context, opts Options, deps Dependencies) 
 // Serve starts the local status server. It is separate from Open so callers
 // can inspect a ready runtime and bind a supervisor-owned listener.
 func (r *Runtime) Serve(ctx context.Context) error {
+	return r.serve(ctx, 5*time.Second)
+}
+
+func (r *Runtime) serve(ctx context.Context, drainTimeout time.Duration) error {
 	if r == nil {
 		return ErrClosed
 	}
@@ -207,22 +214,71 @@ func (r *Runtime) Serve(ctx context.Context) error {
 		r.mu.Unlock()
 		return fmt.Errorf("listen control-plane HTTP: %w", err)
 	}
-	server := &http.Server{Addr: r.opts.Listen, Handler: r.Handler(), ReadHeaderTimeout: time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 1 << 20}
+	server := &http.Server{Addr: r.opts.Listen, Handler: r.trackHTTP(r.Handler()), ReadHeaderTimeout: time.Second, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 1 << 20}
+	// Serve returns as soon as Shutdown stops accepting, before in-flight
+	// handlers have finished using dependencies. Join the same bounded drain
+	// on cancellation, Close and unexpected listener errors, outside r.mu.
+	shutdown := sync.OnceValue(func() error {
+		drainCtx, cancel := context.WithTimeout(context.Background(), drainTimeout)
+		defer cancel()
+		err := server.Shutdown(drainCtx)
+		if err != nil {
+			_ = server.Close()
+		}
+		// Close can race the interval before Serve tracks the listener.
+		_ = listener.Close()
+		return err
+	})
 	r.listener = listener
 	r.httpServer = server
+	r.shutdownHTTP = shutdown
 	r.mu.Unlock()
-	go func() { <-ctx.Done(); _ = server.Shutdown(context.Background()) }()
+
+	stop := context.AfterFunc(ctx, func() { _ = shutdown() })
 	err = server.Serve(listener)
+	stop()
+	shutdownErr := shutdown()
 	r.mu.Lock()
 	if r.httpServer == server {
 		r.httpServer = nil
 		r.listener = nil
+		r.shutdownHTTP = nil
 	}
 	r.mu.Unlock()
 	if errors.Is(err, http.ErrServerClosed) {
-		return nil
+		return shutdownErr
 	}
 	return err
+}
+
+// Server.Close interrupts network I/O, not a handler inside a backend call.
+// Count across Serve runs: a timed-out Serve may return before Runtime.Close.
+func (r *Runtime) trackHTTP(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		r.mu.Lock()
+		if r.closed {
+			r.mu.Unlock()
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		r.activeHTTP++
+		r.mu.Unlock()
+		defer r.finishHTTP()
+		next.ServeHTTP(w, req)
+	})
+}
+
+func (r *Runtime) finishHTTP() {
+	r.mu.Lock()
+	r.activeHTTP--
+	var closeDeps func() error
+	if r.activeHTTP == 0 {
+		closeDeps, r.closeAfterHTTP = r.closeAfterHTTP, nil
+	}
+	r.mu.Unlock()
+	if closeDeps != nil {
+		_ = closeDeps() // Close already returned the shutdown error.
+	}
 }
 
 func (r *Runtime) Handler() http.Handler {
@@ -358,23 +414,28 @@ func (r *Runtime) Close() error {
 		return nil
 	}
 	r.closed = true
-	server, listener, closeDeps := r.httpServer, r.listener, r.closeDeps
-	r.httpServer = nil
-	r.listener = nil
+	shutdown, closeDeps := r.shutdownHTTP, r.closeDeps
 	r.status.Phase = PhaseClosed
 	r.status.Ready = false
 	r.status.WriteReady = false
 	r.mu.Unlock()
 	var first error
-	if server != nil {
-		if err := server.Shutdown(context.Background()); err != nil {
-			first = err
-		}
-	}
-	if listener != nil {
-		_ = listener.Close()
+	if shutdown != nil {
+		first = shutdown()
 	}
 	if closeDeps != nil {
+		// Admission stopped under r.mu. If the drain timed out, transfer
+		// cleanup to the last handler rather than waiting indefinitely.
+		r.mu.Lock()
+		if r.activeHTTP > 0 {
+			r.closeAfterHTTP = closeDeps
+			r.mu.Unlock()
+			if first == nil { // A previous Serve already exhausted its drain.
+				return context.DeadlineExceeded
+			}
+			return first
+		}
+		r.mu.Unlock()
 		if err := closeDeps(); first == nil {
 			first = err
 		}
