@@ -259,32 +259,48 @@ type SetupDraft = {
   confirmed?: boolean;
 };
 
-function validatePostgres(state: IntegrationsState, t: TFunction): string | null {
+type IntegrationIssue = { message: string } & (
+  | { service: 'postgres'; field: 'username' | 'host' | 'port' | 'database' }
+  | { service: 'prometheus'; field: 'path' }
+  | { service: 'victoria'; field: 'endpoint' }
+);
+
+function validatePostgres(state: IntegrationsState, t: TFunction): IntegrationIssue | null {
   const port = state.postgresPort.trim();
-  if (!state.postgresUsername.trim() || !state.postgresHost.trim() || !port || !state.postgresDatabase.trim()) {
-    return t('setup.integrationsPostgresFieldsRequired');
-  }
+  const required = (field: 'username' | 'host' | 'port' | 'database'): IntegrationIssue => ({
+    service: 'postgres', field, message: t('setup.integrationsPostgresFieldsRequired'),
+  });
+  if (!state.postgresUsername.trim()) return required('username');
+  if (!state.postgresHost.trim()) return required('host');
+  if (!port) return required('port');
   if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) {
-    return t('setup.integrationsPostgresPortInvalid');
+    return { service: 'postgres', field: 'port', message: t('setup.integrationsPostgresPortInvalid') };
   }
+  if (!state.postgresDatabase.trim()) return required('database');
   return null;
 }
 
-function validateVictoria(endpoint: string, t: TFunction): string | null {
-  if (!endpoint) return t('setup.integrationsEndpointRequired');
-  if (!HTTP_ENDPOINT_RE.test(endpoint)) return t('setup.integrationsEndpointInvalid');
-  return null;
+function validateVictoria(endpoint: string, t: TFunction): IntegrationIssue | null {
+  if (HTTP_ENDPOINT_RE.test(endpoint)) return null;
+  return {
+    service: 'victoria', field: 'endpoint',
+    message: endpoint ? t('setup.integrationsEndpointInvalid') : t('setup.integrationsEndpointRequired'),
+  };
 }
 
-function validateIntegrations(state: IntegrationsState, t: TFunction): string | null {
+function validateIntegrations(state: IntegrationsState, t: TFunction): IntegrationIssue | null {
   if (state.postgresEnabled) {
-    const message = validatePostgres(state, t);
-    if (message) return message;
+    const issue = validatePostgres(state, t);
+    if (issue) return issue;
   }
   if (state.prometheusEnabled) {
     const path = state.prometheusPath.trim();
-    if (!path) return t('setup.integrationsPathRequired');
-    if (!path.startsWith('/')) return t('setup.integrationsPathInvalid');
+    if (!path.startsWith('/')) {
+      return {
+        service: 'prometheus', field: 'path',
+        message: path ? t('setup.integrationsPathInvalid') : t('setup.integrationsPathRequired'),
+      };
+    }
   }
   return state.victoriaEnabled ? validateVictoria(state.victoriaEndpoint.trim(), t) : null;
 }
@@ -302,7 +318,7 @@ function useIntegrationErrorToast(message: string) {
 type ConnectionTestProps = {
   service: 'postgres' | 'victoria';
   state: IntegrationsState;
-  onValidationError: (message: string) => void;
+  onValidationError: (issue: IntegrationIssue) => void;
 };
 
 function ConnectionTest({ service, state, onValidationError }: ConnectionTestProps) {
@@ -329,9 +345,9 @@ function ConnectionTest({ service, state, onValidationError }: ConnectionTestPro
 
   async function testConnection() {
     if (pending.current) return;
-    const message = pg ? validatePostgres(pg, t) : validateVictoria(endpoint, t);
-    if (message) {
-      onValidationError(message);
+    const issue = pg ? validatePostgres(pg, t) : validateVictoria(endpoint, t);
+    if (issue) {
+      onValidationError(issue);
       return;
     }
 
@@ -527,9 +543,9 @@ export default function SetupPage() {
   const [showConfirm, setShowConfirm] = useState(false);
   const [accountError, setAccountError] = useState('');
   const [integrations, setIntegrations] = useState<IntegrationsState>(DEFAULT_INTEGRATIONS);
-  const [integrationsError, setIntegrationsError] = useState('');
-  useIntegrationErrorToast(integrationsError);
-  const [expandedIntegration, setExpandedIntegration] = useState<string | null>(null);
+  const [integrationsError, setIntegrationsError] = useState<IntegrationIssue | null>(null);
+  useIntegrationErrorToast(integrationsError?.message ?? '');
+  const [expandedIntegration, setExpandedIntegration] = useState<IntegrationIssue['service'] | null>(null);
   const [showPostgresPassword, setShowPostgresPassword] = useState(false);
   // Keep the wizard and token gate hidden until the one-time token has been
   // captured and the server has accepted it. Rendering either surface before
@@ -559,7 +575,7 @@ export default function SetupPage() {
     toast.dismiss();
     setErrorMessage('');
     setAccountError('');
-    setIntegrationsError('');
+    setIntegrationsError(null);
     setProfileWarning('');
     setConfirmed(false);
     setShowPassword(false);
@@ -669,7 +685,7 @@ export default function SetupPage() {
 
   // Clear stale integration errors as soon as the operator edits any value.
   useEffect(() => {
-    setIntegrationsError('');
+    setIntegrationsError(null);
   }, [integrations]);
 
   // A save can advance only the exact step and values that were validated.
@@ -759,13 +775,30 @@ export default function SetupPage() {
     void saveAndAdvance(STEP_INTEGRATIONS, { username });
   }
 
+  function reportIntegrationIssue(issue: IntegrationIssue) {
+    setExpandedIntegration(issue.service);
+    setIntegrationsError(issue);
+  }
+
+  // Focus after React removes inert from the panel, including on repeated submissions.
+  useLayoutEffect(() => {
+    if (!integrationsError) return;
+    const { service, field } = integrationsError;
+    document.getElementById(`setup-${service}-${field}`)?.focus();
+  }, [integrationsError]);
+
+  function integrationInput(id: string) {
+    if (!integrationsError || id !== `setup-${integrationsError.service}-${integrationsError.field}`) return { id };
+    return { id, 'aria-invalid': true, 'aria-describedby': 'setup-integration-error' };
+  }
+
   function handleIntegrationsNext() {
-    const message = validateIntegrations(integrations, t);
-    if (message) {
-      setIntegrationsError(message);
+    const issue = validateIntegrations(integrations, t);
+    if (issue) {
+      reportIntegrationIssue(issue);
       return;
     }
-    setIntegrationsError('');
+    setIntegrationsError(null);
     void saveAndAdvance(STEP_REVIEW, { integrations: integrationsDraftPayload(integrations) });
   }
 
@@ -1467,7 +1500,7 @@ export default function SetupPage() {
                   <div className="grid gap-1.5">
                     <Label htmlFor="setup-postgres-username">{t('setup.integrationsPostgresUsername')}</Label>
                     <Input
-                      id="setup-postgres-username"
+                      {...integrationInput('setup-postgres-username')}
                       className="setup-input"
                       value={integrations.postgresUsername}
                       placeholder={t('setup.integrationsPostgresUsernamePlaceholder')}
@@ -1501,7 +1534,7 @@ export default function SetupPage() {
                   <div className="grid gap-1.5">
                     <Label htmlFor="setup-postgres-host">{t('setup.integrationsPostgresHost')}</Label>
                     <Input
-                      id="setup-postgres-host"
+                      {...integrationInput('setup-postgres-host')}
                       className="setup-input"
                       value={integrations.postgresHost}
                       placeholder={t('setup.integrationsPostgresHostPlaceholder')}
@@ -1513,7 +1546,7 @@ export default function SetupPage() {
                   <div className="grid gap-1.5">
                     <Label htmlFor="setup-postgres-port">{t('setup.integrationsPostgresPort')}</Label>
                     <Input
-                      id="setup-postgres-port"
+                      {...integrationInput('setup-postgres-port')}
                       className="setup-input"
                       inputMode="numeric"
                       value={integrations.postgresPort}
@@ -1525,7 +1558,7 @@ export default function SetupPage() {
                   <div className="grid gap-1.5">
                     <Label htmlFor="setup-postgres-database">{t('setup.integrationsPostgresDatabase')}</Label>
                     <Input
-                      id="setup-postgres-database"
+                      {...integrationInput('setup-postgres-database')}
                       className="setup-input"
                       value={integrations.postgresDatabase}
                       placeholder={t('setup.integrationsPostgresDatabasePlaceholder')}
@@ -1556,7 +1589,7 @@ export default function SetupPage() {
                     {t('setup.integrationsPostgresSSL')}
                   </Label>
                 </div>
-                <ConnectionTest service="postgres" state={integrations} onValidationError={setIntegrationsError} />
+                <ConnectionTest service="postgres" state={integrations} onValidationError={reportIntegrationIssue} />
               </>,
             )}
 
@@ -1577,7 +1610,7 @@ export default function SetupPage() {
                 <div className="grid gap-1.5">
                   <Label htmlFor="setup-prometheus-path">{t('setup.integrationsPrometheusPath')}</Label>
                   <Input
-                    id="setup-prometheus-path"
+                    {...integrationInput('setup-prometheus-path')}
                     className="setup-input"
                     value={integrations.prometheusPath}
                     placeholder={t('setup.integrationsPrometheusPathPlaceholder')}
@@ -1616,7 +1649,7 @@ export default function SetupPage() {
                 <div className="grid gap-1.5">
                   <Label htmlFor="setup-victoria-endpoint">{t('setup.integrationsVictoriaEndpoint')}</Label>
                   <Input
-                    id="setup-victoria-endpoint"
+                    {...integrationInput('setup-victoria-endpoint')}
                     className="setup-input"
                     value={integrations.victoriaEndpoint}
                     placeholder={t('setup.integrationsVictoriaEndpointPlaceholder')}
@@ -1625,11 +1658,11 @@ export default function SetupPage() {
                     onChange={(event) => setIntegrations((prev) => ({ ...prev, victoriaEndpoint: event.target.value }))}
                   />
                 </div>
-                <ConnectionTest service="victoria" state={integrations} onValidationError={setIntegrationsError} />
+                <ConnectionTest service="victoria" state={integrations} onValidationError={reportIntegrationIssue} />
               </>,
             )}
 
-            {integrationsError ? <p className="form-error" role="alert">{integrationsError}</p> : null}
+            {integrationsError ? <p id="setup-integration-error" className="form-error" role="alert">{integrationsError.message}</p> : null}
 
             <div className="setup-action-row setup-action-row-three mt-3">
               <Button className="setup-btn-secondary" variant="outline" onClick={() => goToStep(STEP_ACCOUNT)}>{t('common.back')}</Button>
