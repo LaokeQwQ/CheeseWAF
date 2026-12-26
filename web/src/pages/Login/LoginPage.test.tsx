@@ -258,7 +258,9 @@ describe('Login options errors', () => {
       expect(alert?.className).toContain('login-options-error-loading');
       expect(alert?.getAttribute('aria-busy')).toBe('true');
       expect(screen.getByText('login.optionsError.retrying.title')).toBeTruthy();
-      expect((screen.getByRole('button', { name: 'common.retry' }) as HTMLButtonElement).disabled).toBe(true);
+      const retryingButton = screen.getByRole('button', { name: 'login.optionsError.retrying.action' }) as HTMLButtonElement;
+      expect(retryingButton.disabled).toBe(true);
+      expect(retryingButton.querySelector('.animate-spin')).not.toBeNull();
     });
 
     retry.resolve(options);

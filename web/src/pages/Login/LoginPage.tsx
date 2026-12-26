@@ -1073,9 +1073,9 @@ export default function LoginPage() {
                   <span>{optionsError}</span>
                 </div>
                 <div className="login-options-error-action">
-                  <Button size="sm" loading={optionsLoading} onClick={() => void loadLoginOptions(true)}>
+                  <Button className="login-options-retry-button" size="sm" loading={optionsLoading} onClick={() => void loadLoginOptions(true)}>
                     {!optionsLoading && <RefreshCcw size={14} aria-hidden="true" />}
-                    <span>{t('common.retry')}</span>
+                    <span>{t(optionsRetrying ? 'login.optionsError.retrying.action' : 'common.retry')}</span>
                   </Button>
                 </div>
               </div>

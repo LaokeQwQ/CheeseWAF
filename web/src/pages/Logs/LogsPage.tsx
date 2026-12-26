@@ -94,7 +94,7 @@ export default function LogsPage() {
   };
 
   return (
-    <section className="page-surface">
+    <section className="page-surface logs-page">
       <header className="page-header">
         <div>
           <h1>{title}</h1>
@@ -102,7 +102,7 @@ export default function LogsPage() {
         </div>
       </header>
 
-      <div className="toolbar-row">
+      <div className="toolbar-row logs-toolbar">
         <Select
           value={viewMode}
           onValueChange={(value) => {

@@ -87,22 +87,27 @@ const navGroups: NavGroup[] = [
     items: [
       { key: '/', labelKey: 'nav.dashboard', icon: LayoutDashboard, requiredScopes: ['read:monitor'] },
       { key: '/monitor', labelKey: 'nav.monitor', icon: LineChart, requiredScopes: ['read:monitor'] },
-      { key: '/attack-map', labelKey: 'nav.attackMap', icon: Map, requiredScopes: ['read:logs'] },
     ],
   },
   {
-    labelKey: 'navGroup.security',
+    labelKey: 'navGroup.protection',
     items: [
       { key: '/sites', labelKey: 'nav.sites', icon: Globe2, requiredScopes: ['read:sites'] },
       { key: '/ssl', labelKey: 'nav.ssl', icon: LockKeyhole, requiredScopes: ['read:system'] },
       { key: '/rules', labelKey: 'nav.rules', icon: ListChecks, requiredScopes: ['read:rules'] },
-      { key: '/review', labelKey: 'nav.review', icon: ClipboardList, requiredScopes: ['read:logs'] },
-      { key: '/logs', labelKey: 'nav.logs', icon: ListFilter, requiredScopes: ['read:logs'] },
       { key: '/ip', labelKey: 'nav.ip', icon: Shield, requiredScopes: ['read:protection'] },
       { key: '/protection', labelKey: 'nav.protection', icon: ShieldAlert, requiredScopes: ['read:protection'] },
       { key: '/bot-challenge', labelKey: 'nav.botChallenge', icon: Bot, requiredScopes: ['read:protection'] },
       { key: '/apisec', labelKey: 'nav.apisec', icon: Radar, requiredScopes: ['read:apisec'] },
       { key: '/ai', labelKey: 'nav.ai', icon: BrainCircuit, requiredScopes: ['read:ai', 'use:ai', 'write:ai', 'approve:ai'] },
+    ],
+  },
+  {
+    labelKey: 'navGroup.investigation',
+    items: [
+      { key: '/logs', labelKey: 'nav.logs', icon: ListFilter, requiredScopes: ['read:logs'] },
+      { key: '/review', labelKey: 'nav.review', icon: ClipboardList, requiredScopes: ['read:logs'] },
+      { key: '/attack-map', labelKey: 'nav.attackMap', icon: Map, requiredScopes: ['read:logs'] },
     ],
   },
   {
@@ -417,6 +422,8 @@ export default function MainLayout() {
       ? location.pathname === '/'
       : location.pathname === item.key || location.pathname.startsWith(`${item.key}/`)
   ))?.key ?? '/';
+  const currentNavItem = allowedNavItems.find((item) => item.key === currentKey);
+  const currentNavGroup = allowedNavGroups.find((group) => group.items.some((item) => item.key === currentKey));
   const connection = connectionState(healthFailures, healthQuery.data?.status, healthQuery.isFetching, lastHeartbeatAt);
   const showGlobalAssistant = !location.pathname.startsWith('/ai');
   const recentLogItems = useMemo(() => safeArray<LogEntry>(recentLogs?.items), [recentLogs?.items]);
@@ -649,6 +656,10 @@ export default function MainLayout() {
             <button className="topbar-mobile-brand" type="button" aria-label={t('common.home')} onClick={() => navigate('/')}>
               <BrandLogo />
             </button>
+            <div className="topbar-context" aria-label={t('common.primaryNav')}>
+              <span>{t(currentNavGroup?.labelKey ?? 'navGroup.posture')}</span>
+              <strong>{t(currentNavItem?.labelKey ?? 'nav.dashboard')}</strong>
+            </div>
             <div className="topbar-search relative">
               <Search
                 size={16}

@@ -3,7 +3,7 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router';
-import { Activity, ChevronRight, Cpu, HardDrive, Maximize2, MemoryStick, Pause, Play, Recycle, RotateCcw, Server, ShieldCheck, Zap } from 'lucide-react';
+import { Activity, Bot, ChevronRight, Code2, Cpu, Database, DoorOpen, FileWarning, Fingerprint, Gauge, Globe, HardDrive, Maximize2, MemoryStick, Network, Pause, Play, Recycle, RotateCcw, Server, Shield, ShieldAlert, ShieldCheck, Terminal, Zap, type LucideIcon } from 'lucide-react';
 import {
   Badge,
   Button,
@@ -22,13 +22,61 @@ import {
 } from '@/components/ui';
 import { fetchLogs, fetchMonitorSummary, fetchSites, reclaimSystemResources } from '../../api/client';
 import QueryErrorState from '../../components/QueryErrorState';
-import type { LogEntry, LogQuery, LogResponse } from '../../types/api';
+import type { LogEntry, LogQuery } from '../../types/api';
 import { displayAction, displayCategory, formatLogLocation } from '../../utils/display';
-import { usePageVisibility } from '../../hooks/usePollingVisibility';
+import { usePollingVisibility } from '../../hooks/usePollingVisibility';
 
 const threatColors = ['var(--accent-danger)', 'var(--accent-warning)', 'var(--accent-purple)', 'var(--accent-info)'];
+const threatCategoryIcons: Record<string, LucideIcon> = {
+  acl: Network,
+  apisec: Network,
+  api_security: Network,
+  bot: Bot,
+  challenge: Shield,
+  custom_rule: Code2,
+  detection_budget: Gauge,
+  detection_incomplete: Gauge,
+  fingerprint: Fingerprint,
+  geoip: Globe,
+  ip_access: Network,
+  lfi: FileWarning,
+  log4shell: Code2,
+  nosqli: Database,
+  protocol_enforcement: ShieldCheck,
+  ratelimit: Gauge,
+  rce: Terminal,
+  request_too_large: FileWarning,
+  response: Activity,
+  semantic: Activity,
+  sqli: Database,
+  shellshock: Terminal,
+  ssrf: Globe,
+  ssti: Code2,
+  threat_intel: ShieldAlert,
+  tamper: ShieldAlert,
+  webshell: Code2,
+  xss: Code2,
+  xxe: FileWarning,
+  waiting_room: DoorOpen,
+};
+const nonThreatCategoryKeys = new Set([
+  'access',
+  'allow',
+  'adapter_telemetry',
+  'cache',
+  'cache_hit',
+  'detection_budget',
+  'detection_incomplete',
+  'health',
+  'normal',
+  'other',
+  'pass',
+  'proxy_error',
+  'redirect',
+  'ui_error',
+  'unknown',
+]);
 const realtimeWindowSeconds = 60;
-const periodLogLimit = 1000; // ListLogs caps the page independently of the matching total.
 const totalsRefreshMs = 10_000;
 const refreshOptions = [1000, 3000, 5000, 10000];
 const customStatsRangeValue = -1;
@@ -38,7 +86,7 @@ const CHART_MIN_WINDOW_RATIO = 0.25;
  * Minimum horizontal scale per bucket (px). Time labels like "08:42" need ~40px+;
  * below this they ellipsis into "0....".
  */
-const CHART_MIN_BAR_WIDTH_PX = 48;
+const CHART_MIN_BUCKET_WIDTH_PX = 48;
 const statsRangeOptions = [
   { value: 30, labelKey: 'dashboard.last30m' },
   { value: 60, labelKey: 'dashboard.last60m' },
@@ -62,11 +110,15 @@ export default function DashboardPage() {
   /** 1 = full period; lower = wheel-zoom into the latest segment. */
   const [chartWindowRatio, setChartWindowRatio] = useState(1);
   const totalsChartRef = useRef<HTMLDivElement | null>(null);
+  // Hooks must run unconditionally, so the visibility-aware intervals are
+  // always computed and the pause flag is applied to the results afterwards.
   const [livePaused, setLivePaused] = useState(false);
-  const pageVisible = usePageVisibility();
-  // Disabling just the interval still lets realtime invalidations refetch the
-  // dashboard. Disabled observers retain their data and allow manual refetch.
-  const autoRefresh = pageVisible && !livePaused;
+  const liveVisibility = usePollingVisibility(refreshMs);
+  const totalsVisibility = usePollingVisibility(totalsRefreshMs);
+  const sitesVisibility = usePollingVisibility(60_000);
+  const liveRefreshInterval = livePaused ? false : liveVisibility;
+  const totalsRefreshInterval = livePaused ? false : totalsVisibility;
+  const sitesRefreshInterval = livePaused ? false : sitesVisibility;
 
   useEffect(() => {
     const el = totalsChartRef.current;
@@ -90,33 +142,28 @@ export default function DashboardPage() {
   const { data: monitor, isLoading: loadingMonitor, isFetching: fetchingMonitor, isError: monitorError, refetch: refetchMonitor } = useQuery({
     queryKey: ['monitor-summary'],
     queryFn: fetchMonitorSummary,
-    enabled: autoRefresh,
-    refetchInterval: refreshMs,
+    refetchInterval: liveRefreshInterval,
     retry: false,
     staleTime: Math.max(1000, Math.floor(refreshMs * 0.8)),
   });
   const { data: periodLogs, isLoading: loadingPeriod, isFetching: fetchingPeriod, isError: periodLogsError, dataUpdatedAt: periodUpdatedAt, refetch: refetchPeriodLogs } = useQuery({
-    queryKey: ['dashboard-period-logs', statsRange, statsRange === customStatsRangeValue ? customRange : null],
-    queryFn: () => fetchLogs(buildStatsQuery(statsRange, customRange, periodLogLimit)),
-    // A manually selected, uncached window still needs its first page when paused.
-    enabled: (query) => autoRefresh || (pageVisible && query.state.status === 'pending'),
-    refetchInterval: totalsRefreshMs,
+    queryKey: ['dashboard-period-logs', statsRange, customRange],
+    queryFn: () => fetchLogs(buildStatsQuery(statsRange, customRange, statsRange === customStatsRangeValue ? 2500 : 1500)),
+    refetchInterval: totalsRefreshInterval,
     retry: false,
-    staleTime: totalsRefreshMs,
+    staleTime: 20_000,
   });
   const { data: liveLogs, isLoading: loadingLive, isFetching: fetchingLive, isError: liveLogsError, refetch: refetchLiveLogs } = useQuery({
     queryKey: ['dashboard-live-logs'],
     queryFn: () => fetchLogs(buildWindowQuery(realtimeWindowSeconds, 180)),
-    enabled: autoRefresh,
-    refetchInterval: refreshMs,
+    refetchInterval: liveRefreshInterval,
     retry: false,
     staleTime: Math.max(1000, Math.floor(refreshMs * 0.8)),
   });
   const { data: sites, refetch: refetchSites } = useQuery({
     queryKey: ['sites'],
     queryFn: fetchSites,
-    enabled: autoRefresh,
-    refetchInterval: 60_000,
+    refetchInterval: sitesRefreshInterval,
     retry: false,
     staleTime: 60_000,
   });
@@ -135,25 +182,34 @@ export default function DashboardPage() {
     onError: (error) => toast.error(error.message),
   });
   const snapshot = monitor?.snapshot;
-  const period = useMemo(() => summarizeLogs(periodLogs), [periodLogs]);
-  const live = useMemo(() => summarizeLogs(liveLogs), [liveLogs]);
-  const { entries } = period;
-  const periodSample = period.sampled ? t('dashboard.sampleSize', { size: entries.length }) : null;
+  const entries = Array.isArray(periodLogs?.items) ? periodLogs.items : [];
+  const liveEntries = Array.isArray(liveLogs?.items) ? liveLogs.items : [];
   const siteItems = Array.isArray(sites) ? sites : [];
   const hasSiteItems = Array.isArray(sites);
   // Recompute relative windows whenever period logs refetch so the chart end advances with "now".
-  const statsWindow = useMemo(() => statsWindowFromState(statsRange, customRange, periodUpdatedAt), [customRange, statsRange, periodUpdatedAt]);
+  const statsWindow = useMemo(() => statsWindowFromState(statsRange, customRange), [customRange, statsRange, periodUpdatedAt]);
   const customRangeLocal = useMemo(() => customRange.map(toDateTimeLocalValue) as [string, string], [customRange]);
   const traffic = useMemo(() => buildTraffic(entries, statsWindow.start, statsWindow.end), [entries, statsWindow.end, statsWindow.start]);
   const visibleTraffic = useMemo(() => sliceVisibleTraffic(traffic, chartWindowRatio), [chartWindowRatio, traffic]);
   const securityEntries = useMemo(() => entries.filter(isSecurityEvent), [entries]);
   const visibleSecurityEntries = useMemo(() => securityEntries.slice(0, 6), [securityEntries]);
-  const liveSeries = useMemo(() => buildRealtimeSeries(live.entries, realtimeWindowSeconds), [live.entries]);
+  const liveSeries = useMemo(() => buildRealtimeSeries(liveEntries, realtimeWindowSeconds), [liveEntries]);
   const threats = useMemo(() => buildThreatMix(entries, t), [entries, t]);
   const averageLatency = useMemo(() => averageRequestLatency(entries), [entries]);
-  const periodRate = period.blocked != null && period.total != null && !period.sampled
-    ? `${blockRate(period.blocked, period.total)}%`
-    : '—';
+  const periodRequests = traffic.reduce((sum, point) => sum + point.count, 0);
+  const periodBlockedCount = useMemo(() => {
+    const startTime = statsWindow.start.getTime();
+    const endTime = statsWindow.end.getTime();
+    return entries.filter((entry) => {
+      if (entry.action !== 'block') {
+        return false;
+      }
+      const time = Date.parse(entry.timestamp);
+      return Number.isFinite(time) && time >= startTime && time <= endTime + 60_000;
+    }).length;
+  }, [entries, statsWindow.end, statsWindow.start]);
+  const liveRequests = typeof liveLogs?.total === 'number' ? liveLogs.total : liveEntries.length;
+  const liveBlockedCount = liveEntries.filter((entry) => entry.action === 'block').length;
   const siteCount = hasSiteItems ? siteItems.length : snapshot?.sites ?? 0;
   const enabledSiteCount = siteItems.filter((site) => site.enabled !== false).length;
   const siteDelta = hasSiteItems
@@ -162,6 +218,9 @@ export default function DashboardPage() {
       ? t('dashboard.sitesFromRuntime')
       : t('dashboard.sitesLoading');
   const host = snapshot?.host;
+  const swapEnabled = (host?.swap_total ?? 0) > 0;
+  const windowsHost = host?.os?.toLowerCase() === 'windows';
+  const canReclaimSwap = swapEnabled && host?.os?.toLowerCase() === 'linux';
   const cpuPercent = clampPercent(host?.cpu_percent ?? 0);
   const memoryHostPercent = clampPercent(host?.memory_percent ?? 0);
   const diskPercent = clampPercent(host?.disk_percent ?? 0);
@@ -173,9 +232,9 @@ export default function DashboardPage() {
   const refreshingLiveResources = fetchingMonitor || fetchingLive;
   const maxTraffic = Math.max(...visibleTraffic.map((point) => point.count), 1);
   const yMax = niceAxisMax(maxTraffic);
-  const yMid = formatNumber(Math.round(yMax / 2));
+  const yMid = formatNumber(yMax / 2);
   // Enforce min scale so 24h/7d axis labels (e.g. 08:42) stay readable and scroll instead of crushing.
-  const chartMinWidthPx = Math.max(visibleTraffic.length * CHART_MIN_BAR_WIDTH_PX, 0);
+  const chartMinWidthPx = Math.max(visibleTraffic.length * CHART_MIN_BUCKET_WIDTH_PX, 0);
   const monitorState: { variant: 'success' | 'default' | 'destructive'; state: 'online' | 'loading' | 'offline'; label: string } = snapshot && !monitorError
     ? { variant: 'success', state: 'online', label: t('common.online') }
     : loadingMonitor
@@ -227,9 +286,9 @@ export default function DashboardPage() {
 
       <div className="metric-grid">
         {[
-          { label: t('dashboard.totalRequests'), value: formatNumber(period.total), delta: rangeLabel(statsRange, customRange, t), icon: Zap },
-          { label: period.sampled ? t('dashboard.sampleBlocked') : t('dashboard.totalBlocked'), value: formatNumber(period.blocked), delta: periodSample ?? periodRate, icon: ShieldCheck },
-          { label: t('dashboard.responseSpeed'), value: formatLatency(averageLatency), delta: periodSample ?? t('dashboard.responseSpeedHint'), icon: Activity },
+          { label: t('dashboard.totalRequests'), value: formatNumber(periodRequests), delta: rangeLabel(statsRange, customRange, t), icon: Zap },
+          { label: t('dashboard.totalBlocked'), value: formatNumber(periodBlockedCount), delta: `${blockRate(periodBlockedCount, periodRequests)}%`, icon: ShieldCheck },
+          { label: t('dashboard.responseSpeed'), value: formatLatency(averageLatency), delta: t('dashboard.responseSpeedHint'), icon: Activity },
           { label: t('dashboard.sites'), value: formatNumber(siteCount), delta: siteDelta, icon: HardDrive },
         ].map((item) => {
           const Icon = item.icon;
@@ -250,7 +309,7 @@ export default function DashboardPage() {
             <div className="panel-heading dashboard-chart-heading">
               <div className="dashboard-chart-copy">
                 <h2>{t('dashboard.totals')}</h2>
-                <p>{periodSample ?? t('dashboard.totalsHint')}</p>
+                <p>{t('dashboard.totalsHint')}</p>
               </div>
               <div
                 className={statsRange === customStatsRangeValue ? 'dashboard-chart-toolbar dashboard-chart-toolbar-custom' : 'dashboard-chart-toolbar'}
@@ -362,7 +421,7 @@ export default function DashboardPage() {
                     <Spinner />
                   </div>
                 )}
-                <div ref={totalsChartRef} className="traffic-chart" aria-label={t('dashboard.totals')}>
+                <div ref={totalsChartRef} className="traffic-chart">
                   <div className="chart-y-axis" aria-hidden="true">
                     <span>{yMax}</span>
                     <span>{yMid}</span>
@@ -376,19 +435,16 @@ export default function DashboardPage() {
                         minWidth: chartMinWidthPx > 0 ? `${chartMinWidthPx}px` : undefined,
                       } as CSSProperties}
                     >
-                      <div className="chart-plot">
-                        {visibleTraffic.map((point, index) => (
-                          <span
-                            key={`${point.label}-${index}`}
-                            className="chart-bar"
-                            style={{ height: `${Math.max((point.count / yMax) * 100, point.count > 0 ? 5 : 2)}%` }}
-                            title={`${formatNumber(point.count)} · ${point.label}`}
-                            aria-hidden="true"
-                          >
-                            <i />
-                          </span>
-                        ))}
-                      </div>
+                      <TrafficTrendChart
+                        points={visibleTraffic}
+                        max={yMax}
+                        label={t('dashboard.totals')}
+                        description={t('dashboard.chartAccessibleDescription', {
+                          bucketCount: visibleTraffic.length,
+                          total: formatNumber(visibleTraffic.reduce((sum, point) => sum + point.count, 0)),
+                          peak: formatNumber(Math.max(0, ...visibleTraffic.map((point) => point.count))),
+                        })}
+                      />
                       <div className="chart-x-axis chart-x-axis-scroll" aria-hidden="true">
                         {visibleTraffic.map((point, index) => {
                           const show = shouldShowChartTick(index, visibleTraffic.length);
@@ -427,7 +483,7 @@ export default function DashboardPage() {
               {periodLogsError ? (
                 <QueryErrorState onRetry={() => void refetchPeriodLogs()} retrying={fetchingPeriod} />
               ) : visibleSecurityEntries.length === 0 ? (
-                <div className="empty-state">{period.sampled ? t('dashboard.noSampleSecurityEvents') : t('dashboard.noSecurityEvents')}</div>
+                <div className="empty-state">{t('dashboard.noSecurityEvents')}</div>
               ) : (
                 <div className="event-list event-list-table" role="table" aria-label={t('dashboard.events')}>
                   <div className="event-row event-row-head" role="row">
@@ -508,27 +564,24 @@ export default function DashboardPage() {
                 <div className="realtime-summary">
                   <div>
                     <span>{t('dashboard.liveRequests')}</span>
-                    <strong>{formatNumber(live.total)}</strong>
+                    <strong>{formatNumber(liveRequests)}</strong>
                   </div>
                   <div>
-                    <span>{live.sampled ? t('dashboard.sampleBlocked') : t('dashboard.liveBlocked')}</span>
-                    <strong>{formatNumber(live.blocked)}</strong>
+                    <span>{t('dashboard.liveBlocked')}</span>
+                    <strong>{formatNumber(liveBlockedCount)}</strong>
                   </div>
                   <div>
                     <span>{t('dashboard.liveRate')}</span>
-                    <strong>{live.total == null ? '—' : formatRate(live.total / realtimeWindowSeconds)}</strong>
+                    <strong>{formatRate(liveRequests / realtimeWindowSeconds)}</strong>
                   </div>
                 </div>
                 <RealtimeLineChart points={liveSeries} />
-                <span className="realtime-window">
-                  {t('dashboard.last60s')}
-                  {live.sampled && ` · ${t('dashboard.sampleSize', { size: live.entries.length })}`}
-                </span>
+                <span className="realtime-window">{t('dashboard.last60s')}</span>
               </div>
             )}
           </section>
 
-          <section className="panel">
+          <section className="panel dashboard-resources-panel">
             <div className="panel-heading">
               <h2>{t('dashboard.resources')}</h2>
               <Tooltip>
@@ -572,13 +625,15 @@ export default function DashboardPage() {
                     <strong>{formatPercent(host?.memory_percent ?? 0)}</strong>
                     <small>{formatCapacity(host?.memory_used ?? 0, host?.memory_total ?? 0, t)}</small>
                   </div>
-                  <div className="resource-row">
-                    <Recycle size={18} />
-                    <span>{t('dashboard.swap')}</span>
-                    <Progress value={swapPercent} />
-                    <strong>{formatPercent(host?.swap_percent ?? 0)}</strong>
-                    <small>{formatCapacity(host?.swap_used ?? 0, host?.swap_total ?? 0, t, 'dashboard.swapNotEnabled')}</small>
-                  </div>
+                  {swapEnabled && (
+                    <div className="resource-row">
+                      {windowsHost ? <HardDrive size={18} /> : <Recycle size={18} />}
+                      <span>{t(windowsHost ? 'dashboard.pageFile' : 'dashboard.swap')}</span>
+                      <Progress value={swapPercent} />
+                      <strong>{formatPercent(host?.swap_percent ?? 0)}</strong>
+                      <small>{formatCapacity(host?.swap_used ?? 0, host?.swap_total ?? 0, t, 'dashboard.swapNotEnabled')}</small>
+                    </div>
+                  )}
                   <div className="resource-row">
                     <HardDrive size={18} />
                     <span>{t('dashboard.disk')}</span>
@@ -608,23 +663,24 @@ export default function DashboardPage() {
                     <Recycle size={14} />
                     {t('dashboard.reclaimMemory')}
                   </Button>
-                  <Button
-                    variant="outline"
-                    loading={reclaimMutation.isPending && reclaimMutation.variables === 'swap'}
-                    onClick={() => reclaimMutation.mutate('swap')}
-                  >
-                    <Recycle size={14} />
-                    {t('dashboard.reclaimSwap')}
-                  </Button>
+                  {canReclaimSwap && (
+                    <Button
+                      variant="outline"
+                      loading={reclaimMutation.isPending && reclaimMutation.variables === 'swap'}
+                      onClick={() => reclaimMutation.mutate('swap')}
+                    >
+                      <Recycle size={14} />
+                      {t('dashboard.reclaimSwap')}
+                    </Button>
+                  )}
                 </div>
               </>
             )}
           </section>
 
-          <section className="panel">
+          <section className="panel dashboard-threat-panel">
             <div className="panel-heading">
-              <h2>{t('dashboard.threatMix')}</h2>
-              {periodSample && <Badge variant="outline">{periodSample}</Badge>}
+              <h2><ShieldAlert size={16} aria-hidden="true" />{t('dashboard.threatMix')}</h2>
             </div>
             <div className="threat-list">
               {periodLogsError ? (
@@ -632,17 +688,24 @@ export default function DashboardPage() {
               ) : threats.length === 0 ? (
                 <div className="empty-state">{t('common.noData')}</div>
               ) : null}
-              {threats.map((threat, index) => (
-                <div className="threat-row" key={threat.name}>
-                  <span>{threat.name}</span>
-                  <Progress
-                    value={threat.value}
-                    className="[&>div]:bg-[var(--threat-color)]"
+              {threats.map((threat, index) => {
+                const Icon = threatCategoryIcons[threat.category] ?? ShieldAlert;
+                return (
+                  <div
+                    className="threat-row"
+                    data-category={threat.category}
+                    key={threat.category}
                     style={{ '--threat-color': threatColors[index % threatColors.length] } as CSSProperties}
-                  />
-                  <strong>{threat.value}%</strong>
-                </div>
-              ))}
+                  >
+                    <div className="threat-category">
+                      <Icon className="threat-category-icon" size={15} aria-hidden="true" />
+                      <span>{threat.name}</span>
+                    </div>
+                    <Progress value={threat.value} className="[&>div]:bg-[var(--threat-color)]" />
+                    <strong>{threat.value}%</strong>
+                  </div>
+                );
+              })}
             </div>
           </section>
         </div>
@@ -650,17 +713,6 @@ export default function DashboardPage() {
       </div>
     </section>
   );
-}
-
-function summarizeLogs(logs: LogResponse | undefined) {
-  const entries = Array.isArray(logs?.items) ? logs.items : [];
-  // Never infer an entire window's traffic or block rate from a single page.
-  const total = logs && Number.isSafeInteger(logs.total) && logs.total >= entries.length ? logs.total : null;
-  const sampled = !!logs && total !== entries.length;
-  const blocked = entries.length === 0 && total !== 0
-    ? null
-    : entries.reduce((count, entry) => count + (entry.action === 'block' ? 1 : 0), 0);
-  return { entries, total, blocked, sampled };
 }
 
 function buildWindowQuery(windowSeconds: number, limit: number, action?: string): LogQuery {
@@ -685,11 +737,11 @@ function buildStatsQuery(rangeMinutes: number, customRange: [string, string], li
   return buildWindowQuery(rangeMinutes * 60, limit);
 }
 
-function statsWindowFromState(rangeMinutes: number, customRange: [string, string], updatedAt: number) {
+function statsWindowFromState(rangeMinutes: number, customRange: [string, string]) {
   if (rangeMinutes === customStatsRangeValue && validCustomRange(customRange)) {
     return { start: new Date(customRange[0]), end: new Date(customRange[1]) };
   }
-  const end = new Date(updatedAt || Date.now());
+  const end = new Date();
   const start = new Date(end.getTime() - rangeMinutes * 60 * 1000);
   return { start, end };
 }
@@ -727,6 +779,45 @@ function sliceVisibleTraffic(points: Array<{ count: number; label: string }>, ra
   }
   const size = Math.max(2, Math.ceil(points.length * ratio));
   return points.slice(Math.max(0, points.length - size));
+}
+
+function TrafficTrendChart({ points, max, label, description }: { points: Array<{ count: number; label: string }>; max: number; label: string; description: string }) {
+  const top = 18;
+  const baseline = 274;
+  const coordinates = points.map((point, index) => ({
+    ...point,
+    x: (1000 * (index + 0.5)) / Math.max(points.length, 1),
+    y: baseline - (Math.max(0, point.count) / Math.max(max, 1)) * (baseline - top),
+  }));
+  const linePath = coordinates.map((point, index) =>
+    `${index === 0 ? 'M' : 'L'} ${point.x.toFixed(2)} ${point.y.toFixed(2)}`,
+  ).join(' ');
+  const first = coordinates[0];
+  const last = coordinates.at(-1);
+  const areaPath = first && last
+    ? `${linePath} L ${last.x.toFixed(2)} ${baseline} L ${first.x.toFixed(2)} ${baseline} Z`
+    : '';
+
+  return (
+    <svg
+      className="chart-plot chart-plot-line"
+      viewBox="0 0 1000 300"
+      preserveAspectRatio="none"
+      role="img"
+      aria-label={label}
+      aria-describedby="dashboard-traffic-chart-description"
+    >
+      <title>{label}</title>
+      <desc id="dashboard-traffic-chart-description">{description}</desc>
+      {areaPath && <path className="chart-line-area" d={areaPath} />}
+      {linePath && <path className="chart-line-path" d={linePath} />}
+      {coordinates.map((point, index) => (
+        <circle key={`${point.label}-${index}`} className="chart-line-point" cx={point.x} cy={point.y} r="3">
+          <title>{`${formatNumber(point.count)} · ${point.label}`}</title>
+        </circle>
+      ))}
+    </svg>
+  );
 }
 
 function shouldShowChartTick(index: number, total: number) {
@@ -789,29 +880,43 @@ function RealtimeLineChart({ points }: { points: Array<{ count: number; label: s
 function buildThreatMix(entries: LogEntry[], t: Translator) {
   const counts = new Map<string, number>();
   for (const entry of entries) {
-    if (!entry.category) {
+    const category = normalizeThreatCategory(entry.category);
+    if (!category || nonThreatCategoryKeys.has(category)) {
       continue;
     }
-    const category = displayCategory(entry.category, t);
     counts.set(category, (counts.get(category) ?? 0) + 1);
   }
   const total = Array.from(counts.values()).reduce((sum, value) => sum + value, 0);
   return Array.from(counts.entries())
     .sort((a, b) => b[1] - a[1])
     .slice(0, 4)
-    .map(([name, count]) => ({ name, value: total > 0 ? Math.round((count / total) * 100) : 0 }));
+    .map(([category, count]) => {
+      const localizedName = displayCategory(category, t);
+      return {
+        category,
+        name: localizedName === t('securityCategories.unknown') ? category.replaceAll('_', ' ') : localizedName,
+        value: total > 0 ? Math.round((count / total) * 100) : 0,
+      };
+    });
+}
+
+function normalizeThreatCategory(value: string | undefined) {
+  const category = String(value ?? '').trim().toLowerCase().replace(/[-\s]+/g, '_');
+  return category === 'apisec' ? 'api_security' : category;
 }
 
 function averageRequestLatency(entries: LogEntry[]) {
   const values = entries.map((entry) => Number(entry.latency)).filter((value) => Number.isFinite(value) && value > 0);
   if (values.length === 0) {
-    return null;
+    return 0;
   }
   return values.reduce((sum, value) => sum + value, 0) / values.length;
 }
 
-function formatLatency(nanoseconds: number | null) {
-  if (nanoseconds == null) return '—';
+function formatLatency(nanoseconds: number) {
+  if (nanoseconds <= 0) {
+    return '0ms';
+  }
   return `${(nanoseconds / 1_000_000).toFixed(1)}ms`;
 }
 
@@ -853,8 +958,7 @@ function clampPercent(value: number) {
   return Math.max(0, Math.min(100, Math.round(value)));
 }
 
-function formatNumber(value: number | null) {
-  if (value == null) return '—';
+function formatNumber(value: number) {
   return new Intl.NumberFormat(undefined, { notation: value >= 10000 ? 'compact' : 'standard' }).format(value);
 }
 

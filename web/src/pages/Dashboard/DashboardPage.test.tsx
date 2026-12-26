@@ -74,7 +74,7 @@ beforeEach(() => {
       sites: 2,
       process_count: 2,
       memory_alloc: 4 * 1024 * 1024,
-      host: { cpu_percent: 12, memory_percent: 40, disk_percent: 55, swap_percent: 5, cpu_count: 4, load1: 0.5 },
+      host: { os: 'linux', cpu_percent: 12, memory_percent: 40, disk_percent: 55, swap_total: 1024, swap_used: 128, swap_percent: 12.5, cpu_count: 4, load1: 0.5 },
     },
     alerts: [],
   });
@@ -112,6 +112,17 @@ describe('DashboardPage', () => {
     await waitFor(() => expect(blocks?.querySelector('strong')?.textContent).toBe('2'));
     expect(blocks?.querySelector('em')?.textContent).toBe('50%');
     expect(screen.getByText('dashboard.sites')).toBeTruthy();
+    const trend = screen.getByRole('img', { name: 'dashboard.totals' });
+    expect(trend.querySelector('.chart-line-path')).not.toBeNull();
+    expect(trend.querySelectorAll('.chart-line-point').length).toBeGreaterThan(1);
+    expect(document.querySelector('.chart-bar')).toBeNull();
+    expect(screen.getByText('dashboard.threatMix').parentElement?.querySelector('svg')).not.toBeNull();
+    expect(document.querySelectorAll('.threat-row .threat-category-icon').length).toBe(2);
+    expect(document.querySelector('.threat-row[data-category="sqli"] .threat-category-icon')).not.toBeNull();
+    expect(screen.getByText('dashboard.swap')).toBeTruthy();
+    expect(screen.getByText('dashboard.reclaimSwap')).toBeTruthy();
+    expect(trend.getAttribute('aria-describedby')).toBe('dashboard-traffic-chart-description');
+    expect(trend.querySelector('desc')?.textContent).toContain('dashboard.chartAccessibleDescription');
   });
 
   it('distinguishes window totals from the latest page without fetching extra log pages', async () => {
@@ -204,6 +215,45 @@ describe('DashboardPage', () => {
     await waitFor(() => expect(apiMocks.reclaimSystemResources).toHaveBeenCalled());
     expect(apiMocks.reclaimSystemResources.mock.calls[0]?.[0]).toBe('memory');
     expect(toastMocks.success).toHaveBeenCalled();
+  });
+
+  it('hides swap metrics and reclaim action when swap is disabled', async () => {
+    apiMocks.fetchMonitorSummary.mockResolvedValue({ snapshot: { requests: 500, host: { os: 'linux', swap_total: 0, swap_used: 0, swap_percent: 0 } }, alerts: [] });
+    renderPage();
+    await waitFor(() => expect(screen.getByRole('status').getAttribute('data-state')).toBe('online'));
+    expect(screen.queryByText('dashboard.swap')).toBeNull();
+    expect(screen.queryByText('dashboard.reclaimSwap')).toBeNull();
+  });
+
+  it('labels Windows page-file metrics without offering Linux-only swap recycling', async () => {
+    apiMocks.fetchMonitorSummary.mockResolvedValue({ snapshot: { requests: 500, host: { os: 'windows', swap_total: 1024, swap_used: 128, swap_percent: 12.5 } }, alerts: [] });
+    renderPage();
+    await waitFor(() => expect(screen.getByRole('status').getAttribute('data-state')).toBe('online'));
+    expect(screen.getByText('dashboard.pageFile')).toBeTruthy();
+    expect(screen.queryByText('dashboard.reclaimSwap')).toBeNull();
+  });
+
+  it('excludes service/telemetry categories and normalizes threat categories', async () => {
+    apiMocks.fetchLogs.mockImplementation(async () => ({
+      items: [
+        log({ action: 'block', category: 'api-security' }),
+        log({ action: 'block', category: 'api_security' }),
+        log({ action: 'block', category: 'apisec' }),
+        log({ action: 'error', category: 'proxy_error' }),
+        log({ action: 'error', category: 'ui_error' }),
+        log({ action: 'error', category: 'adapter_telemetry' }),
+        log({ action: 'challenge', category: 'detection_budget' }),
+        log({ action: 'pass', category: 'normal' }),
+      ],
+      total: 8,
+    }));
+    renderPage();
+    await waitFor(() => expect(document.querySelectorAll('.threat-row')).toHaveLength(1));
+    const apiSecurity = document.querySelector('.threat-row[data-category="api_security"]');
+    expect(apiSecurity).not.toBeNull();
+    expect(apiSecurity?.querySelector('.threat-category-icon')).not.toBeNull();
+    expect(apiSecurity?.textContent).toContain('securityCategories.apiSecurity');
+    expect(document.querySelector('.threat-row[data-category="proxy_error"]')).toBeNull();
   });
 
   it('does not report cached monitor data as online after a failed refresh', async () => {

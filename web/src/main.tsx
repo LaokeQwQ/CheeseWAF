@@ -9,6 +9,7 @@ async function bootstrap() {
   await Promise.all([
     import('./styles/shadcn.css'),
     import('./styles/global.css'),
+    import('./styles/console-refresh.css'),
     loadThemeStyles(readInitialTheme()),
     ensureLanguage(initialLanguage),
   ]);
