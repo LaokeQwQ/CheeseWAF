@@ -266,6 +266,17 @@ func aiResponseLimitMiddleware(req *http.Request, next openaioption.MiddlewareNe
 	return resp, nil
 }
 
+func aiOriginGuardMiddleware(rawBase string) openaioption.Middleware {
+	base, parseErr := url.Parse(strings.TrimSpace(rawBase))
+	return func(req *http.Request, next openaioption.MiddlewareNext) (*http.Response, error) {
+		if parseErr != nil || base == nil || req == nil || req.URL == nil ||
+			!strings.EqualFold(req.URL.Scheme, base.Scheme) || !strings.EqualFold(req.URL.Host, base.Host) {
+			return nil, fmt.Errorf("openai request escaped configured API origin")
+		}
+		return next(req)
+	}
+}
+
 func isLoopbackHTTPURL(raw string) bool {
 	parsed, err := netguard.ValidateURL(raw, netguard.URLPolicy{
 		AllowedSchemes: []string{"http"},
@@ -347,10 +358,12 @@ func newOpenAISDKClient(apiBase, apiKey, apiKeyHeader string, httpClient *http.C
 		options = append(options, openaioption.WithBaseURL(apiBase))
 		if allowLoopbackHTTP && isLoopbackHTTPURL(apiBase) {
 			// The v4 SDK uses a dedicated transport for authenticated loopback
-			// HTTP. Apply the same byte limits even when it skips our RoundTripper.
+			// HTTP. Keep the configured origin explicit and apply the same byte
+			// limits even when it skips our RoundTripper. The SDK's transport also
+			// validates every redirect hop against this origin.
 			options = append(options,
 				openaioption.WithUnsafeAllowHTTP(),
-				openaioption.WithMiddleware(aiResponseLimitMiddleware),
+				openaioption.WithMiddleware(aiOriginGuardMiddleware(apiBase), aiResponseLimitMiddleware),
 			)
 		}
 	}
