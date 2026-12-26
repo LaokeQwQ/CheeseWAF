@@ -25,7 +25,11 @@ export function LoginGlobe({ reducedMotion }: { reducedMotion: boolean }) {
     if (!visible || !onScreen || !canvas.current) return;
     const paint = (draw.current ??= createGlobe(canvas.current));
     if (!paint) return;
-    paint(elapsed.current);
+    const paintFrame = (seconds: number) => {
+      canvas.current?.setAttribute('data-globe-rotation', seconds.toFixed(3));
+      paint(seconds);
+    };
+    paintFrame(elapsed.current);
     if (reducedMotion) return;
 
     // Keep the globe at the same longitude across pauses and background tabs.
@@ -35,7 +39,7 @@ export function LoginGlobe({ reducedMotion }: { reducedMotion: boolean }) {
     const tick = (now: number) => {
       if (now >= next) {
         elapsed.current += Math.min(now - last, 100) / 1000;
-        paint(elapsed.current);
+        paintFrame(elapsed.current);
         last = now;
         next = Math.max(next + 1000 / 24, now);
       }

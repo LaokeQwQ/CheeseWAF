@@ -318,16 +318,16 @@ async function checkSignIn() {
     await alert.waitFor({ state: 'hidden' });
     await page.locator('.signin-actions button').nth(1).waitFor();
     const canvas = page.locator('.signin-drawing canvas');
-    const pixels = () => canvas.evaluate((el) => el.toDataURL());
-    const first = await pixels();
     await page.screenshot({ path: join(out, 'login-dark.png') });
     const controls = page.locator('.signin-preferences [role=combobox]');
+    const rotation = () => canvas.getAttribute('data-globe-rotation');
+    const firstRotation = await rotation();
     await controls.first().click();
     await page.getByRole('option').nth(1).click();
     await page.waitForFunction(
       () => document.documentElement.dataset.theme === 'light' && !document.documentElement.dataset.preferenceMotion,
     );
-    assert.ok(first !== (await pixels()), 'globe must rotate');
+    assert.notEqual(firstRotation, await rotation(), 'globe must rotate');
     await page.screenshot({ path: join(out, 'login-light.png') });
     await controls.last().click();
     await page.getByRole('option', { name: 'English' }).click();
