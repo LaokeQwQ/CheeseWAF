@@ -1,18 +1,16 @@
 /**
- * Console layout hardening (compact): empty/spacing, icon align, sites table,
+ * Console layout hardening (compact): empty/spacing, icon align,
  * users pageSize dropdown clipping. Loaded from MainLayout (not login CSS budget).
  */
 .page-surface .panel-heading h2 svg,
-.page-surface .table-link svg,
-.page-surface .site-table-link svg{
+.page-surface .table-link svg {
   display: block;
   flex: 0 0 auto;
   vertical-align: middle;
 }
 
 .page-surface .panel-heading h2,
-.page-surface .table-link,
-.page-surface .site-table-link {
+.page-surface .table-link {
   display: inline-flex;
   align-items: center;
   gap: 8px;
@@ -85,40 +83,6 @@
   overflow-y: visible;
 }
 
-/* Sites table: full width, no header wrap, tight action column, no right dead space */
-.sites-list-panel {
-  overflow: visible;
-}
-
-.sites-desktop-table {
-  width: 100%;
-  min-width: 0;
-  overflow-x: auto;
-}
-
-.sites-table table{
-  width: 100% !important;
-  min-width: 760px;
-  table-layout: fixed;
-}
-
-.sites-table .site-table-actions {
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  width: 100%;
-  gap: 6px;
-}
-
-/* Action column sits flush right; flexible middle columns absorb extra width */
-.sites-table colgroup col:last-child{
-  width: 104px !important;
-  min-width: 104px;
-  max-width: 120px;
-  text-align: right;
-  padding-right: 12px;
-}
-
 .ip-manage-page {
   gap: 18px;
 }
@@ -161,58 +125,6 @@
 
 .page-surface .system-tls-grid {
   grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-
-/* The page-header title layout must not turn the status badge into a grid. */
-.dashboard-page .page-header > .dashboard-monitor-status {
-  display: inline-flex;
-  flex-direction: row;
-  align-items: center;
-  justify-content: center;
-  justify-self: end;
-  flex: 0 0 auto;
-  gap: 6px;
-  width: max-content;
-  min-height: 28px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  line-height: 1.2;
-  white-space: nowrap;
-}
-
-.dashboard-monitor-status > svg {
-  flex: 0 0 auto;
-}
-
-.dashboard-page .resource-row.resource-row-runtime-start {
-  margin-top: 8px;
-  padding-top: 16px !important;
-  border-top: 1px solid var(--border);
-}
-
-.dashboard-monitor-status[data-state="offline"],
-.sidebar-status-offline {
-  --console-offline-color: var(--accent-danger);
-  animation: console-offline-breathe 2.4s ease-in-out infinite;
-}
-
-@keyframes console-offline-breathe {
-  0%, 100% {
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--console-offline-color) 18%, transparent),
-      0 0 8px color-mix(in srgb, var(--console-offline-color) 10%, transparent);
-  }
-  50% {
-    box-shadow: 0 0 0 5px color-mix(in srgb, var(--console-offline-color) 8%, transparent),
-      0 0 18px color-mix(in srgb, var(--console-offline-color) 28%, transparent);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .dashboard-monitor-status[data-state="offline"],
-  .sidebar-status-offline {
-    animation: none;
-    box-shadow: 0 0 0 2px color-mix(in srgb, var(--console-offline-color) 22%, transparent);
-  }
 }
 
 /* When TLS card is very narrow, stack switches + paths single column */

@@ -1,5 +1,5 @@
 import type { Translator } from '@/i18n';
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, Outlet, useLocation, useNavigate } from 'react-router';
 import { useTranslation } from 'react-i18next';
 import {
@@ -14,121 +14,44 @@ import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
-  Input,
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
-  SelectValue,
   Tooltip,
   TooltipContent,
   TooltipTrigger,
   toast,
 } from '@/components/ui';
 import '../styles/console-layout-hardening.css';
+import './console.css';
 import {
-  BrainCircuit,
-  Bot,
-  FileCode2,
-  Fingerprint,
-  Bell,
-  Clock3,
-  LogOut,
-  Gauge,
-  LineChart,
-  Map,
-  Globe2,
-  LockKeyhole,
-  Languages,
-  LayoutDashboard,
-  ListFilter,
-  ListChecks,
-  ClipboardList,
-  Menu as MenuIcon,
-  Network,
-  Radar,
-  Pin,
-  PinOff,
-  Search,
-  Settings,
-  Shield,
-  ShieldAlert,
-  CloudDownload,
-  UserCog,
-  UserRound,
-  SunMoon,
-  X,
-  ChevronLeft,
-  ChevronRight,
-  type LucideIcon,
+  Bell, ChevronDown, ChevronLeft, ChevronRight, Clock3, Fingerprint, Languages, LoaderCircle, LogOut,
+  Menu as MenuIcon, Pin, PinOff, RotateCw, SunMoon, UserCog, X,
 } from 'lucide-react';
+import { ConsoleNavigation, navigationForAccount } from './ConsoleNavigation';
+import { ConsoleSearch } from './ConsoleSearch';
 import i18n, { ensureLanguage } from '../i18n';
-import { clearNotifications, fetchAuditEntries, fetchHealth, fetchLogs, fetchNotifications, fetchUsers, fetchVersion, isSessionInvalidAuthFailure, logout, markAllNotificationsRead as markAllNotificationsReadAPI, sanitizeInternalReturnPath, updateNotification } from '../api/client';
+import { clearNotifications, fetchAuditEntries, fetchLogs, fetchNotifications, fetchUsers, fetchVersion, isSessionInvalidAuthFailure, logout, markAllNotificationsRead as markAllNotificationsReadAPI, sanitizeInternalReturnPath, updateNotification } from '../api/client';
 import AIAssistantEntry from '../components/AIAssistant/AIAssistantEntry';
 import BrandLogo from '../components/BrandLogo';
 import PasskeyManager from '../components/PasskeyManager';
 import { useAppStore, type Language } from '../stores';
 import { themeOptions, type ThemeName } from '../themes/tokens';
-import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
-import { usePageVisibility, usePollingVisibility } from '../hooks/usePollingVisibility';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { usePollingVisibility } from '../hooks/usePollingVisibility';
+import { HEALTH_RETRIES, useConsoleHealth } from './useConsoleHealth';
 import type { AuditEntry, LogEntry, Notification, NotificationFilter, User } from '../types/api';
-import { displayAction } from '../utils/display';
-import { preloadRoute } from '../routes/preload';
-import { currentAccount, filterNavigation, hasScope, type AccountProfile } from '../authProfile';
+import { currentAccount, hasScope, type AccountProfile } from '../authProfile';
 import { subscribeRealtimeEvents } from '../api/realtime';
 
-type NavItem = { key: string; labelKey: string; icon: LucideIcon; requiredScopes: string[] };
-type NavGroup = { labelKey: string; items: NavItem[] };
+export { navigationForAccount } from './ConsoleNavigation';
+export { buildSearchResults } from './ConsoleSearch';
 
-const navGroups: NavGroup[] = [
-  {
-    labelKey: 'navGroup.posture',
-    items: [
-      { key: '/', labelKey: 'nav.dashboard', icon: LayoutDashboard, requiredScopes: ['read:monitor'] },
-      { key: '/monitor', labelKey: 'nav.monitor', icon: LineChart, requiredScopes: ['read:monitor'] },
-    ],
-  },
-  {
-    labelKey: 'navGroup.protection',
-    items: [
-      { key: '/sites', labelKey: 'nav.sites', icon: Globe2, requiredScopes: ['read:sites'] },
-      { key: '/ssl', labelKey: 'nav.ssl', icon: LockKeyhole, requiredScopes: ['read:system'] },
-      { key: '/rules', labelKey: 'nav.rules', icon: ListChecks, requiredScopes: ['read:rules'] },
-      { key: '/ip', labelKey: 'nav.ip', icon: Shield, requiredScopes: ['read:protection'] },
-      { key: '/protection', labelKey: 'nav.protection', icon: ShieldAlert, requiredScopes: ['read:protection'] },
-      { key: '/bot-challenge', labelKey: 'nav.botChallenge', icon: Bot, requiredScopes: ['read:protection'] },
-      { key: '/apisec', labelKey: 'nav.apisec', icon: Radar, requiredScopes: ['read:apisec'] },
-      { key: '/ai', labelKey: 'nav.ai', icon: BrainCircuit, requiredScopes: ['read:ai', 'use:ai', 'write:ai', 'approve:ai'] },
-    ],
-  },
-  {
-    labelKey: 'navGroup.investigation',
-    items: [
-      { key: '/logs', labelKey: 'nav.logs', icon: ListFilter, requiredScopes: ['read:logs'] },
-      { key: '/review', labelKey: 'nav.review', icon: ClipboardList, requiredScopes: ['read:logs'] },
-      { key: '/attack-map', labelKey: 'nav.attackMap', icon: Map, requiredScopes: ['read:logs'] },
-    ],
-  },
-  {
-    labelKey: 'navGroup.platform',
-    items: [
-      { key: '/edge', labelKey: 'nav.edge', icon: Gauge, requiredScopes: ['read:edge'] },
-      { key: '/block-pages', labelKey: 'nav.blockPages', icon: FileCode2, requiredScopes: ['read:system'] },
-      { key: '/users', labelKey: 'nav.users', icon: UserCog, requiredScopes: ['read:users'] },
-      { key: '/ops', labelKey: 'nav.ops', icon: Radar, requiredScopes: ['read:ops'] },
-      { key: '/updates', labelKey: 'nav.updates', icon: CloudDownload, requiredScopes: ['read:system'] },
-      { key: '/cluster', labelKey: 'nav.cluster', icon: Network, requiredScopes: ['read:cluster'] },
-      { key: '/system', labelKey: 'nav.system', icon: Settings, requiredScopes: ['read:system'] },
-    ],
-  },
-];
-
-const allNavItems = navGroups.flatMap((group) => group.items);
-
-export function navigationForAccount(account: AccountProfile) {
-  return filterNavigation(navGroups, account);
-}
+const drawerQuery = '(max-width: 1024px)';
 
 export function shellCapabilities(account: AccountProfile) {
   return {
@@ -144,7 +67,7 @@ export function shellCapabilities(account: AccountProfile) {
 export function realtimeQueryKeys(messageType: string): ReadonlyArray<readonly unknown[]> {
   switch (messageType) {
     case 'stats':
-      return [['monitor-summary'], ['monitor'], ['attack-screen-monitor']];
+      return [['monitor-summary'], ['attack-screen-monitor']];
     case 'alert':
       return [['notifications']];
     case 'approval':
@@ -163,15 +86,6 @@ export function realtimeQueryKeys(messageType: string): ReadonlyArray<readonly u
     default:
       return [];
   }
-}
-
-export function invalidateRealtimeQuery(client: QueryClient, queryKey: readonly unknown[]) {
-  // The dashboard polls at the selected interval. Incoming frames should only
-  // mark cached windows stale, not restart a slow fetch on every batch of logs.
-  if (queryKey[0] === 'dashboard-period-logs' || queryKey[0] === 'dashboard-live-logs' || queryKey[0] === 'monitor-summary') {
-    return client.invalidateQueries({ queryKey, type: 'inactive', refetchType: 'none' });
-  }
-  return client.invalidateQueries({ queryKey });
 }
 
 export function createRealtimeInvalidationScheduler(
@@ -228,36 +142,28 @@ export default function MainLayout() {
   const { data: recentLogs } = useQuery({ queryKey: ['recent-security-logs', 12], queryFn: () => fetchLogs({ limit: 12 }), refetchInterval: recentLogsRefetchInterval, staleTime: 20_000, retry: false, enabled: shellAccess.recentLogs });
   const { data: auditEntries } = useQuery({ queryKey: ['shell-audit'], queryFn: fetchAuditEntries, staleTime: 30_000, refetchInterval: auditEntriesRefetchInterval, retry: false, enabled: shellAccess.audit });
   const { data: users } = useQuery({ queryKey: ['shell-users'], queryFn: fetchUsers, staleTime: 60_000, retry: false, enabled: shellAccess.users });
-  const [healthFailures, setHealthFailures] = useState(0);
-  const [lastHeartbeatAt, setLastHeartbeatAt] = useState(Date.now());
+  const connection = useConsoleHealth();
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
-  const heartbeatRefetching = useRef(false);
-  const healthRefetchInterval = usePollingVisibility(healthFailures >= 5 ? false : healthFailures > 0 ? 10_000 : 15_000);
-  const healthQuery = useQuery({
-    queryKey: ['shell-health'],
-    queryFn: fetchHealth,
-    // Healthy consoles do not need 1s polling — keep light contact and back off on failures.
-    refetchInterval: healthRefetchInterval,
-    retry: false,
-  });
   const [notificationsOpen, setNotificationsOpen] = useState(false);
   const [notificationFilter, setNotificationFilter] = useState<NotificationFilter>('all');
   const [notificationPage, setNotificationPage] = useState(1);
-  const [searchOpen, setSearchOpen] = useState(false);
-  const [searchValue, setSearchValue] = useState('');
-  const [searchHighlight, setSearchHighlight] = useState(0);
   const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
   const [passkeyManagerOpen, setPasskeyManagerOpen] = useState(false);
   const notificationShellRef = useRef<HTMLDivElement | null>(null);
   const notificationTriggerRef = useRef<HTMLSpanElement | null>(null);
+  const workspaceRef = useRef<HTMLElement | null>(null);
   const mobileNavRef = useRef<HTMLElement | null>(null);
   const mobileNavTriggerRef = useRef<HTMLButtonElement | null>(null);
-  const searchBlurTimerRef = useRef<number | null>(null);
-  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
-  const shellClassName = [
-    sidebarCollapsed ? 'app-shell app-shell-collapsed' : 'app-shell',
-    mobileNavOpen ? 'app-mobile-nav-open' : '',
-  ].filter(Boolean).join(' ');
+  const [mobile, setMobile] = useState(() => window.matchMedia(drawerQuery).matches);
+  useEffect(() => {
+    const media = window.matchMedia(drawerQuery);
+    const update = () => {
+      setMobile(media.matches);
+      if (!media.matches) setMobileNavOpen(false);
+    };
+    media.addEventListener('change', update);
+    return () => media.removeEventListener('change', update);
+  }, []);
   const allowedNavGroups = useMemo(() => navigationForAccount(account), [account]);
   const allowedNavItems = useMemo(() => allowedNavGroups.flatMap((group) => group.items), [allowedNavGroups]);
 
@@ -267,7 +173,7 @@ export default function MainLayout() {
       return undefined;
     }
     const scheduler = createRealtimeInvalidationScheduler((queryKey) => {
-      void invalidateRealtimeQuery(queryClient, queryKey);
+      void queryClient.invalidateQueries({ queryKey });
     });
     const subscription = subscribeRealtimeEvents({
       onConnectionChange: setRealtimeConnected,
@@ -280,6 +186,11 @@ export default function MainLayout() {
       scheduler.close();
     };
   }, [queryClient, shellAccess.realtime]);
+
+  useLayoutEffect(() => {
+    // Reset only on a new page, not when the user changes an in-page filter.
+    if (workspaceRef.current) workspaceRef.current.scrollTop = 0;
+  }, [location.pathname]);
 
   useEffect(() => {
     setNotificationsOpen(false);
@@ -337,23 +248,16 @@ export default function MainLayout() {
     };
   }, [notificationsOpen]);
 
-  useEffect(() => () => {
-    if (searchBlurTimerRef.current != null) {
-      window.clearTimeout(searchBlurTimerRef.current);
-      searchBlurTimerRef.current = null;
-    }
-  }, []);
-
   useEffect(() => {
     if (!mobileNavOpen) {
       return undefined;
     }
     const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const nav = mobileNavRef.current;
-    const focusable = nav?.querySelectorAll<HTMLElement>(
-      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-    );
-    focusable?.[0]?.focus();
+    const focusTargets = () => Array.from(nav?.querySelectorAll<HTMLElement>(
+      'a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    ) ?? []).filter((element) => !element.closest('[hidden]'));
+    focusTargets()[0]?.focus();
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     const closeOnEscape = (event: KeyboardEvent) => {
@@ -362,10 +266,15 @@ export default function MainLayout() {
       }
     };
     const trapFocus = (event: KeyboardEvent) => {
-      if (event.key !== 'Tab' || !focusable || focusable.length === 0) return;
+      if (event.key !== 'Tab') return;
+      const focusable = focusTargets();
+      if (!focusable.length) return;
       const first = focusable[0];
       const last = focusable[focusable.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
+      if (!nav?.contains(document.activeElement)) {
+        event.preventDefault();
+        (event.shiftKey ? last : first).focus();
+      } else if (event.shiftKey && document.activeElement === first) {
         event.preventDefault();
         last.focus();
       } else if (!event.shiftKey && document.activeElement === last) {
@@ -384,39 +293,6 @@ export default function MainLayout() {
     };
   }, [mobileNavOpen]);
 
-  useEffect(() => {
-    if (healthQuery.isSuccess) {
-      setHealthFailures(0);
-      setLastHeartbeatAt(Date.now());
-    }
-    if (healthQuery.isError) {
-      setHealthFailures((value) => Math.min(5, value + 1));
-    }
-  }, [healthQuery.isError, healthQuery.isSuccess, healthQuery.dataUpdatedAt, healthQuery.errorUpdatedAt]);
-
-  const healthRefetch = healthQuery.refetch;
-  const pageVisible = usePageVisibility();
-  useEffect(() => {
-    if (!pageVisible) {
-      return undefined;
-    }
-    const timer = window.setInterval(() => {
-      if (healthFailures >= 5 || heartbeatRefetching.current) {
-        return;
-      }
-      // Stale heartbeat only after well beyond the healthy poll interval.
-      if (Date.now() - lastHeartbeatAt <= 20_000) {
-        return;
-      }
-      setHealthFailures((value) => Math.max(1, Math.min(5, value + 1)));
-      heartbeatRefetching.current = true;
-      void healthRefetch().finally(() => {
-        heartbeatRefetching.current = false;
-      });
-    }, 5_000);
-    return () => window.clearInterval(timer);
-  }, [healthFailures, healthRefetch, lastHeartbeatAt, pageVisible]);
-
   const currentKey = allowedNavItems.find((item) => (
     item.key === '/'
       ? location.pathname === '/'
@@ -424,8 +300,13 @@ export default function MainLayout() {
   ))?.key ?? '/';
   const currentNavItem = allowedNavItems.find((item) => item.key === currentKey);
   const currentNavGroup = allowedNavGroups.find((group) => group.items.some((item) => item.key === currentKey));
-  const connection = connectionState(healthFailures, healthQuery.data?.status, healthQuery.isFetching, lastHeartbeatAt);
-  const showGlobalAssistant = !location.pathname.startsWith('/ai');
+  const connectionLabel = connection.state === 'online' ? t('shell.connectionOnline')
+    : connection.state === 'offline' ? t('shell.connectionOffline')
+    : connection.attempt ? t('shell.connectionRetrying', { count: connection.attempt, total: HEALTH_RETRIES })
+    : t('shell.connectionReconnecting');
+  const connectionTitle = connection.state === 'online' ? t('shell.connectionReady')
+    : connection.state === 'offline' ? t('shell.connectionFailed') : connectionLabel;
+  const showGlobalAssistant = !location.pathname.startsWith('/ai') && allowedNavItems.some((item) => item.key === '/ai');
   const recentLogItems = useMemo(() => safeArray<LogEntry>(recentLogs?.items), [recentLogs?.items]);
   const auditItems = useMemo(() => safeArray<AuditEntry>(auditEntries), [auditEntries]);
   const userItems = useMemo(() => safeArray<User>(users), [users]);
@@ -467,15 +348,6 @@ export default function MainLayout() {
     },
     onError: (error) => toast.error(error instanceof Error ? error.message : t('shell.notificationUpdateFailed')),
   });
-  const searchResults = useMemo(
-    () => buildSearchResults(searchValue, recentLogItems, auditItems, userItems, t, allowedNavItems),
-    [allowedNavItems, auditItems, recentLogItems, searchValue, t, userItems],
-  );
-
-  function reconnectHealth() {
-    setHealthFailures(0);
-    void healthQuery.refetch();
-  }
 
   function markNotificationRead(id: string) {
     notificationMutation.mutate({ id, patch: { read: true } });
@@ -521,371 +393,199 @@ export default function MainLayout() {
     }
   }
 
-  const sidebarToggleLabel = mobileNavOpen
-    ? t('shell.closeSidebar')
-    : sidebarCollapsed
-      ? t('shell.expandSidebar')
-      : t('shell.collapseSidebar');
-
+  const compact = sidebarCollapsed && !mobile;
+  const sidebarToggleLabel = mobile
+    ? mobileNavOpen ? t('shell.closeSidebar') : t('shell.openSidebar')
+    : compact ? t('shell.expandSidebar') : t('shell.collapseSidebar');
+  const identity = account.username || account.subject || t('shell.admin');
   return (
-    <div className={shellClassName}>
-      <a className="skip-link" href="#main-content">
-        {t('common.skipToContent')}
-      </a>
+    <div className="console-shell" data-compact={compact} data-drawer={mobileNavOpen}>
+      <a className="skip-link" href="#main-content" inert={mobileNavOpen}>{t('common.skipToContent')}</a>
+      <header className="console-bar" inert={mobileNavOpen}>
+        <div className="console-brand">
+          <button
+            ref={mobileNavTriggerRef}
+            type="button"
+            className="console-tool"
+            aria-expanded={mobile ? mobileNavOpen : !compact}
+            aria-controls="cheesewaf-mobile-nav"
+            aria-label={sidebarToggleLabel}
+            title={sidebarToggleLabel}
+            onClick={() => mobile ? setMobileNavOpen(!mobileNavOpen) : setSidebarCollapsed(!sidebarCollapsed)}
+          >
+            <MenuIcon size={20} />
+          </button>
+          <Link to="/" aria-label={t('common.home')}><BrandLogo alt="" /><span>Cheese<strong>WAF</strong></span></Link>
+        </div>
+        <div className="console-context">
+          <span>{t(currentNavGroup?.labelKey ?? 'navGroup.posture')}</span>
+          <ChevronRight size={14} aria-hidden="true" />
+          <strong>{t(currentNavItem?.labelKey ?? 'nav.dashboard')}</strong>
+        </div>
+        <ConsoleSearch logs={recentLogItems} audits={auditItems} users={userItems} navigation={allowedNavItems} />
+        <div className="console-actions">
+          {showGlobalAssistant && <AIAssistantEntry />}
+          <Select value={theme} onValueChange={(value) => setTheme(value as ThemeName)}>
+            <SelectTrigger data-preference="theme" className="console-tool" hideIndicator aria-label={t('system.theme')} title={t('system.theme')}>
+              <SunMoon size={19} />
+            </SelectTrigger>
+            <SelectContent>
+              {themeOptions.map((option) => (
+                <SelectItem key={option.value} value={option.value}>{t(option.labelKey)}</SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+          <Select
+            value={language}
+            onValueChange={(value) => setLanguage(value as Language)}
+            onOpenChange={(open) => {
+              if (open) void ensureLanguage(language === 'zh-CN' ? 'en-US' : 'zh-CN');
+            }}
+          >
+            <SelectTrigger className="console-tool" hideIndicator aria-label={t('system.language')} title={t('system.language')}>
+              <Languages size={18} />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="zh-CN">中文</SelectItem>
+              <SelectItem value="en-US">English</SelectItem>
+            </SelectContent>
+          </Select>
+          {shellAccess.notifications && (
+            <div className="notification-shell" ref={notificationShellRef}>
+              <span className="notification-trigger" ref={notificationTriggerRef}>
+                <Button
+                  className={notificationsOpen ? 'console-tool notification-button notification-button-active' : 'console-tool notification-button'}
+                  size="icon"
+                  variant="ghost"
+                  aria-label={t('shell.notifications')}
+                  aria-expanded={notificationsOpen}
+                  aria-haspopup="dialog"
+                  aria-controls="cheesewaf-notification-panel"
+                  onClick={() => {
+                    setNotificationsOpen((open) => !open);
+                  }}
+                >
+                  <Bell size={18} />
+                </Button>
+                {unreadNotifications > 0 && <span className="notification-dot">{unreadNotifications > 9 ? '9+' : unreadNotifications}</span>}
+              </span>
+              {notificationsOpen && (
+                <NotificationPanel
+                  items={notificationItems}
+                  total={notificationQuery.data?.total ?? 0}
+                  filteredTotal={notificationQuery.data?.filtered_total ?? 0}
+                  unread={unreadNotifications}
+                  page={notificationPage}
+                  pageSize={notificationLimit}
+                  filter={notificationFilter}
+                  loading={notificationQuery.isLoading}
+                  error={notificationQuery.isError}
+                  busy={notificationMutation.isPending}
+                  markAllBusy={markAllReadMutation.isPending}
+                  clearBusy={clearNotificationsMutation.isPending}
+                  onRetry={() => void notificationQuery.refetch()}
+                  onPageChange={setNotificationPage}
+                  onFilterChange={(filter) => {
+                    setNotificationFilter(filter);
+                    setNotificationPage(1);
+                  }}
+                  onMarkAllRead={markAllNotificationsRead}
+                  onClearAll={clearAllNotifications}
+                  onClose={() => setNotificationsOpen(false)}
+                  onToggleRead={toggleNotificationRead}
+                  onTogglePin={toggleNotificationPin}
+                  onOpen={(item) => {
+                    if (!item.read) {
+                      markNotificationRead(item.id);
+                    }
+                    navigate(sanitizeInternalReturnPath(item.target || '/'));
+                    setNotificationsOpen(false);
+                  }}
+                />
+              )}
+            </div>
+          )}
+          <DropdownMenu>
+            <DropdownMenuTrigger asChild>
+              <button className="console-account" type="button" aria-label={identity}>
+                <span aria-hidden="true">{Array.from(identity)[0]?.toLocaleUpperCase()}</span>
+                <strong>{identity}</strong>
+                <ChevronDown size={14} aria-hidden="true" />
+              </button>
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuLabel>{identity}</DropdownMenuLabel>
+              <DropdownMenuSeparator />
+              {shellAccess.users && (
+                <DropdownMenuItem onClick={() => navigate('/users')}>
+                  <UserCog size={14} />{t('nav.users')}
+                </DropdownMenuItem>
+              )}
+              <DropdownMenuItem onClick={() => setPasskeyManagerOpen(true)}>
+                <Fingerprint size={14} />{t('passkeys.menu')}
+              </DropdownMenuItem>
+              <DropdownMenuItem onClick={() => void handleLogout()}>
+                <LogOut size={14} />{t('common.logout')}
+              </DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+      </header>
+
       <aside
         ref={mobileNavRef}
         id="cheesewaf-mobile-nav"
-        className="app-sidebar"
+        className="console-rail"
         role={mobileNavOpen ? 'dialog' : undefined}
-        aria-modal={mobileNavOpen ? true : undefined}
-        aria-label={mobileNavOpen ? t('common.primaryNav') : undefined}
+        aria-modal={mobileNavOpen || undefined}
+        aria-label={t('common.primaryNav')}
+        inert={mobile && !mobileNavOpen}
       >
-        <div className="brand-row">
-          <button className="brand-mark" type="button" aria-label={t('common.home')} onClick={() => navigate('/')}>
-            <BrandLogo />
-          </button>
-          <div className="brand-copy">
-            <strong>CheeseWAF</strong>
-            <span>{t('shell.status')}</span>
+        {mobile && (
+          <div className="console-drawer-title">
+            <span>CheeseWAF</span>
+            <button type="button" className="console-tool" aria-label={t('shell.closeSidebar')} onClick={() => setMobileNavOpen(false)}>
+              <X size={20} />
+            </button>
           </div>
-        </div>
-
-        <nav className="nav-list" aria-label={t('common.primaryNav')}>
-          {allowedNavGroups.map((group) => {
-            const collapsed = Boolean(collapsedGroups[group.labelKey]);
-            return (
-              <section key={group.labelKey} className="nav-group">
-                <button
-                  type="button"
-                  className="nav-group-heading"
-                  aria-controls={`nav-group-${group.labelKey.replace(/[^a-z0-9]+/gi, '-')}`}
-                  aria-expanded={sidebarCollapsed || !collapsed}
-                  onClick={() =>
-                    setCollapsedGroups((prev) => ({
-                      ...prev,
-                      [group.labelKey]: !prev[group.labelKey],
-                    }))
-                  }
-                >
-                  <span>{t(group.labelKey)}</span>
-                </button>
-                <div
-                  id={`nav-group-${group.labelKey.replace(/[^a-z0-9]+/gi, '-')}`}
-                  className={collapsed ? 'nav-group-items nav-group-collapsed' : 'nav-group-items'}
-                  aria-hidden={collapsed && !sidebarCollapsed ? true : undefined}
-                  inert={collapsed && !sidebarCollapsed ? true : undefined}
-                >
-                  {group.items.map((item) => {
-                    const Icon = item.icon;
-                    const active = currentKey === item.key;
-                    return (
-                      <Link
-                        key={item.key}
-                        to={item.key}
-                        className={active ? 'nav-item nav-item-active' : 'nav-item'}
-                        aria-current={active ? 'page' : undefined}
-                        onClick={() => setMobileNavOpen(false)}
-                        onMouseEnter={() => preloadRoute(item.key)}
-                        onFocus={() => preloadRoute(item.key)}
-                      >
-                        <Icon size={18} />
-                        <span>{t(item.labelKey)}</span>
-                      </Link>
-                    );
-                  })}
-                </div>
-              </section>
-            );
-          })}
-        </nav>
-
-        <div className="sidebar-footer">
-          <button className={`sidebar-status sidebar-status-${connection.state}`} type="button" onClick={reconnectHealth}>
-            <span className="status-dot" />
-            <div className="sidebar-status-copy">
-              <strong>{t(connection.titleKey)}</strong>
-              <span>{connectionDetail(connection.state, healthFailures, t)}</span>
-            </div>
+        )}
+        <ConsoleNavigation
+          groups={allowedNavGroups}
+          current={currentKey}
+          compact={compact}
+          onSelect={() => setMobileNavOpen(false)}
+        />
+        <footer className="console-foot">
+          <button
+            className="console-connection"
+            data-state={connection.state}
+            type="button"
+            aria-label={connectionLabel}
+            title={connectionTitle}
+            aria-busy={connection.state === 'reconnecting'}
+            aria-disabled={connection.state === 'reconnecting'}
+            onClick={connection.reconnect}
+          >
+            {connection.state === 'reconnecting' ? <LoaderCircle size={15} className="console-spin" /> : <i aria-hidden="true" />}
+            {!compact && <span>{connectionLabel}</span>}
+            {connection.state === 'offline' && !compact && <RotateCw size={14} />}
           </button>
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <button className="sidebar-version" type="button" onClick={() => navigate('/updates')}>
-                <span>CheeseWAF</span>
-                <strong>{versionLabel(version, t)}</strong>
-              </button>
-            </TooltipTrigger>
-            <TooltipContent>{versionTooltip(version, t)}</TooltipContent>
-          </Tooltip>
-        </div>
-      </aside>
-      <button
-        className="mobile-nav-backdrop"
-        type="button"
-        aria-label={t('common.close')}
-        aria-hidden={!mobileNavOpen}
-        tabIndex={mobileNavOpen ? 0 : -1}
-        onClick={() => setMobileNavOpen(false)}
-      />
-
-      <div className="app-main">
-        <header className="topbar">
-          <div className="topbar-left gap-2.5">
+          {shellAccess.version && !compact && (
             <Tooltip>
               <TooltipTrigger asChild>
-                <Button
-                  ref={mobileNavTriggerRef}
-                  className="icon-button"
-                  size="icon"
-                  variant="outline"
-                  aria-expanded={mobileNavOpen}
-                  aria-controls="cheesewaf-mobile-nav"
-                  aria-label={sidebarToggleLabel}
-                  onClick={() => {
-                    if (window.matchMedia('(max-width: 1024px)').matches) {
-                      setMobileNavOpen((open) => !open);
-                      return;
-                    }
-                    setSidebarCollapsed(!sidebarCollapsed);
-                  }}
-                >
-                  <MenuIcon size={18} />
-                </Button>
+                <Link className="console-version" to="/updates">{versionLabel(version, t)}</Link>
               </TooltipTrigger>
-              <TooltipContent>{sidebarToggleLabel}</TooltipContent>
+              <TooltipContent>{versionTooltip(version, t)}</TooltipContent>
             </Tooltip>
-            <button className="topbar-mobile-brand" type="button" aria-label={t('common.home')} onClick={() => navigate('/')}>
-              <BrandLogo />
-            </button>
-            <div className="topbar-context" aria-label={t('common.primaryNav')}>
-              <span>{t(currentNavGroup?.labelKey ?? 'navGroup.posture')}</span>
-              <strong>{t(currentNavItem?.labelKey ?? 'nav.dashboard')}</strong>
-            </div>
-            <div className="topbar-search relative">
-              <Search
-                size={16}
-                className="pointer-events-none absolute left-3 top-1/2 z-[1] -translate-y-1/2 text-muted-foreground"
-                aria-hidden
-              />
-              <Input
-                className="pl-9 pr-8"
-                placeholder={t('common.search')}
-                aria-label={t('common.search')}
-                role="combobox"
-                aria-autocomplete="list"
-                aria-controls={searchOpen ? 'cheesewaf-search-results' : undefined}
-                aria-expanded={searchOpen}
-                aria-activedescendant={searchOpen && searchResults[searchHighlight] ? `cheesewaf-search-option-${searchHighlight}` : undefined}
-                value={searchValue}
-                onChange={(event) => {
-                  const value = event.target.value;
-                  setSearchValue(value);
-                  setSearchHighlight(0);
-                  setSearchOpen(Boolean(String(value).trim()));
-                }}
-                onFocus={() => {
-                  if (searchBlurTimerRef.current != null) {
-                    window.clearTimeout(searchBlurTimerRef.current);
-                    searchBlurTimerRef.current = null;
-                  }
-                  setSearchOpen(Boolean(searchValue.trim()));
-                }}
-                onBlur={() => {
-                  if (searchBlurTimerRef.current != null) {
-                    window.clearTimeout(searchBlurTimerRef.current);
-                  }
-                  searchBlurTimerRef.current = window.setTimeout(() => {
-                    searchBlurTimerRef.current = null;
-                    setSearchOpen(false);
-                  }, 120);
-                }}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter') {
-                    const target = searchResults[searchHighlight] ?? searchResults[0];
-                    if (target) {
-                      event.preventDefault();
-                      navigate(target.to);
-                      setSearchOpen(false);
-                      setSearchValue('');
-                    }
-                    return;
-                  }
-                  if (!searchOpen || searchResults.length === 0) {
-                    return;
-                  }
-                  if (event.key === 'ArrowDown') {
-                    event.preventDefault();
-                    setSearchHighlight((current) => (current + 1) % searchResults.length);
-                  } else if (event.key === 'ArrowUp') {
-                    event.preventDefault();
-                    setSearchHighlight((current) => (current - 1 + searchResults.length) % searchResults.length);
-                  }
-                }}
-              />
-              {searchValue ? (
-                <button
-                  type="button"
-                  className="absolute right-2 top-1/2 z-[1] inline-flex size-5 -translate-y-1/2 items-center justify-center rounded-sm text-muted-foreground hover:text-foreground"
-                  aria-label={t('common.reset')}
-                  onMouseDown={(event) => event.preventDefault()}
-                  onClick={() => {
-                    setSearchValue('');
-                    setSearchHighlight(0);
-                    setSearchOpen(false);
-                  }}
-                >
-                  <X size={14} />
-                </button>
-              ) : null}
-            </div>
-            {searchOpen && (
-              <div className="topbar-search-panel" role="listbox" id="cheesewaf-search-results">
-                {searchResults.length === 0 ? (
-                  <div className="topbar-search-empty">{t('shell.searchEmpty')}</div>
-                ) : searchResults.map((item, index) => (
-                  <button
-                    key={item.key}
-                    type="button"
-                    role="option"
-                    id={`cheesewaf-search-option-${index}`}
-                    aria-selected={index === searchHighlight}
-                    className={index === searchHighlight ? 'topbar-search-result topbar-search-result-active' : 'topbar-search-result'}
-                    onMouseDown={(event) => event.preventDefault()}
-                    onMouseEnter={() => setSearchHighlight(index)}
-                    onClick={() => {
-                      navigate(item.to);
-                      setSearchOpen(false);
-                      setSearchValue('');
-                    }}
-                  >
-                    <span>{item.type}</span>
-                    <strong>{item.title}</strong>
-                    <em>{item.subtitle}</em>
-                  </button>
-                ))}
-              </div>
-            )}
-          </div>
-
-          <div className="topbar-right">
-            <div className="topbar-actions">
-              <div className="notification-shell" ref={notificationShellRef}>
-                <span className="notification-trigger" ref={notificationTriggerRef}>
-                  <Button
-                    className={notificationsOpen ? 'icon-button notification-button notification-button-active' : 'icon-button notification-button'}
-                    size="icon"
-                    variant="outline"
-                    aria-label={t('shell.notifications')}
-                    aria-expanded={notificationsOpen}
-                    aria-haspopup="dialog"
-                    aria-controls="cheesewaf-notification-panel"
-                    onClick={() => {
-                      setSearchOpen(false);
-                      setNotificationsOpen((open) => !open);
-                    }}
-                  >
-                    <Bell size={18} />
-                  </Button>
-                  {unreadNotifications > 0 && <span className="notification-dot">{unreadNotifications > 9 ? '9+' : unreadNotifications}</span>}
-                </span>
-                {notificationsOpen && (
-                  <NotificationPanel
-                    items={notificationItems}
-                    total={notificationQuery.data?.total ?? 0}
-                    filteredTotal={notificationQuery.data?.filtered_total ?? 0}
-                    unread={unreadNotifications}
-                    page={notificationPage}
-                    pageSize={notificationLimit}
-                    filter={notificationFilter}
-                    loading={notificationQuery.isLoading}
-                    error={notificationQuery.isError}
-                    busy={notificationMutation.isPending}
-                    markAllBusy={markAllReadMutation.isPending}
-                    clearBusy={clearNotificationsMutation.isPending}
-                    onRetry={() => void notificationQuery.refetch()}
-                    onPageChange={setNotificationPage}
-                    onFilterChange={(filter) => {
-                      setNotificationFilter(filter);
-                      setNotificationPage(1);
-                    }}
-                    onMarkAllRead={markAllNotificationsRead}
-                    onClearAll={clearAllNotifications}
-                    onClose={() => setNotificationsOpen(false)}
-                    onToggleRead={toggleNotificationRead}
-                    onTogglePin={toggleNotificationPin}
-                    onOpen={(item) => {
-                      if (!item.read) {
-                        markNotificationRead(item.id);
-                      }
-                      navigate(sanitizeInternalReturnPath(item.target || '/'));
-                      setNotificationsOpen(false);
-                    }}
-                  />
-                )}
-              </div>
-              <Select value={theme} onValueChange={(value) => setTheme(value as ThemeName)}>
-                <SelectTrigger className="topbar-select" aria-label={t('system.theme')}>
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <SunMoon size={15} className="shrink-0" />
-                    <SelectValue />
-                  </span>
-                </SelectTrigger>
-                <SelectContent>
-                  {themeOptions.map((option) => (
-                    <SelectItem key={option.value} value={option.value}>
-                      {t(option.labelKey)}
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
-              <Select
-                value={language}
-                onValueChange={(value) => setLanguage(value as Language)}
-                onOpenChange={(open) => {
-                  if (open) void ensureLanguage(language === 'zh-CN' ? 'en-US' : 'zh-CN');
-                }}
-              >
-                <SelectTrigger className="language-select" aria-label={t('system.language')}>
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <Languages size={15} className="shrink-0" />
-                    <SelectValue />
-                  </span>
-                </SelectTrigger>
-                <SelectContent>
-                  <SelectItem value="zh-CN">中文</SelectItem>
-                  <SelectItem value="en-US">English</SelectItem>
-                </SelectContent>
-              </Select>
-            </div>
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <button className="account-button" type="button">
-                  <UserRound size={16} />
-                  <span>{account.username}</span>
-                </button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                <DropdownMenuItem onClick={() => navigate('/users')}>
-                  <UserCog size={14} />
-                  {t('shell.admin')}
-                </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => setPasskeyManagerOpen(true)}>
-                  <Fingerprint size={14} />
-                  {t('passkeys.menu')}
-                </DropdownMenuItem>
-                <DropdownMenuItem onClick={() => void handleLogout()}>
-                  <LogOut size={14} />
-                  {t('common.logout')}
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </div>
-        </header>
-
-        <main id="main-content" className="workspace" tabIndex={-1}>
-          <Outlet />
-        </main>
-        {showGlobalAssistant && <AIAssistantEntry />}
-      </div>
+          )}
+        </footer>
+      </aside>
+      {mobileNavOpen && (
+        <button className="console-backdrop" type="button" aria-label={t('common.close')} tabIndex={-1} onClick={() => setMobileNavOpen(false)} />
+      )}
+      <main ref={workspaceRef} id="main-content" className="console-body themed-scroll" tabIndex={-1} inert={mobileNavOpen}>
+        <Outlet />
+      </main>
 
       <Dialog open={clearConfirmOpen} onOpenChange={setClearConfirmOpen}>
         <DialogContent>
@@ -1116,72 +816,6 @@ export function withStableNotificationKeys(items: readonly Notification[]): Keye
   });
 }
 
-type SearchResult = {
-  key: string;
-  type: string;
-  title: string;
-  subtitle: string;
-  to: string;
-};
-
-export function buildSearchResults(query: string, logs: LogEntry[], audits: AuditEntry[], users: User[], t: Translator, navigation: readonly NavItem[] = allNavItems): SearchResult[] {
-  const needle = query.trim().toLowerCase();
-  if (!needle) {
-    return [];
-  }
-  const results: SearchResult[] = [];
-  for (const item of navigation) {
-    const label = t(item.labelKey);
-    if (matchesSearch(needle, label, item.key)) {
-      results.push({ key: `nav:${item.key}`, type: t('shell.searchSection'), title: label, subtitle: item.key, to: item.key });
-    }
-  }
-  for (const log of logs) {
-    const ref = log.trace_id || log.id;
-    if (ref && matchesSearch(needle, ref, log.client_ip, log.uri, log.category, log.action)) {
-      results.push({
-        key: `log:${log.id || ref}`,
-        type: t('shell.searchEvent'),
-        title: ref,
-        subtitle: `${log.client_ip || '-'} · ${displayAction(log.action, t)} · ${log.uri || '/'}`,
-        to: `/logs/${encodeURIComponent(ref)}`,
-      });
-    }
-  }
-  for (const user of users) {
-    if (matchesSearch(needle, user.username, user.role)) {
-      results.push({
-        key: `user:${user.id || user.username}`,
-        type: t('shell.searchUser'),
-        title: user.username,
-        subtitle: user.role,
-        to: '/users',
-      });
-    }
-  }
-  for (const audit of audits.slice(-40).reverse()) {
-    if (matchesSearch(needle, audit.user, audit.path, audit.method, String(audit.status))) {
-      results.push({
-        key: `audit:${audit.timestamp}:${audit.user}:${audit.method}:${audit.path}:${audit.status}:${audit.remote_ip}:${audit.latency_ms}`,
-        type: t('shell.searchAudit'),
-        title: audit.user || audit.path,
-        subtitle: `${audit.method} ${audit.path} · ${audit.status}`,
-        to: '/users',
-      });
-    }
-  }
-  const occurrences = new globalThis.Map<string, number>();
-  return results.slice(0, 8).map((result) => {
-    const occurrence = occurrences.get(result.key) ?? 0;
-    occurrences.set(result.key, occurrence + 1);
-    return occurrence === 0 ? result : { ...result, key: `${result.key}:duplicate:${occurrence}` };
-  });
-}
-
-function matchesSearch(needle: string, ...values: Array<string | undefined>) {
-  return values.some((value) => String(value ?? '').toLowerCase().includes(needle));
-}
-
 function safeArray<T>(value: unknown): T[] {
   return Array.isArray(value) ? value as T[] : [];
 }
@@ -1202,29 +836,6 @@ function formatRelativeTime(value: string, locale?: string) {
     return `${Math.round(seconds / 3600)}h`;
   }
   return date.toLocaleString(locale);
-}
-
-function connectionState(failures: number, status: string | undefined, fetching: boolean, lastHeartbeatAt: number) {
-  if (failures >= 5) {
-    return { state: 'offline', titleKey: 'shell.connectionOffline' };
-  }
-  if (failures > 0 || (fetching && Date.now() - lastHeartbeatAt > 3_000)) {
-    return { state: 'reconnecting', titleKey: 'shell.connectionReconnecting' };
-  }
-  if (status === 'ok') {
-    return { state: 'online', titleKey: 'shell.connectionOnline' };
-  }
-  return { state: 'reconnecting', titleKey: 'shell.connectionReconnecting' };
-}
-
-function connectionDetail(state: string, failures: number, t: Translator) {
-  if (state === 'offline') {
-    return t('shell.connectionFailed');
-  }
-  if (state === 'reconnecting') {
-    return t('shell.connectionRetrying', { count: Math.max(1, failures), total: 5 });
-  }
-  return t('shell.connectionReady');
 }
 
 function channelLabel(channel: string | undefined, t: Translator) {

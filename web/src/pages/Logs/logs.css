@@ -1,0 +1,307 @@
+.logs-page {
+  container: log-browser / inline-size;
+  color: var(--text);
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.log-heading,
+.log-footer,
+.log-update,
+.log-pager,
+.log-constraints,
+.log-scopes,
+.log-scopes button,
+.log-constraints button,
+.log-row .log-type,
+.log-row .log-path,
+.log-row .log-action {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.log-heading {
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.log-heading h1 {
+  margin: 0;
+  font-size: 26px;
+  font-weight: 600;
+  letter-spacing: -.025em;
+  line-height: 1.3;
+}
+
+.log-scopes {
+  gap: 2px;
+  padding: 3px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 11px;
+  background: var(--surface);
+}
+
+.log-scopes button,
+.log-constraints button {
+  min-width: 0;
+  justify-content: center;
+  border: none;
+  font: inherit;
+  cursor: pointer;
+}
+
+.log-scopes button {
+  min-height: 33px;
+  padding: 0 14px;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.log-scopes button:hover,
+.log-reset:hover:not(:disabled) {
+  background: var(--surface-soft);
+  color: var(--text);
+}
+
+.log-scopes button[aria-pressed="true"],
+.log-constraints button {
+  background: var(--accent-soft);
+  color: var(--accent-strong);
+  font-weight: 600;
+}
+
+.log-sheet {
+  --gutter: clamp(16px, 2cqi, 24px);
+  overflow: clip;
+  background: var(--surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 14px;
+}
+
+.log-controls {
+  display: grid;
+  gap: 12px;
+  padding: 16px var(--gutter);
+}
+
+.log-filters {
+  display: flex;
+  gap: 10px;
+}
+
+.log-search {
+  flex: 1;
+  position: relative;
+  min-width: 0;
+}
+
+.log-search > svg {
+  position: absolute;
+  inset-inline-start: 12px;
+  inset-block-start: 50%;
+  transform: translateY(-50%);
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+.log-search input,
+.log-filters .log-select {
+  min-width: 0;
+  height: 38px;
+  box-shadow: none;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.log-search input { padding-inline-start: 36px; }
+.log-search input::placeholder { color: var(--text-muted); }
+.log-filters .log-reset:disabled { opacity: .6; }
+.log-filters .log-select { width: clamp(142px, 18cqi, 205px); }
+.log-filters .log-select[data-filtered="true"] {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  color: var(--accent-strong);
+}
+
+.log-filters .log-reset {
+  padding-inline: 9px;
+  height: 38px;
+  border-radius: 8px;
+  font-size: 13px;
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.log-constraints { flex-wrap: wrap; }
+.log-constraints button {
+  max-width: 100%;
+  border-radius: 7px;
+  padding: 7px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+
+.log-constraints button:hover { text-decoration: underline; }
+.log-constraints button span { text-wrap: balance; }
+.log-constraints svg, .log-row svg { flex-shrink: 0; }
+.log-hint { margin: 0; color: var(--text-muted); }
+
+/* Shared tracks keep labels and rows aligned; no fixed-width table or
+   separate mobile rendering. Each result is one native keyboard link. */
+.log-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr) minmax(0, 1.7fr) minmax(88px, .65fr) 85px 16px;
+  align-items: center;
+  column-gap: clamp(10px, 1.6cqi, 24px);
+  row-gap: 4px;
+  padding-inline: var(--gutter);
+}
+
+.log-labels {
+  grid-template-areas: "type ip path action time .";
+  min-height: 38px;
+  background: color-mix(in srgb, var(--surface) 45%, var(--app-bg));
+  border-block: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.log-list { list-style: none; margin: 0; padding: 0; }
+.log-list > li + li { border-top: 1px solid var(--border-subtle); }
+
+.log-row {
+  grid-template-areas:
+    "type  ip  path    action time arrow"
+    "trace geo context action date arrow";
+  padding-block: 12px;
+  line-height: 18px;
+  color: var(--text);
+  text-decoration: none;
+}
+
+a.log-row:hover, a.log-row:focus-visible {
+  background: color-mix(in srgb, var(--accent) 5%, var(--surface));
+  color: var(--text);
+  text-decoration: none;
+}
+
+a.log-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.log-row > *, .log-type span, .log-path code, .log-select > span:first-child {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.log-type { grid-area: type; }
+.log-row .log-type { font-size: 14px; font-weight: 550; }
+.log-row .log-type svg { color: var(--text-muted); }
+.log-trace { grid-area: trace; padding-inline-start: 24px; }
+.log-ip { grid-area: ip; }
+.log-geo { grid-area: geo; }
+.log-path { grid-area: path; }
+.log-path span { flex: 0 0 auto; font-size: 11px; font-weight: 650; color: var(--accent-strong); }
+.log-context { grid-area: context; }
+.log-time { grid-area: time; }
+.log-date { grid-area: date; }
+.log-action { grid-area: action; }
+.log-chevron { grid-area: arrow; color: var(--text-muted); }
+a.log-row:hover .log-chevron, a.log-row:hover .log-type { color: var(--accent-strong); }
+.log-row code { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+.log-path code { color: var(--text); }
+.log-geo, .log-date, .log-context, .log-trace { color: var(--text-muted); font-size: 12px; }
+
+.log-outcome {
+  --tone: var(--accent-strong);
+  justify-self: start;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--tone) 9%, var(--surface));
+  color: var(--tone);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.log-outcome[data-action="block"] { --tone: var(--accent-danger); }
+.log-outcome[data-action="challenge"] { --tone: var(--accent-warning); }
+.log-outcome:is([data-action="pass"], [data-action="redirect"], [data-action="cache_hit"]) { --tone: var(--accent-success); }
+
+.log-footer {
+  min-height: 58px;
+  padding: 10px var(--gutter);
+  border-top: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+  gap: 18px;
+}
+
+.log-count { color: var(--text); }
+.log-update { font-size: 12px; gap: 4px; }
+.log-update button, .log-pager button { width: 32px; height: 32px; color: var(--text); }
+.log-pager { margin-inline-start: auto; gap: 14px; }
+.log-update [aria-busy="true"] svg { animation: log-rotate .8s linear infinite; }
+.log-skeleton {
+  height: 42px;
+  margin: 12px var(--gutter);
+  border-radius: 8px;
+  background: var(--surface-soft);
+}
+@keyframes log-rotate { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .log-update [aria-busy="true"] svg { animation: none; }
+}
+
+@container log-browser (max-width: 815px) {
+  .log-filters .log-select { width: 145px; }
+  .log-filters .log-reset { width: 38px; }
+  .log-reset span { display: none; }
+  .log-columns { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.2fr) 84px 74px; }
+  .log-row { grid-template-areas: "type ip path action time" "trace geo context action date"; }
+  .log-labels { grid-template-areas: "type ip path action time"; }
+  .log-chevron { display: none; }
+}
+
+@container log-browser (max-width: 660px) {
+  .log-heading { flex-direction: column; align-items: stretch; gap: 14px; }
+  .log-heading h1 { font-size: 23px; }
+  .log-scopes button { flex: 1 1 auto; font-size: 13px; padding-inline: 4px; min-height: 36px; white-space: nowrap; }
+  .log-sheet { --gutter: 14px; }
+  .log-filters { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr) auto; gap: 8px; }
+  .log-filters[data-kind="access"] { grid-template-columns: minmax(0, 1fr) auto; }
+  .log-filters .log-select { width: 100%; padding-inline: 9px; }
+  .log-search { grid-column: 1 / -1; }
+  .log-search input { font-size: 16px; }
+  .log-controls { padding-block: 14px; }
+  .log-body { border-top: 1px solid var(--border-subtle); }
+  .log-labels, .log-trace, .log-geo, .log-date, .log-context { display: none; }
+  .log-row {
+    grid-template-columns: minmax(0, 1.4fr) minmax(80px, .8fr) minmax(60px, .75fr) 16px;
+    grid-template-areas: "type action time arrow" "ip path path arrow";
+    row-gap: 3px;
+    padding-block: 10px;
+  }
+  .log-row .log-type { font-size: 13px; gap: 6px; }
+  .log-row .log-action { font-size: 11px; line-height: 16px; padding: 2px 6px; }
+  .log-ip, .log-time, .log-row .log-path { font-size: 12px; color: var(--text-muted); }
+  .log-time { justify-self: end; }
+  .log-chevron { display: block; }
+  .log-footer { font-size: 12px; gap: 6px; }
+  .log-pager { gap: 8px; }
+  .log-update span { display: none; }
+}
+
+@container log-browser (max-width: 400px) {
+  .log-scopes button svg, .log-chevron { display: none; }
+  .log-filters .log-select { padding-inline: 7px; font-size: 12px; }
+  .log-row {
+    grid-template-columns: minmax(0, 1.25fr) minmax(76px, .75fr) minmax(56px, .7fr);
+    grid-template-areas: "type action time" "ip path path";
+    column-gap: 7px;
+  }
+}
