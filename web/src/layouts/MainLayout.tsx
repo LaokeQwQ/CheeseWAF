@@ -41,7 +41,7 @@ import BrandLogo from '../components/BrandLogo';
 import PasskeyManager from '../components/PasskeyManager';
 import { useAppStore, type Language } from '../stores';
 import { themeOptions, type ThemeName } from '../themes/tokens';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { usePollingVisibility } from '../hooks/usePollingVisibility';
 import { HEALTH_RETRIES, useConsoleHealth } from './useConsoleHealth';
 import type { AuditEntry, LogEntry, Notification, NotificationFilter, User } from '../types/api';
@@ -86,6 +86,14 @@ export function realtimeQueryKeys(messageType: string): ReadonlyArray<readonly u
     default:
       return [];
   }
+}
+
+export function invalidateRealtimeQuery(client: QueryClient, queryKey: readonly unknown[]) {
+	// Realtime frames mark dashboard windows stale without starting a fetch storm.
+	if (queryKey[0] === 'dashboard-period-logs' || queryKey[0] === 'dashboard-live-logs' || queryKey[0] === 'monitor-summary') {
+		return client.invalidateQueries({ queryKey, type: 'inactive', refetchType: 'none' });
+	}
+	return client.invalidateQueries({ queryKey });
 }
 
 export function createRealtimeInvalidationScheduler(
