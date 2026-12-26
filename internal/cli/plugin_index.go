@@ -57,7 +57,9 @@ func startPluginIndex(ctx context.Context, cfg *config.Config, dataDir, hostVers
 		if snapshot == nil {
 			return
 		}
-		if err := runtime.registry.ReplacePacks(notifierPackFactories(snapshot, hostVersion)); err != nil {
+		if err := replaceNotifierPackSnapshot(runtime.registry, snapshot, hostVersion); err != nil {
+			// Keep the last known-good registry intact. A duplicate type makes
+			// the whole snapshot ambiguous, so never publish a partial table.
 			log.Printf("plugin index %q: %v", snapshot.Dir, err)
 		}
 		for _, entry := range snapshot.Problems() {
@@ -70,9 +72,23 @@ func startPluginIndex(ctx context.Context, cfg *config.Config, dataDir, hostVers
 		}
 	}
 	runtime.watcher = index.NewWatcher(dir, hostVersion, interval, load)
-	runtime.watcher.Start(ctx)
+	// Publish the constructor snapshot before starting the asynchronous watch
+	// loop. Starting first lets a fast callback race this load and publish an
+	// older snapshot after a newer one, leaving stale packs registered until a
+	// later filesystem event.
 	load(runtime.watcher.Snapshot())
+	runtime.watcher.Start(ctx)
 	return runtime
+}
+
+// replaceNotifierPackSnapshot publishes a complete valid snapshot only. A
+// builder error leaves the registry's previous pack table untouched.
+func replaceNotifierPackSnapshot(registry *monitornotify.Registry, snapshot *index.Snapshot, hostVersion string) error {
+	factories, err := notifierPackFactories(snapshot, hostVersion)
+	if err != nil {
+		return err
+	}
+	return registry.ReplacePacks(factories)
 }
 
 // validateConfiguredNotifierTypes fails startup when a configured notifier
@@ -113,11 +129,13 @@ func (r *pluginIndexRuntime) Close() {
 
 // notifierPackFactories turns every loadable notifier pack in the snapshot into
 // a registry factory. Binary and CRP packages are ignored here: they are
-// activated through the CRP runtime, not through the notifier registry.
-func notifierPackFactories(snapshot *index.Snapshot, hostVersion string) map[string]monitornotify.PackFactory {
+// activated through the CRP runtime, not through the notifier registry. A
+// duplicate normalized type invalidates the entire snapshot so file ordering
+// cannot silently choose which provider configuration means.
+func notifierPackFactories(snapshot *index.Snapshot, hostVersion string) (map[string]monitornotify.PackFactory, error) {
 	factories := make(map[string]monitornotify.PackFactory)
 	if snapshot == nil {
-		return factories
+		return factories, nil
 	}
 	for _, entry := range snapshot.Entries {
 		if len(entry.Raw) == 0 {
@@ -140,7 +158,11 @@ func notifierPackFactories(snapshot *index.Snapshot, hostVersion string) map[str
 			continue
 		}
 		loaded := pack
-		factories[pack.Type] = func(cfg config.NotifierConfig) (monitornotify.Notifier, error) {
+		normalizedType := strings.ToLower(strings.TrimSpace(pack.Type))
+		if _, duplicate := factories[normalizedType]; duplicate {
+			return nil, fmt.Errorf("plugin index %q: duplicate notifier pack type %q", snapshot.Dir, normalizedType)
+		}
+		factories[normalizedType] = func(cfg config.NotifierConfig) (monitornotify.Notifier, error) {
 			deliverer, err := loaded.New(cfg, nil)
 			if err != nil {
 				return nil, fmt.Errorf("notifier pack %q: %w", loaded.ProviderID, err)
@@ -148,5 +170,5 @@ func notifierPackFactories(snapshot *index.Snapshot, hostVersion string) map[str
 			return deliverer, nil
 		}
 	}
-	return factories
+	return factories, nil
 }

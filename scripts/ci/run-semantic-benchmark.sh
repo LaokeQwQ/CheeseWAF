@@ -146,12 +146,14 @@ with open(raw_path, encoding="utf-8") as stream:
 for match in pattern.finditer("".join(raw_output)):
     name, cpu_suffix, ns, bytes_per_op, allocs_per_op = match.groups()
     cpu = int(cpu_suffix) if cpu_suffix is not None else 1
+    if bytes_per_op is None or allocs_per_op is None:
+        raise SystemExit(f"{name} cpu={cpu}: incomplete -benchmem sample; need B/op and allocs/op")
     runs[name].append({
-                "cpu": cpu,
-                "ns_per_op": float(ns),
-                "bytes_per_op": float(bytes_per_op) if bytes_per_op is not None else None,
-                "allocs_per_op": float(allocs_per_op) if allocs_per_op is not None else None,
-            })
+        "cpu": cpu,
+        "ns_per_op": float(ns),
+        "bytes_per_op": float(bytes_per_op),
+        "allocs_per_op": float(allocs_per_op),
+    })
 
 expected_per_mode = int(bench_count) * len(requested_cpus)
 expected_cpu_counts = Counter(requested_cpus * int(bench_count))
@@ -175,34 +177,24 @@ def percentile(values, fraction):
     index = max(0, min(len(ordered) - 1, math.ceil(fraction * len(ordered)) - 1))
     return ordered[index]
 
-def summarize(samples):
-    if not samples:
-        raise SystemExit("semantic benchmark output did not contain the expected sub-benchmarks")
-    summary = {"samples": samples}
-    for key, output_key in (("ns_per_op", "ns_per_op"), ("bytes_per_op", "bytes_per_op"), ("allocs_per_op", "allocs_per_op")):
-        values = [item[key] for item in samples if item[key] is not None]
-        if not values:
-            continue
-        summary["median_" + output_key] = statistics.median(values)
-        summary["p95_" + output_key] = percentile(values, 0.95)
-        summary["min_" + output_key] = min(values)
-        summary["max_" + output_key] = max(values)
-    summary["by_cpu"] = {
-        str(cpu): summarize_cpu([item for item in samples if item["cpu"] == cpu])
-        for cpu in sorted({item["cpu"] for item in samples})
-    }
-    return summary
-
-def summarize_cpu(samples):
+def sample_stats(samples):
     summary = {"sample_count": len(samples)}
     for key in ("ns_per_op", "bytes_per_op", "allocs_per_op"):
-        values = [item[key] for item in samples if item[key] is not None]
-        if not values:
-            continue
+        values = [item[key] for item in samples]
         summary["median_" + key] = statistics.median(values)
         summary["p95_" + key] = percentile(values, 0.95)
         summary["min_" + key] = min(values)
         summary["max_" + key] = max(values)
+    return summary
+
+def summarize(samples):
+    # Preserve the v1 mode-wide fields, but use only like-for-like CPU
+    # groups for comparisons. Parallel ns/op measures amortized throughput.
+    summary = {"samples": samples, **sample_stats(samples)}
+    summary["by_cpu"] = {
+        str(cpu): sample_stats([item for item in samples if item["cpu"] == cpu])
+        for cpu in sorted({item["cpu"] for item in samples})
+    }
     return summary
 
 def metadata_value(*names):
@@ -233,6 +225,12 @@ report = {
         "count": int(bench_count),
         "cpu": bench_cpu,
         "requested_cpus": requested_cpus,
+    },
+    "statistics": {
+        "compare_by": "runs.<mode>.by_cpu.<GOMAXPROCS>",
+        "mode_summary_scope": "mixed_gomaxprocs" if len(expected_cpu_counts) > 1 else "single_gomaxprocs",
+        "p95": "Nearest rank across repeated benchmark averages, not per-request latency.",
+        "parallel_ns_per_op": "Wall time divided by total operations across workers.",
     },
     "environment": {
         "go": go_version,

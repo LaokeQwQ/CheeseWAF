@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -98,6 +98,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
 });
 
 describe('DashboardPage', () => {
@@ -107,10 +108,86 @@ describe('DashboardPage', () => {
     await waitFor(() => expect(apiMocks.fetchLogs).toHaveBeenCalled());
     await waitFor(() => expect(apiMocks.fetchSites).toHaveBeenCalled());
     expect(await screen.findByText('dashboard.title')).toBeTruthy();
-    // 2 blocked in period logs fixture
-    expect(screen.getAllByText('2').length).toBeGreaterThan(0);
-    expect(screen.getByText('dashboard.totalBlocked')).toBeTruthy();
+    const blocks = screen.getByText('dashboard.totalBlocked').closest('article');
+    await waitFor(() => expect(blocks?.querySelector('strong')?.textContent).toBe('2'));
+    expect(blocks?.querySelector('em')?.textContent).toBe('50%');
     expect(screen.getByText('dashboard.sites')).toBeTruthy();
+  });
+
+  it('distinguishes window totals from the latest page without fetching extra log pages', async () => {
+    apiMocks.fetchLogs.mockImplementation(async ({ limit }) => ({
+      items: [log({ action: 'block' }), log({})],
+      total: limit === 180 ? 600 : 8000,
+    }));
+    renderPage();
+    const requests = screen.getByText('dashboard.totalRequests').closest('article');
+    await waitFor(() => expect(requests?.querySelector('strong')?.textContent).toBe((8000).toLocaleString()));
+
+    await waitFor(() => expect(screen.getAllByText('dashboard.sampleBlocked')).toHaveLength(2));
+    const sample = screen.getAllByText('dashboard.sampleBlocked');
+    const blocks = sample[0].closest('article');
+    expect(blocks?.querySelector('strong')?.textContent).toBe('1');
+    expect(blocks?.querySelector('em')?.textContent).toContain('dashboard.sampleSize');
+    expect(screen.getByText('dashboard.responseSpeed').closest('article')?.textContent).toContain('dashboard.sampleSize');
+    expect(screen.getByText('dashboard.liveRequests').parentElement?.querySelector('strong')?.textContent).toBe('600');
+    expect(sample[1].parentElement?.querySelector('strong')?.textContent).toBe('1');
+    expect(screen.getByText('dashboard.liveRate').parentElement?.querySelector('strong')?.textContent).toBe('10/s');
+    expect(apiMocks.fetchLogs).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not invent totals or a request rate from an inconsistent log page', async () => {
+    apiMocks.fetchLogs.mockResolvedValue({ items: [log({})], total: 0 });
+    renderPage();
+    await screen.findByText('dashboard.noSampleSecurityEvents');
+    for (const metric of ['totalRequests', 'liveRequests', 'liveRate']) {
+      expect(screen.getByText('dashboard.' + metric).parentElement?.querySelector('strong')?.textContent).toBe('—');
+    }
+  });
+
+  it('distinguishes a complete empty window from unavailable data', async () => {
+    apiMocks.fetchLogs.mockResolvedValue({ items: [], total: 0 });
+    renderPage();
+    const requests = screen.getByText('dashboard.totalRequests').closest('article');
+    await waitFor(() => expect(requests?.querySelector('strong')?.textContent).toBe('0'));
+    expect(screen.getByText('dashboard.totalBlocked').closest('article')?.querySelector('strong')?.textContent).toBe('0');
+    expect(screen.queryByText('dashboard.sampleBlocked')).toBeNull();
+    expect(screen.getByText('dashboard.responseSpeed').closest('article')?.querySelector('strong')?.textContent).toBe('—');
+  });
+
+  it('ignores realtime invalidations while paused, allows manual refresh, then resumes', async () => {
+    const client = renderPage();
+    await screen.findByText('50%', { selector: '.metric-card em' });
+    fireEvent.click(screen.getByRole('button', { name: 'dashboard.pauseAutoRefresh' }));
+    vi.clearAllMocks();
+    await act(async () => { await client.invalidateQueries(); });
+    expect(apiMocks.fetchLogs).not.toHaveBeenCalled();
+    expect(apiMocks.fetchMonitorSummary).not.toHaveBeenCalled();
+    expect(apiMocks.fetchSites).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getAllByRole('button', { name: 'dashboard.manualRefresh' })[0]);
+    await waitFor(() => expect(apiMocks.fetchLogs).toHaveBeenCalledTimes(2));
+    expect(apiMocks.fetchMonitorSummary).toHaveBeenCalledTimes(1);
+    expect(apiMocks.fetchSites).toHaveBeenCalledTimes(1);
+    await act(async () => { await client.invalidateQueries(); });
+    expect(apiMocks.fetchLogs).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByRole('button', { name: 'dashboard.resumeAutoRefresh' }));
+    await waitFor(() => expect(apiMocks.fetchLogs).toHaveBeenCalledTimes(4));
+  });
+
+  it('defers realtime refreshes in hidden tabs until they become visible', async () => {
+    const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(false);
+    const client = renderPage();
+    await screen.findByText('50%', { selector: '.metric-card em' });
+    hidden.mockReturnValue(true);
+    fireEvent(document, new Event('visibilitychange'));
+    vi.clearAllMocks();
+    await act(async () => { await client.invalidateQueries(); });
+    expect(apiMocks.fetchLogs).not.toHaveBeenCalled();
+    expect(apiMocks.fetchMonitorSummary).not.toHaveBeenCalled();
+    hidden.mockReturnValue(false);
+    fireEvent(document, new Event('visibilitychange'));
+    await waitFor(() => expect(apiMocks.fetchLogs).toHaveBeenCalledTimes(2));
+    expect(apiMocks.fetchMonitorSummary).toHaveBeenCalledTimes(1);
   });
 
   it('reclaims memory through mutation and reports success', async () => {

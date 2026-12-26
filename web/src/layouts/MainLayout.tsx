@@ -70,7 +70,7 @@ import BrandLogo from '../components/BrandLogo';
 import PasskeyManager from '../components/PasskeyManager';
 import { useAppStore, type Language } from '../stores';
 import { themeOptions, type ThemeName } from '../themes/tokens';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { usePageVisibility, usePollingVisibility } from '../hooks/usePollingVisibility';
 import type { AuditEntry, LogEntry, Notification, NotificationFilter, User } from '../types/api';
 import { displayAction } from '../utils/display';
@@ -158,6 +158,15 @@ export function realtimeQueryKeys(messageType: string): ReadonlyArray<readonly u
     default:
       return [];
   }
+}
+
+export function invalidateRealtimeQuery(client: QueryClient, queryKey: readonly unknown[]) {
+  // The dashboard polls at the selected interval. Incoming frames should only
+  // mark cached windows stale, not restart a slow fetch on every batch of logs.
+  if (queryKey[0] === 'dashboard-period-logs' || queryKey[0] === 'dashboard-live-logs' || queryKey[0] === 'monitor-summary') {
+    return client.invalidateQueries({ queryKey, type: 'inactive', refetchType: 'none' });
+  }
+  return client.invalidateQueries({ queryKey });
 }
 
 export function createRealtimeInvalidationScheduler(
@@ -253,7 +262,7 @@ export default function MainLayout() {
       return undefined;
     }
     const scheduler = createRealtimeInvalidationScheduler((queryKey) => {
-      void queryClient.invalidateQueries({ queryKey });
+      void invalidateRealtimeQuery(queryClient, queryKey);
     });
     const subscription = subscribeRealtimeEvents({
       onConnectionChange: setRealtimeConnected,

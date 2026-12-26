@@ -294,7 +294,9 @@ func runServe(ctx context.Context) error {
 	}
 	defer proxyServer.Close()
 	proxyServer.SetPromoteStore(store)
-	var healthChecker *proxy.HealthChecker
+	healthChecker := proxy.NewHealthChecker(cfg.Sites, proxyServer.HealthRegistry())
+	// Site commits, system settings and file reloads publish under the
+	// handler's config mutation lock, including the checker restart.
 	reloadSites := func(sites []config.SiteConfig) error {
 		next := *cfg
 		next.Sites = append([]config.SiteConfig(nil), sites...)
@@ -302,43 +304,34 @@ func runServe(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if err := proxyServer.UpdateSites(sites); err != nil {
+		if err := proxyServer.UpdateSitesAndPipeline(sites, nextPipeline); err != nil {
 			return err
 		}
-		proxyServer.UpdatePipeline(nextPipeline)
-		if healthChecker != nil {
-			healthChecker.UpdateSites(sites)
-		}
+		healthChecker.UpdateSites(sites)
 		return nil
 	}
 	var reviewAI *ai.Client
 	if cfg.AI.Enabled && cfg.AI.ReasoningRuntimeConfig().APIKey != "" {
 		reviewAI = ai.NewClient(cfg.AI.ReasoningRuntimeConfig(), nil)
 	}
-	proxyServer.SetReviewQueue(&review.Queue{
+	// Own the lifetime of every background component started by runServe. The
+	// command context is not necessarily cancelled when one listener fails, so
+	// using it directly would leave schedulers and monitoring goroutines running
+	// while deferred cleanup closes their stores and sinks.
+	runtimeCtx, stopRuntime := context.WithCancel(ctx)
+	reviewQueue := &review.Queue{
 		Store:  store,
 		Client: reviewAI,
 		AutoAgree: func(siteID string) bool {
-			site, err := store.GetSite(context.Background(), siteID)
+			site, err := store.GetSite(runtimeCtx, siteID)
 			return err == nil && site != nil && site.Advanced.SemanticPolicy.AutoAgree
 		},
 		PromoteSeconds: func(siteID string) int {
-			site, err := store.GetSite(context.Background(), siteID)
+			site, err := store.GetSite(runtimeCtx, siteID)
 			if err != nil || site == nil {
 				return 0
 			}
 			return site.Advanced.SemanticPolicy.PromoteSeconds
-		},
-		ApplyBlock: func(ctx context.Context, item *storage.ReviewItem) (string, error) {
-			ruleID, err := review.AddPayloadRule(ctx, store, item)
-			if err != nil {
-				return "", err
-			}
-			sites, err := store.ListSites(ctx)
-			if err != nil {
-				return "", err
-			}
-			return ruleID, reloadSites(storage.SitesToConfig(sites))
 		},
 		Notify: func(ctx context.Context, title, message, target string) {
 			users, err := store.ListUsers(ctx)
@@ -358,13 +351,8 @@ func runServe(ctx context.Context) error {
 				})
 			}
 		},
-	})
-	healthChecker = proxy.NewHealthChecker(cfg.Sites, proxyServer.HealthRegistry())
-	// Own the lifetime of every background component started by runServe. The
-	// command context is not necessarily cancelled when one listener fails, so
-	// using it directly would leave schedulers and monitoring goroutines running
-	// while deferred cleanup closes their stores and sinks.
-	runtimeCtx, stopRuntime := context.WithCancel(ctx)
+	}
+	defer reviewQueue.Stop()
 	defer stopRuntime()
 	healthChecker.Start(runtimeCtx)
 	startRemoteWrite(runtimeCtx, cfg, store, sink, time.Now(), hub, pluginIndex.Registry())
@@ -522,6 +510,15 @@ func runServe(ctx context.Context) error {
 			return nil
 		},
 	})
+	// Bind before publishing the queue to any request handler.
+	reviewRules := apiHandler.ReviewPayloadRules()
+	reviewQueue.ApplyBlock = reviewRules.Apply
+	reviewQueue.RollbackBlock = reviewRules.Rollback
+	reviewQueue.FinalizeBlock = reviewRules.Finalize
+	if err := reviewQueue.RecoverExpiredClaims(runtimeCtx); err != nil {
+		log.Printf("review claim recovery failed: %v", err)
+	}
+	proxyServer.SetReviewQueue(reviewQueue)
 	// The serving runtime owns renewal even if ACME is enabled later through
 	// settings. Each scan reads the live configuration and skips disabled ACME.
 	// Constructing an embedded router alone still starts no background worker.
@@ -668,11 +665,14 @@ func runServe(ctx context.Context) error {
 	stopServing()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	// Long-lived admin SSE clients return when their transport closes.
+	// Drain the hub before waiting for handlers, not after spending the
+	// entire shared shutdown deadline waiting on those same clients.
+	_ = hub.Shutdown(shutdownCtx)
 	_ = admin.Shutdown(shutdownCtx)
 	if productionDeps != nil && !isNilProductionDependency(productionDeps.CRP) {
 		_ = productionDeps.CRP.Shutdown(shutdownCtx)
 	}
-	_ = hub.Shutdown(shutdownCtx)
 	_ = proxyHTTP.Shutdown(shutdownCtx)
 	if tlsServer != nil {
 		_ = tlsServer.Shutdown(shutdownCtx)
@@ -1579,29 +1579,12 @@ func startRemoteWrite(ctx context.Context, cfg *config.Config, store storage.Sto
 	}()
 }
 
-type monitorLogCounter interface {
-	Count(context.Context, storage.LogFilter) (int64, bool, error)
-}
-
 func exactMonitorLogTotals(ctx context.Context, sink storage.LogSink) (requests, blocked, challenges int64, ok bool) {
-	counter, supported := sink.(monitorLogCounter)
-	if !supported {
+	totals, supported, err := storage.ReadLogTotals(ctx, sink)
+	if err != nil || !supported {
 		return 0, 0, 0, false
 	}
-	count := func(filter storage.LogFilter) (int64, bool) {
-		value, available, err := counter.Count(ctx, filter)
-		return value, err == nil && available && value >= 0
-	}
-	if requests, ok = count(storage.LogFilter{}); !ok {
-		return 0, 0, 0, false
-	}
-	if blocked, ok = count(storage.LogFilter{Action: "block"}); !ok {
-		return 0, 0, 0, false
-	}
-	if challenges, ok = count(storage.LogFilter{Action: "challenge"}); !ok {
-		return 0, 0, 0, false
-	}
-	return requests, blocked, challenges, true
+	return totals.Requests, totals.Blocked, totals.Challenges, true
 }
 
 func intFromMonitorTotal(value int64) int {
@@ -1739,6 +1722,10 @@ func buildPipeline(cfg *config.Config) (*engine.Pipeline, error) {
 type siteScopedDetector struct {
 	siteID   string
 	detector engine.Detector
+}
+
+func (d siteScopedDetector) DetectionSiteID() string {
+	return d.siteID
 }
 
 func (d siteScopedDetector) ID() string {

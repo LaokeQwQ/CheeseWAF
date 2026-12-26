@@ -140,3 +140,79 @@ func stateEntries(state *keyState) int {
 	}
 	return total
 }
+
+// Compare admission against an eager sweep. A delayed event replaces the
+// subject's last arrival time even when it predates an earlier arrival.
+func TestObservePruneMatchesFullSweep(t *testing.T) {
+	engine := NewEngine()
+	engine.maxKeys = 2
+	base := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	last := map[string]time.Time{}
+	for step, input := range []struct {
+		subject string
+		offset  time.Duration
+	}{
+		{"a", 0},
+		{"b", time.Minute},
+		{"c", 30 * time.Minute}, // Only strictly older entries expire.
+		{"c", 30*time.Minute + time.Nanosecond},
+		{"b", 31 * time.Minute}, // Refresh the previous oldest subject.
+		{"d", 32 * time.Minute}, // A stale lower bound must not remove b.
+		{"b", time.Minute},      // Delayed delivery moves the bound back.
+		{"d", 32 * time.Minute},
+		{"e", 61 * time.Minute},
+		{"f", 63 * time.Minute},
+		{"g", 100 * time.Minute},
+	} {
+		now := base.Add(input.offset)
+		event := testEvent(now, "request", input.subject)
+		for key, at := range last {
+			if at.Before(now.Add(-30 * time.Minute)) {
+				delete(last, key)
+			}
+		}
+		key := event.TenantRef + "\x00" + event.SiteRef + "\x00" + event.SubjectHash
+		if _, ok := last[key]; ok || len(last) < engine.maxKeys {
+			last[key] = now
+		}
+		engine.Observe(event, 1)
+		if len(engine.states) != len(last) {
+			t.Fatalf("step %d: got %d subjects, want %d", step, len(engine.states), len(last))
+		}
+		for key, at := range last {
+			state := engine.states[key]
+			if state == nil || len(state.events) == 0 || !state.events[len(state.events)-1].at.Equal(at) {
+				t.Fatalf("step %d: expected subject %q last seen at %v", step, key, at)
+			}
+		}
+	}
+}
+
+func TestObserveRouteWindowBoundary(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		age  time.Duration
+		want int
+	}{
+		{5 * time.Minute, 1},
+		{5*time.Minute + time.Nanosecond, 0},
+	} {
+		engine := NewEngine()
+		add := func(at time.Time, route string) int {
+			event := testEvent(at, "request", "visitor")
+			event.RouteRef = route
+			return len(engine.Observe(event, 1))
+		}
+		for i := range 18 {
+			if add(now, "/item/"+strconv.Itoa(i)) != 0 {
+				t.Fatal("unexpected hint before threshold")
+			}
+		}
+		if add(now.Add(-tc.age), "/catalog") != 0 || add(now, "") != 0 || add(now, "/item/0") != 0 {
+			t.Fatal("fewer than 20 distinct non-empty routes triggered a hint")
+		}
+		if got := add(now, "/checkout"); got != tc.want {
+			t.Fatalf("age %s: got %d hints, want %d", tc.age, got, tc.want)
+		}
+	}
+}

@@ -845,6 +845,9 @@ if grep -E 'rate_limit:|requests_per_second:|ip_block:' README.md README_CN.md; 
   fail "README configuration examples contain obsolete keys"
 fi
 
+run_regression_test build-and-benchmark python3 -B scripts/ci/build-and-benchmark_test.py
+run_regression_test run-semantic-eval-shards python3 -B scripts/ci/run-semantic-eval-shards_test.py
+run_regression_test merge-semantic-eval-shards python3 -B scripts/ci/merge-semantic-eval-shards_test.py
 run_regression_test generate-release-metadata bash scripts/ci/generate-release-metadata_test.sh
 run_regression_test rewrite-release-checksums bash scripts/ci/rewrite-release-checksums_test.sh
 run_regression_test package-release-profile bash scripts/ci/package-release_profile_test.sh

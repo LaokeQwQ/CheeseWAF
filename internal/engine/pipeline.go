@@ -60,10 +60,21 @@ func (p *Pipeline) DetectionBudget(reqCtx *RequestContext) time.Duration {
 	return p.detectionBudget(reqCtx)
 }
 
-type pipelineSnapshot struct {
-	detectors     []Detector
+// A site-bound detector only applies to its exact site. DetectionSiteID
+// must be immutable. Unscoped detectors still run for every site.
+type siteBoundDetector interface {
+	DetectionSiteID() string
+}
+
+type detectorGroups struct {
 	preFilters    []Detector
 	semanticGroup []Detector
+}
+
+type pipelineSnapshot struct {
+	detectors      []Detector // all detectors, stably ordered for Add and Detectors
+	detectorGroups            // unscoped detectors
+	bySite         map[string]*detectorGroups
 }
 
 type detectionBudgetExhaustedHook func()
@@ -188,8 +199,15 @@ func SetDetectionBudgetExhaustedHook(hook func()) {
 
 func NewPipeline(detectors ...Detector) *Pipeline {
 	p := &Pipeline{}
-	for _, detector := range detectors {
-		p.Add(detector)
+	// Build once on reload rather than copying and sorting every prefix.
+	owned := make([]Detector, 0, len(detectors))
+	for _, d := range detectors {
+		if d != nil {
+			owned = append(owned, d)
+		}
+	}
+	if len(owned) > 0 {
+		p.snapshot.Store(makePipelineSnapshot(owned))
 	}
 	return p
 }
@@ -200,28 +218,66 @@ func (p *Pipeline) Add(detector Detector) {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	previous := p.snapshot.Load()
-	detectors := make([]Detector, 0, 1)
-	if previous != nil {
-		detectors = append(detectors, previous.detectors...)
+	var previous []Detector
+	if current := p.snapshot.Load(); current != nil {
+		previous = current.detectors
 	}
-	detectors = append(detectors, detector)
+	next := make([]Detector, len(previous), len(previous)+1)
+	copy(next, previous)
+	p.snapshot.Store(makePipelineSnapshot(append(next, detector)))
+}
+
+// makePipelineSnapshot takes ownership of detectors. Neither the sorted
+// slice nor the site index is mutated once the snapshot is published.
+func makePipelineSnapshot(detectors []Detector) *pipelineSnapshot {
 	sort.SliceStable(detectors, func(i, j int) bool {
 		return detectors[i].Priority() < detectors[j].Priority()
 	})
-	p.snapshot.Store(makePipelineSnapshot(detectors))
-}
-
-func makePipelineSnapshot(detectors []Detector) *pipelineSnapshot {
-	snapshot := &pipelineSnapshot{detectors: append([]Detector(nil), detectors...)}
-	for _, detector := range snapshot.detectors {
-		if detector.Priority() < 290 {
-			snapshot.preFilters = append(snapshot.preFilters, detector)
+	snapshot := &pipelineSnapshot{detectors: detectors}
+	for _, d := range detectors {
+		if scoped, ok := d.(siteBoundDetector); ok {
+			id := scoped.DetectionSiteID()
+			if snapshot.bySite == nil {
+				snapshot.bySite = make(map[string]*detectorGroups)
+			}
+			if snapshot.bySite[id] == nil {
+				snapshot.bySite[id] = &detectorGroups{}
+			}
+			snapshot.bySite[id].add(d)
 		} else {
-			snapshot.semanticGroup = append(snapshot.semanticGroup, detector)
+			snapshot.add(d)
 		}
 	}
 	return snapshot
+}
+
+func (g *detectorGroups) add(d Detector) {
+	if d.Priority() < 290 {
+		g.preFilters = append(g.preFilters, d)
+	} else {
+		g.semanticGroup = append(g.semanticGroup, d)
+	}
+}
+
+func (s *pipelineSnapshot) forSite(id string) detectorGroups {
+	local := s.bySite[id]
+	if local == nil {
+		return s.detectorGroups
+	}
+	if len(s.preFilters)+len(s.semanticGroup) == 0 {
+		return *local
+	}
+	// Only mixed pipelines need to interleave global and site detectors.
+	// Preserve registration order at equal priority without materializing
+	// a copy of the global set for every tenant during reload.
+	var selected detectorGroups
+	for _, d := range s.detectors {
+		if bound, ok := d.(siteBoundDetector); ok && bound.DetectionSiteID() != id {
+			continue
+		}
+		selected.add(d)
+	}
+	return selected
 }
 
 func (p *Pipeline) Detect(ctx context.Context, reqCtx *RequestContext) (*DetectionResult, error) {
@@ -239,15 +295,19 @@ func (p *Pipeline) Detect(ctx context.Context, reqCtx *RequestContext) (*Detecti
 	}
 	var firstDetected *DetectionResult
 	inputIncompleteReason := ""
-	preFilters := snapshot.preFilters
-	semanticGroup := snapshot.semanticGroup
+	// Resolve scope before forking requests or admitting jobs. Even a
+	// no-op job consumes capacity and a clone of the request metadata.
+	groups := snapshot.forSite(reqCtx.SiteID)
+	preFilters := groups.preFilters
+	semanticGroup := groups.semanticGroup
 
 	// Materialize the transfer body before starting the detector CPU budget.
 	// Network upload time is governed by the request/server context, not by the
 	// 100ms analysis deadline: timing it as detector work can close a live body
 	// and then let open/observe mode forward a truncated request. Once this
 	// succeeds, every detector fork replays immutable raw/decoded snapshots.
-	if len(preFilters) > 0 || len(semanticGroup) > 0 {
+	// Keep the same upload validation even for an unconfigured site.
+	if len(snapshot.detectors) > 0 {
 		bodyErr := error(nil)
 		loaded, stateErr, originalBody, available := reqCtx.bodyState()
 		if available && stateErr != nil {
@@ -376,7 +436,10 @@ func (p *Pipeline) Detect(ctx context.Context, reqCtx *RequestContext) (*Detecti
 			// GuardContext returned the detector's error rather than timing out, so
 			// the fork is stable and safe to merge for incomplete-input evidence.
 			mergeRequestContext(reqCtx, fork)
-			return finalizeInputIncomplete(reqCtx, firstDetected, reason), nil
+			if inputIncompleteReason == "" {
+				inputIncompleteReason = reason
+			}
+			return finalizeInputIncomplete(reqCtx, firstDetected, inputIncompleteReason), nil
 		}
 		if errors.Is(err, ErrDetectionOverload) {
 			if parentErr := parentCtx.Err(); parentErr != nil {
@@ -393,8 +456,8 @@ func (p *Pipeline) Detect(ctx context.Context, reqCtx *RequestContext) (*Detecti
 		if parentCtx.Err() == nil && budgetAnalysisIncomplete(ctx, reqCtx, err) {
 			return finalizeBudgetExhausted(reqCtx, firstDetected), nil
 		}
-		if err != nil {
-			return finalizeInputIncomplete(reqCtx, firstDetected, "detector_error"), nil
+		if err != nil && inputIncompleteReason == "" {
+			inputIncompleteReason = "detector_error"
 		}
 	} else if len(semanticGroup) > 1 {
 		outs := make([]semanticJobOut, len(semanticGroup))

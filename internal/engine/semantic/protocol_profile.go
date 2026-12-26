@@ -6,8 +6,9 @@ import (
 	"encoding/xml"
 	"fmt"
 	"io"
-	"mime"
 	"net/http"
+	"sort"
+	"strconv"
 	"strings"
 	"unicode/utf8"
 
@@ -67,33 +68,24 @@ func classifySemanticProtocol(r *http.Request, body []byte) semanticProtocolProf
 }
 
 func semanticMediaType(header string) string {
-	header = strings.TrimSpace(header)
-	if header == "" {
-		return ""
-	}
-	if mediaType, _, err := mime.ParseMediaType(header); err == nil {
-		return strings.ToLower(mediaType)
-	}
-	if i := strings.IndexByte(header, ';'); i >= 0 {
-		header = header[:i]
-	}
-	return strings.ToLower(strings.TrimSpace(header))
+	// Classification uses only the media type, even when parameters are
+	// malformed. Body parsers still validate parameters independently.
+	mediaType, _, _ := strings.Cut(header, ";")
+	return strings.ToLower(strings.TrimSpace(mediaType))
 }
 
 func isWebSocketRequest(r *http.Request) bool {
 	if r == nil {
 		return false
 	}
-	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket") ||
-		strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade") &&
-			strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket")
+	return strings.EqualFold(strings.TrimSpace(r.Header.Get("Upgrade")), "websocket")
 }
 
 func graphqlPath(path string) bool {
 	if !strings.Contains(path, "graphql") {
 		return false
 	}
-	for _, segment := range strings.Split(strings.Trim(path, "/"), "/") {
+	for segment := range strings.SplitSeq(strings.Trim(path, "/"), "/") {
 		if segment == "graphql" || strings.HasPrefix(segment, "graphql-") {
 			return true
 		}
@@ -232,50 +224,118 @@ func soapInputs(body []byte) ([]InputPoint, traversalStatus) {
 	return inputs, status
 }
 
-func grpcInputs(body []byte) ([]InputPoint, traversalStatus) {
-	var status traversalStatus
-	inputs := []InputPoint{{Source: "body.grpc.raw", Name: "message", Raw: clipRawBytes(body), Layers: rawLayersOnly}}
-	frames := grpcFrames(body)
-	// Protobuf schemas are application-specific. A frame that cannot be walked
-	// with the generic wire parser remains fully represented by body.grpc.raw;
-	// it is opaque input, not an incomplete HTTP body read.
-	var parseStatus traversalStatus
-	for i, frame := range frames {
-		protobufStringInputs(frame, fmt.Sprintf("frame_%d", i), 0, &inputs, &parseStatus)
-		if len(inputs) >= maxCandidates {
-			status.mark(bodyInputLimitReason)
-			break
-		}
-	}
-	return inputs, status
+// A single protobuf message can contain many more fields than the final
+// candidate limit. Keep at most maxCandidates in each of four sets:
+// the head, tail, highest-priority middle fields and first distinct middle
+// values. Merge by wire order, keeping the raw envelope first. The last
+// two sets are allocated only for frames that already exceed the budget.
+type grpcFieldBuffer struct {
+	head, tail         []InputPoint
+	priority, distinct []rankedInput
+	scores             map[grpcFieldKey]int
+	displaced          int
 }
 
-func grpcFrames(body []byte) [][]byte {
-	if len(body) < 5 || (body[0] != 0 && body[0] != 1) {
-		return [][]byte{body}
-	}
-	frames := make([][]byte, 0, 1)
-	for offset := 0; offset+5 <= len(body); {
-		length := int(binary.BigEndian.Uint32(body[offset+1 : offset+5]))
-		if length < 0 || length > len(body)-offset-5 {
-			return [][]byte{body}
-		}
-		frames = append(frames, body[offset+5:offset+5+length])
-		offset += 5 + length
-		if offset == len(body) {
-			return frames
-		}
-		if offset+5 > len(body) || (body[offset] != 0 && body[offset] != 1) {
-			return [][]byte{body}
-		}
-	}
-	return [][]byte{body}
-}
+type grpcFieldKey struct{ name, raw string }
 
-func protobufStringInputs(raw []byte, prefix string, depth int, inputs *[]InputPoint, status *traversalStatus) {
-	if depth > 2 || len(*inputs) >= maxCandidates {
+func (b *grpcFieldBuffer) add(input InputPoint) {
+	if len(b.head) < maxCandidates {
+		b.head = append(b.head, input)
 		return
 	}
+	if len(b.tail) < maxCandidates {
+		b.tail = append(b.tail, input)
+		return
+	}
+	i := b.displaced % maxCandidates
+	old := b.tail[i]
+	b.tail[i] = input
+	b.displaced++
+	// Keep stable priority ties, but don't let repeats of the same
+	// high-priority tag crowd out all the distinct ordinary values.
+	key := grpcFieldKey{old.Name, old.Raw}
+	score, ok := b.scores[key]
+	if !ok {
+		score = inputCoverageScore(old)
+		if len(b.distinct) < maxCandidates {
+			if b.scores == nil {
+				b.scores = make(map[grpcFieldKey]int)
+			}
+			b.scores[key] = score
+			b.distinct = append(b.distinct, rankedInput{input: old, position: b.displaced})
+		}
+	}
+	if score > 0 {
+		b.priority = retainRanked(b.priority, rankedInput{input: old, score: score, position: b.displaced})
+	}
+}
+
+func (b *grpcFieldBuffer) points() []InputPoint {
+	if len(b.tail) == 0 {
+		return b.head
+	}
+	middle := append(b.distinct, b.priority...)
+	sort.Slice(middle, func(i, j int) bool { return middle[i].position < middle[j].position })
+	out := make([]InputPoint, 0, len(b.head)+len(middle)+len(b.tail))
+	out = append(out, b.head...)
+	for i, v := range middle {
+		if i == 0 || v.position != middle[i-1].position {
+			out = append(out, v.input)
+		}
+	}
+	start := b.displaced % maxCandidates
+	out = append(out, b.tail[start:]...)
+	return append(out, b.tail[:start]...)
+}
+
+func grpcInputs(body []byte) ([]InputPoint, traversalStatus) {
+	var status, parseStatus traversalStatus
+	var inputs grpcFieldBuffer
+	inputs.add(InputPoint{Source: "body.grpc.raw", Name: "message", Raw: clipRawBytes(body), Layers: rawLayersOnly})
+	// Protobuf schemas are application-specific. A frame that cannot be walked
+	// remains opaque, not an incomplete HTTP body read. Validate the entire
+	// envelope first so a malformed tail still falls back to the original
+	// unframed body, without allocating a descriptor for every frame.
+	if !validGRPCFrames(body) {
+		protobufStringInputs(body, "frame_0", 0, &inputs, &parseStatus)
+	} else {
+		for i := 0; len(body) > 0 && len(inputs.head) < maxCandidates; i++ {
+			n := int(binary.BigEndian.Uint32(body[1:5])) // bounded by validGRPCFrames
+			if n != 0 {
+				protobufStringInputs(body[5:5+n], fmt.Sprintf("frame_%d", i), 0, &inputs, &parseStatus)
+			}
+			body = body[5+n:]
+		}
+	}
+	if len(inputs.head) >= maxCandidates {
+		status.mark(bodyInputLimitReason)
+	}
+	return inputs.points(), status
+}
+
+func validGRPCFrames(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+	for len(body) > 0 {
+		if len(body) < 5 || body[0] > 1 {
+			return false
+		}
+		n := int(binary.BigEndian.Uint32(body[1:5]))
+		if n < 0 || n > len(body)-5 {
+			return false
+		}
+		body = body[5+n:]
+	}
+	return true
+}
+
+func protobufStringInputs(raw []byte, prefix string, depth int, inputs *grpcFieldBuffer, status *traversalStatus) {
+	if depth > 2 || len(inputs.head) >= maxCandidates {
+		return
+	}
+	var lastField uint64
+	var name, text string
 	for offset := 0; offset < len(raw); {
 		key, n, ok := readProtoVarint(raw[offset:])
 		if !ok || key < 8 {
@@ -305,12 +365,21 @@ func protobufStringInputs(raw []byte, prefix string, depth int, inputs *[]InputP
 			offset += n
 			value := raw[offset : offset+int(length)] // #nosec G115 -- bounded above
 			offset += int(length)                     // #nosec G115 -- bounded above
-			if utf8.Valid(value) && printableRatio(string(value)) >= 0.7 && strings.TrimSpace(string(value)) != "" {
-				name := fmt.Sprintf("%s.%d", prefix, field)
-				*inputs = append(*inputs, InputPoint{Source: "body.grpc", Name: name, Raw: clipRawBytes(value), Layers: rawLayersOnly})
+			if !utf8.Valid(value) || printableRatio(string(value)) < 0.7 {
+				continue
 			}
-			if len(value) > 0 && depth < 2 && looksLikeProtoMessage(value) {
-				protobufStringInputs(value, fmt.Sprintf("%s.%d", prefix, field), depth+1, inputs, status)
+			if field != lastField {
+				lastField = field
+				name = prefix + "." + strconv.FormatUint(field, 10)
+			}
+			if len(bytes.TrimSpace(value)) > 0 {
+				if string(value) != text {
+					text = clipRawBytes(value)
+				}
+				inputs.add(InputPoint{Source: "body.grpc", Name: name, Raw: text, Layers: rawLayersOnly})
+			}
+			if len(inputs.head) < maxCandidates && depth < 2 && looksLikeProtoMessage(value) {
+				protobufStringInputs(value, name, depth+1, inputs, status)
 			}
 		case 5:
 			offset += 4

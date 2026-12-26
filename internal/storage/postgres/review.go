@@ -11,6 +11,14 @@ import (
 )
 
 const reviewColumns = "id,trace_id,site_id,client_ip,method,uri,category,severity,payload,protection_level,shape,source,param_name,fingerprint,status,ai_verdict,decided_by_subject,decided_by_name,decided_by_role,decided_at,decision,applied_rule_id,created_at"
+const reviewItemByIDSQL = "SELECT " + reviewColumns + " FROM review_items WHERE id=?"
+
+func (s *Store) clearClaimExpiry() any {
+	if s != nil && s.sqliteCompat {
+		return ""
+	}
+	return nil
+}
 
 func scanReview(row scanner) (*storage.ReviewItem, error) {
 	var v storage.ReviewItem
@@ -48,11 +56,14 @@ func (s *Store) GetReviewItem(ctx context.Context, id string) (*storage.ReviewIt
 	if s == nil || s.db == nil || ctx == nil {
 		return nil, ErrInvalidStore
 	}
-	v, e := scanReview(s.row(ctx, "SELECT "+reviewColumns+" FROM review_items WHERE id=?", id))
-	if errors.Is(e, sql.ErrNoRows) {
+	return reviewItemOrNil(scanReview(s.row(ctx, reviewItemByIDSQL, id)))
+}
+
+func reviewItemOrNil(item *storage.ReviewItem, err error) (*storage.ReviewItem, error) {
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
-	return v, e
+	return item, err
 }
 func (s *Store) ListReviewItems(ctx context.Context, f storage.ReviewFilter) ([]storage.ReviewItem, int64, error) {
 	if s == nil || s.db == nil || ctx == nil {
@@ -137,6 +148,16 @@ func (s *Store) SetReviewAIVerdict(ctx context.Context, id, verdict string) erro
 	return e
 }
 func (s *Store) ClaimReviewItem(ctx context.Context, id, decision string) (*storage.ReviewDecisionClaim, error) {
+	return s.claimReviewItem(ctx, id, decision, false)
+}
+
+// ClaimReviewItemForAutomation identifies model-worker reservations for safe
+// startup recovery. Manual API claims remain ineligible for AutoAgree replay.
+func (s *Store) ClaimReviewItemForAutomation(ctx context.Context, id, decision string) (*storage.ReviewDecisionClaim, error) {
+	return s.claimReviewItem(ctx, id, decision, true)
+}
+
+func (s *Store) claimReviewItem(ctx context.Context, id, decision string, automatic bool) (*storage.ReviewDecisionClaim, error) {
 	if s == nil || s.db == nil || ctx == nil {
 		return nil, ErrInvalidStore
 	}
@@ -144,26 +165,113 @@ func (s *Store) ClaimReviewItem(ctx context.Context, id, decision string) (*stor
 		return nil, errors.New("review decision claim is required")
 	}
 	token := uuid.NewString()
-	res, e := s.exec(ctx, "UPDATE review_items SET decision_claim=? WHERE id=? AND decision_claim='' AND (status='pending' OR (status='blocked' AND ? IN ('block_payload','block_uri','block_ip','block_fingerprint') AND COALESCE(decision,'') <> ?))", token, id, decision, decision)
-	if e != nil {
-		return nil, e
+	now := time.Now().UTC()
+	expiresAt := now.Add(storage.ReviewDecisionClaimLease)
+	item, err := s.updateReviewItem(ctx, id, "UPDATE review_items SET decision_claim=?,decision_claim_expires_at=?,decision_claim_auto=? WHERE id=? AND (decision_claim='' OR decision_claim_expires_at IS NULL OR decision_claim_expires_at<=?) AND (status='pending' OR (status='blocked' AND ? IN ('block_payload','block_uri','block_ip','block_fingerprint') AND COALESCE(decision,'') <> ?))", token, expiresAt, automatic, id, now, decision, decision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, errors.New("review item disappeared after claim")
 	}
-	n, e := res.RowsAffected()
-	if e != nil {
-		return nil, e
+	if err != nil || item == nil {
+		return nil, err
+	}
+	return &storage.ReviewDecisionClaim{Item: item, Token: token, ExpiresAt: expiresAt}, nil
+}
+
+func (s *Store) RecoverExpiredReviewClaims(ctx context.Context, before time.Time, limit int) ([]storage.ReviewItem, error) {
+	if s == nil || s.db == nil || ctx == nil {
+		return nil, ErrInvalidStore
+	}
+	if limit <= 0 || limit > 100 {
+		limit = 100
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	expiryCondition := "decision_claim_expires_at IS NULL OR decision_claim_expires_at<=?"
+	if s.sqliteCompat {
+		expiryCondition = "decision_claim_expires_at IS NULL OR decision_claim_expires_at='' OR decision_claim_expires_at<=?"
+	}
+	rows, err := tx.QueryContext(ctx, rebind(`WITH expired AS (
+		SELECT id FROM review_items
+		WHERE status='pending' AND decision_claim<>'' AND decision_claim_auto=TRUE AND (`+expiryCondition+`)
+		ORDER BY decision_claim_expires_at,id LIMIT ?
+	) UPDATE review_items SET decision_claim='',decision_claim_expires_at=?,decision_claim_auto=FALSE
+	WHERE id IN (SELECT id FROM expired) AND status='pending' AND decision_claim<>'' AND decision_claim_auto=TRUE AND (`+expiryCondition+`)
+	RETURNING `+reviewColumns), before.UTC(), limit, s.clearClaimExpiry(), before.UTC())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := make([]storage.ReviewItem, 0, min(limit, 20))
+	for rows.Next() {
+		item, err := scanReview(rows)
+		if err != nil {
+			return nil, err
+		}
+		items = append(items, *item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+func (s *Store) OwnsReviewItemClaim(ctx context.Context, id, token string, now time.Time) (bool, error) {
+	if s == nil || s.db == nil || ctx == nil {
+		return false, ErrInvalidStore
+	}
+	var exists bool
+	err := s.row(ctx, `SELECT EXISTS(SELECT 1 FROM review_items WHERE id=? AND decision_claim=? AND decision_claim_expires_at>?)`, id, token, now.UTC()).Scan(&exists)
+	return exists, err
+}
+
+func (s *Store) RenewReviewItemClaim(ctx context.Context, id, token string) (bool, error) {
+	if s == nil || s.db == nil || ctx == nil {
+		return false, ErrInvalidStore
+	}
+	now := time.Now().UTC()
+	result, err := s.exec(ctx, "UPDATE review_items SET decision_claim_expires_at=? WHERE id=? AND decision_claim=? AND decision_claim_expires_at>?", now.Add(storage.ReviewDecisionClaimLease), id, token, now)
+	if err != nil {
+		return false, err
+	}
+	changed, err := result.RowsAffected()
+	return changed == 1, err
+}
+
+// Commit the conditional write only after its result can be read. A scan
+// failure must not strand a claim or consume a token needed for a retry.
+func (s *Store) updateReviewItem(ctx context.Context, id, query string, args ...any) (*storage.ReviewItem, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, rebind(query), args...)
+	if err != nil {
+		return nil, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, err
 	}
 	if n == 0 {
 		return nil, nil
 	}
-	item, e := s.GetReviewItem(ctx, id)
-	if e != nil {
-		return nil, e
+	item, err := scanReview(tx.QueryRowContext(ctx, rebind(reviewItemByIDSQL), id))
+	if err != nil {
+		return nil, err
 	}
-	if item == nil {
-		return nil, errors.New("review item disappeared after claim")
+	if err := tx.Commit(); err != nil {
+		return nil, err
 	}
-	return &storage.ReviewDecisionClaim{Item: item, Token: token}, nil
+	return item, nil
 }
+
 func (s *Store) ReleaseReviewItem(ctx context.Context, id, token string) error {
 	if s == nil || s.db == nil || ctx == nil {
 		return ErrInvalidStore
@@ -171,7 +279,7 @@ func (s *Store) ReleaseReviewItem(ctx context.Context, id, token string) error {
 	if strings.TrimSpace(id) == "" || strings.TrimSpace(token) == "" {
 		return errors.New("review decision claim is required")
 	}
-	res, e := s.exec(ctx, "UPDATE review_items SET decision_claim='' WHERE id=? AND decision_claim=?", id, token)
+	res, e := s.exec(ctx, "UPDATE review_items SET decision_claim='',decision_claim_expires_at=?,decision_claim_auto=FALSE WHERE id=? AND decision_claim=?", s.clearClaimExpiry(), id, token)
 	if e != nil {
 		return e
 	}
@@ -197,18 +305,8 @@ func (s *Store) CompleteReviewItem(ctx context.Context, id, token string, d stor
 	if strings.TrimSpace(id) == "" || strings.TrimSpace(token) == "" || strings.TrimSpace(d.Decision) == "" {
 		return nil, errors.New("review decision completion is required")
 	}
-	res, e := s.exec(ctx, "UPDATE review_items SET status=?,decision=?,applied_rule_id=?,decided_by_subject=?,decided_by_name=?,decided_by_role=?,decided_at=?,decision_claim='' WHERE id=? AND decision_claim=?", decisionStatus(d.Decision), d.Decision, d.AppliedRuleID, d.DecidedBySubject, d.DecidedByName, d.DecidedByRole, time.Now().UTC(), id, token)
-	if e != nil {
-		return nil, e
-	}
-	n, e := res.RowsAffected()
-	if e != nil {
-		return nil, e
-	}
-	if n == 0 {
-		return nil, nil
-	}
-	return s.GetReviewItem(ctx, id)
+	now := time.Now().UTC()
+	return reviewItemOrNil(s.updateReviewItem(ctx, id, "UPDATE review_items SET status=?,decision=?,applied_rule_id=?,decided_by_subject=?,decided_by_name=?,decided_by_role=?,decided_at=?,decision_claim='',decision_claim_expires_at=?,decision_claim_auto=FALSE WHERE id=? AND decision_claim=? AND decision_claim_expires_at>?", decisionStatus(d.Decision), d.Decision, d.AppliedRuleID, d.DecidedBySubject, d.DecidedByName, d.DecidedByRole, now, s.clearClaimExpiry(), id, token, now))
 }
 func (s *Store) DecideReviewItem(ctx context.Context, id string, d storage.ReviewDecision) (*storage.ReviewItem, error) {
 	if s == nil || s.db == nil || ctx == nil {
@@ -217,18 +315,19 @@ func (s *Store) DecideReviewItem(ctx context.Context, id string, d storage.Revie
 	if strings.TrimSpace(id) == "" || strings.TrimSpace(d.Decision) == "" {
 		return nil, errors.New("review decision is required")
 	}
-	res, e := s.exec(ctx, "UPDATE review_items SET status=?,decision=?,applied_rule_id=?,decided_by_subject=?,decided_by_name=?,decided_by_role=?,decided_at=? WHERE id=? AND decision_claim='' AND (status='pending' OR (status='blocked' AND ? IN ('block_payload','block_uri','block_ip','block_fingerprint') AND COALESCE(decision,'') <> ?))", decisionStatus(d.Decision), d.Decision, d.AppliedRuleID, d.DecidedBySubject, d.DecidedByName, d.DecidedByRole, time.Now().UTC(), id, d.Decision, d.Decision)
-	if e != nil {
-		return nil, e
+	return reviewItemOrNil(s.updateReviewItem(ctx, id, "UPDATE review_items SET status=?,decision=?,applied_rule_id=?,decided_by_subject=?,decided_by_name=?,decided_by_role=?,decided_at=? WHERE id=? AND decision_claim='' AND (status='pending' OR (status='blocked' AND ? IN ('block_payload','block_uri','block_ip','block_fingerprint') AND COALESCE(decision,'') <> ?))", decisionStatus(d.Decision), d.Decision, d.AppliedRuleID, d.DecidedBySubject, d.DecidedByName, d.DecidedByRole, time.Now().UTC(), id, d.Decision, d.Decision))
+}
+
+// DecidePendingReviewItem is for automated decisions: it cannot upgrade a
+// manual decision or overwrite a currently claimed review item.
+func (s *Store) DecidePendingReviewItem(ctx context.Context, id string, d storage.ReviewDecision) (*storage.ReviewItem, error) {
+	if s == nil || s.db == nil || ctx == nil {
+		return nil, ErrInvalidStore
 	}
-	n, e := res.RowsAffected()
-	if e != nil {
-		return nil, e
+	if strings.TrimSpace(id) == "" || strings.TrimSpace(d.Decision) == "" {
+		return nil, errors.New("review decision is required")
 	}
-	if n == 0 {
-		return nil, nil
-	}
-	return s.GetReviewItem(ctx, id)
+	return reviewItemOrNil(s.updateReviewItem(ctx, id, "UPDATE review_items SET status=?,decision=?,applied_rule_id=?,decided_by_subject=?,decided_by_name=?,decided_by_role=?,decided_at=? WHERE id=? AND status='pending' AND decision_claim=''", decisionStatus(d.Decision), d.Decision, d.AppliedRuleID, d.DecidedBySubject, d.DecidedByName, d.DecidedByRole, time.Now().UTC(), id))
 }
 func escapeLike(v string) string {
 	v = strings.ReplaceAll(v, "\\", "\\\\")

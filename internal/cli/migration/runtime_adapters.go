@@ -512,7 +512,7 @@ func pgSnapshotValues(table snapshotTable, row []snapshotCell) ([]any, error) {
 			values[i] = nil
 			continue
 		}
-		if column == "enable_ssl" || column == "waf_enabled" || column == "enabled" || column == "two_fa_enabled" || column == "backup_eligible" || column == "is_read" || column == "is_pinned" {
+		if column == "enable_ssl" || column == "waf_enabled" || column == "enabled" || column == "two_fa_enabled" || column == "backup_eligible" || column == "is_read" || column == "is_pinned" || column == "decision_claim_auto" {
 			integer, ok := value.(int64)
 			if !ok {
 				return nil, errors.New("boolean snapshot value is invalid")

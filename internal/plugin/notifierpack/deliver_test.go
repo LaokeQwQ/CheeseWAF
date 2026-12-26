@@ -3,6 +3,7 @@ package notifierpack
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -14,6 +15,12 @@ import (
 	"github.com/LaokeQwQ/CheeseWAF/internal/config"
 	"github.com/LaokeQwQ/CheeseWAF/internal/monitor"
 )
+
+type failingRoundTripper struct{}
+
+func (failingRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, errors.New("dial connection refused")
+}
 
 const staticPackJSON = `{
   "api_version": "crp.cheesewaf.io/notifier/v1",
@@ -154,7 +161,7 @@ func TestDelivererNotifyPostsAlert(t *testing.T) {
 	}
 }
 
-func TestDelivererNotifyRejectsErrorStatus(t *testing.T) {
+func TestDelivererNotifyRejectsErrorStatusWithoutRemoteBody(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusBadGateway)
 		_, _ = io.WriteString(w, "upstream down")
@@ -170,8 +177,33 @@ func TestDelivererNotifyRejectsErrorStatus(t *testing.T) {
 	if err == nil {
 		t.Fatalf("notify accepted a 502 response")
 	}
-	if !strings.Contains(err.Error(), "502") || !strings.Contains(err.Error(), "upstream down") {
-		t.Fatalf("error = %v, want status and bounded body detail", err)
+	if !strings.Contains(err.Error(), "502") || strings.Contains(err.Error(), "upstream down") {
+		t.Fatalf("error = %v, want status without remote body", err)
+	}
+}
+
+func TestDelivererNotifyDoesNotLeakPathCredentialFromRemoteErrorBody(t *testing.T) {
+	const secret = "path-token-not-for-logs"
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, "failed request https://hooks.example.test/"+secret)
+	}))
+	defer server.Close()
+
+	pack, err := Parse([]byte(staticPackJSON))
+	if err != nil {
+		t.Fatalf("parse static pack: %v", err)
+	}
+	deliverer, err := pack.New(config.NotifierConfig{
+		Endpoint:             server.URL + "/" + secret,
+		AllowPrivateEndpoint: true,
+	}, server.Client())
+	if err != nil {
+		t.Fatalf("build deliverer: %v", err)
+	}
+	err = deliverer.Notify(context.Background(), testAlert())
+	if err == nil || strings.Contains(err.Error(), secret) {
+		t.Fatalf("Notify() error = %v, want status without path credential", err)
 	}
 }
 
@@ -222,6 +254,59 @@ func TestDelivererEndpointOverrideRequiresHTTPS(t *testing.T) {
 	_, err = pack.New(config.NotifierConfig{Endpoint: "http://static.example.com/hook"}, nil)
 	if err == nil || !strings.Contains(err.Error(), "must use https") {
 		t.Fatalf("error = %v, want https-only override rejection", err)
+	}
+}
+
+func TestDelivererTransportErrorDoesNotLeakQueryCredentials(t *testing.T) {
+	pack, err := Parse([]byte(staticPackJSON))
+	if err != nil {
+		t.Fatalf("parse static pack: %v", err)
+	}
+	const secret = "integration-key-not-for-logs"
+	client := &http.Client{Transport: failingRoundTripper{}}
+	deliverer, err := pack.New(config.NotifierConfig{
+		Endpoint:             "https://hooks.example.test/custom?integration_key=" + secret,
+		AllowPrivateEndpoint: true,
+	}, client)
+	if err != nil {
+		t.Fatalf("build deliverer: %v", err)
+	}
+	err = deliverer.Notify(context.Background(), testAlert())
+	if err == nil {
+		t.Fatal("Notify() unexpectedly succeeded")
+	}
+	if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "integration_key=") {
+		t.Fatalf("transport error leaked endpoint query: %v", err)
+	}
+	if !strings.Contains(err.Error(), "dial connection refused") {
+		t.Fatalf("transport cause was lost: %v", err)
+	}
+}
+
+func TestDelivererHTTPErrorDoesNotLeakQueryCredentials(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, "request failed: "+r.URL.String())
+	}))
+	defer server.Close()
+	pack, err := Parse([]byte(staticPackJSON))
+	if err != nil {
+		t.Fatal(err)
+	}
+	const secret = "status-echo-secret"
+	deliverer, err := pack.New(config.NotifierConfig{
+		Endpoint:             server.URL + "/custom/hook?integration_key=" + secret,
+		AllowPrivateEndpoint: true,
+	}, server.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = deliverer.Notify(context.Background(), testAlert())
+	if err == nil || !strings.Contains(err.Error(), "502") {
+		t.Fatalf("error = %v, want 502", err)
+	}
+	if strings.Contains(err.Error(), secret) || strings.Contains(err.Error(), "integration_key=") {
+		t.Fatalf("HTTP error leaked endpoint query: %v", err)
 	}
 }
 
