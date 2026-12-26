@@ -10,6 +10,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -76,6 +77,7 @@ type Server struct {
 	limiter          *ratelimit.Limiter
 	health           *HealthRegistry
 	edgeRuntime      atomic.Pointer[edgeRuntime]
+	siteUpdateMu     sync.Mutex
 	siteRuntimes     atomic.Pointer[siteRuntimeSet]
 	apiSchema        *apisec.Validator
 	apiLimit         *apisec.RateLimiter
@@ -105,7 +107,8 @@ type siteRuntime struct {
 }
 
 type siteRuntimeSet struct {
-	byID map[string]*siteRuntime
+	hosts siteHostIndex
+	byID  map[string]*siteRuntime
 }
 
 func newEdgeRuntime(cfg config.EdgeConfig) *edgeRuntime {
@@ -117,8 +120,13 @@ func newEdgeRuntime(cfg config.EdgeConfig) *edgeRuntime {
 }
 
 func newSiteRuntimeSet(sites []config.SiteConfig) (*siteRuntimeSet, error) {
-	set := &siteRuntimeSet{byID: make(map[string]*siteRuntime, len(sites))}
+	set := &siteRuntimeSet{hosts: newSiteHostIndex(sites), byID: make(map[string]*siteRuntime, len(sites))}
 	for _, site := range sites {
+		// Disabled sites also participate in lookup by ID. Never allow one
+		// site to overwrite another site's compiled policies.
+		if site.ID != "" && set.byID[site.ID] != nil {
+			return nil, fmt.Errorf("duplicate site ID %q", site.ID)
+		}
 		trustedProxy, err := engine.NewTrustedProxyPolicy(
 			site.WAF.AccessControl.TrustedCIDRs,
 			site.WAF.AccessControl.TrustedProxyProviders,
@@ -224,7 +232,7 @@ func NewServerWithClock(cfg *config.Config, pipeline *engine.Pipeline, sink stor
 		pipeline:         activePipeline,
 		logSink:          sink,
 		renderer:         renderer,
-		lb:               NewLoadBalancer(cfg.Sites).WithHealth(health),
+		lb:               newLoadBalancer(siteRuntimes.hosts).WithHealth(health),
 		access:           access,
 		geoip:            geoip,
 		intel:            intel,
@@ -280,6 +288,16 @@ func (s *Server) HealthRegistry() *HealthRegistry {
 // UpdateSites refreshes site routing and certificates. Certificate load errors
 // are returned so callers can roll back instead of reporting success with a stale cert.
 func (s *Server) UpdateSites(sites []config.SiteConfig) error {
+	return s.publishSites(sites, nil, false)
+}
+
+// UpdateSitesAndPipeline switches routing, site policies and the site-scoped
+// request detectors as one generation. On a setup error retain the old pair.
+func (s *Server) UpdateSitesAndPipeline(sites []config.SiteConfig, pipeline *engine.Pipeline) error {
+	return s.publishSites(sites, pipeline, true)
+}
+
+func (s *Server) publishSites(sites []config.SiteConfig, pipeline *engine.Pipeline, replacePipeline bool) error {
 	if s == nil {
 		return nil
 	}
@@ -287,6 +305,10 @@ func (s *Server) UpdateSites(sites []config.SiteConfig) error {
 	if err != nil {
 		return err
 	}
+	// Serialize publication, including certificates and health. Readers
+	// only need the immutable route snapshot, never this mutex.
+	s.siteUpdateMu.Lock()
+	defer s.siteUpdateMu.Unlock()
 	nextConfig := *s.config
 	nextConfig.Sites = append([]config.SiteConfig(nil), sites...)
 	if s.certs != nil {
@@ -295,8 +317,13 @@ func (s *Server) UpdateSites(sites []config.SiteConfig) error {
 		}
 	}
 	s.health.UpdateSites(sites)
-	s.lb.UpdateSites(sites, s.health)
+	s.lb.updateHosts(runtimes.hosts, s.health)
+	s.pipelineMu.Lock()
+	if replacePipeline {
+		s.setPipelineLocked(pipeline)
+	}
 	s.siteRuntimes.Store(runtimes)
+	s.pipelineMu.Unlock()
 	return nil
 }
 
@@ -305,7 +332,11 @@ func (s *Server) UpdatePipeline(pipeline *engine.Pipeline) {
 		return
 	}
 	s.pipelineMu.Lock()
-	defer s.pipelineMu.Unlock()
+	s.setPipelineLocked(pipeline)
+	s.pipelineMu.Unlock()
+}
+
+func (s *Server) setPipelineLocked(pipeline *engine.Pipeline) {
 	if pipeline == nil {
 		s.pipeline = nil
 		return
@@ -313,21 +344,42 @@ func (s *Server) UpdatePipeline(pipeline *engine.Pipeline) {
 	s.pipeline = pipeline
 }
 
-func (s *Server) currentPipeline() requestDetectionPipeline {
+// siteSnapshot pairs the immutable routes and their detectors. Never hold
+// the publication lock during lookup, upload, detection, or upstream I/O.
+func (s *Server) siteSnapshot() (*siteRuntimeSet, requestDetectionPipeline) {
 	if s == nil {
-		return nil
+		return nil, nil
 	}
 	s.pipelineMu.RLock()
-	defer s.pipelineMu.RUnlock()
-	return s.pipeline
+	set, pipeline := s.siteRuntimes.Load(), s.pipeline
+	s.pipelineMu.RUnlock()
+	return set, pipeline
+}
+
+func (s *Server) currentPipeline() requestDetectionPipeline {
+	_, pipeline := s.siteSnapshot()
+	return pipeline
 }
 
 // SiteForHost resolves the enabled site for an adapter-supplied authority.
 func (s *Server) SiteForHost(host string) config.SiteConfig {
-	if s == nil || s.lb == nil {
-		return config.SiteConfig{}
+	site, _, _ := s.requestSite(host, false)
+	return site
+}
+
+// Read the host route and the compiled policies from a single generation.
+// A reload must not pair the previous site with the next site's inspector.
+func (s *Server) requestSite(host string, includeDisabled bool) (config.SiteConfig, *siteRuntime, requestDetectionPipeline) {
+	set, pipeline := s.siteSnapshot()
+	if set == nil {
+		return config.SiteConfig{}, nil, nil
 	}
-	return s.lb.SiteForHost(host)
+	host = normalizeRequestHost(host)
+	site := lookupSite(set.hosts.enabled, host)
+	if includeDisabled && site.ID == "" {
+		site = lookupSite(set.hosts.configured, host)
+	}
+	return site, set.byID[site.ID], pipeline
 }
 
 // Detect runs the live request detection pipeline without proxying. It is used
@@ -365,8 +417,11 @@ func (s *Server) UpdateAPISec(apiSec config.APISecConfig) error {
 	if err != nil {
 		return err
 	}
-	apiSec.Auth.JWKSCacheRoot = filepath.Join(s.config.Setup.DataDir, "apisec")
-	apiAuth, err := apisec.NewAuthenticatorWithClock(apiSec, s.clock)
+	// Keep the runtime-only cache path out of the configuration snapshot
+	// used to recognize no-op updates, just as in NewServerWithClock.
+	authCfg := apiSec
+	authCfg.Auth.JWKSCacheRoot = filepath.Join(s.config.Setup.DataDir, "apisec")
+	apiAuth, err := apisec.NewAuthenticatorWithClock(authCfg, s.clock)
 	if err != nil {
 		return err
 	}
@@ -509,40 +564,32 @@ func (s *Server) HTTPServer() *http.Server {
 	}
 }
 
+// withUpstreamAttempt drops handle's read lock during upstream I/O. Scope
+// both defers to a single attempt, including retries and ErrAbortHandler.
+func (s *Server) withUpstreamAttempt(target *url.URL, serve func()) {
+	release := s.lb.Track(target)
+	defer release()
+	s.runtimeMu.RUnlock()
+	defer s.runtimeMu.RLock()
+	serve()
+}
+
 func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	inboundRequest := r
 	s.runtimeMu.RLock()
-	runtimeLocked := true
-	unlockRuntime := func() {
-		if runtimeLocked {
-			s.runtimeMu.RUnlock()
-			runtimeLocked = false
-		}
-	}
-	lockRuntime := func() {
-		if !runtimeLocked {
-			s.runtimeMu.RLock()
-			runtimeLocked = true
-		}
-	}
-	defer func() {
-		lockRuntime()
-		s.runtimeMu.RUnlock()
-	}()
+	defer s.runtimeMu.RUnlock()
 	start := time.Now()
-	site := s.lb.SiteForHost(r.Host)
+	site, siteRT, pipeline := s.requestSite(r.Host, false)
 	// Never fall back to another tenant: unmatched Host gets 421 before bot/WAF.
 	if site.ID == "" {
 		http.Error(w, "Misdirected Request: no site matches this host", http.StatusMisdirectedRequest)
 		return
 	}
-	siteSet := s.siteRuntimes.Load()
 	edgeRT := s.edgeRuntime.Load()
-	if siteSet == nil || siteSet.byID[site.ID] == nil || edgeRT == nil {
+	if siteRT == nil || edgeRT == nil {
 		http.Error(w, "runtime configuration unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	siteRT := siteSet.byID[site.ID]
 	if r.TLS != nil && r.TLS.ServerName != "" && normalizeRequestHost(r.TLS.ServerName) != normalizeRequestHost(r.Host) {
 		http.Error(w, "SNI and Host must match", http.StatusMisdirectedRequest)
 		return
@@ -878,7 +925,6 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		s.writeLog(r.Context(), reqCtx, "redirect", redirectCode, start, nil)
 		return
 	}
-	pipeline := s.currentPipeline()
 	if site.WAF.Enabled && site.WAF.Mode != "off" && policy.WebAttack != config.ProtectionLevelOff && pipeline != nil {
 		// Commercial fail-mode: detection budget policy tracks web_attack unless overridden.
 		if reqCtx.Metadata == nil {
@@ -963,7 +1009,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 	edgeRT.headers.Apply(r)
 	if cached, ok := edgeRT.cache.Get(r); ok && !rewritten {
 		if siteRT.inspector.Enabled() {
-			inspectionRequest := responseInspectionRequest(publicRequest, siteRT.trustedProxyCIDRs)
+			inspectionRequest := siteRT.responseInspectionRequest(publicRequest)
 			finding, inspectErr := siteRT.inspector.InspectCaptured(inspectionRequest, cached.Header, cached.Body)
 			if inspectErr != nil {
 				s.proxyError(w, r, site, reqCtx, "proxy_error", "response inspection failed", http.StatusBadGateway, start, inspectErr)
@@ -989,15 +1035,14 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 			s.proxyError(w, r, site, reqCtx, "proxy_error", "no upstream", http.StatusBadGateway, start, err)
 			return
 		}
-		release := s.lb.Track(target)
-		unlockRuntime()
-		proxyErr := proxyWebSocket(r.Context(), w, r, target, site.WAF.Performance.MaxBodyBytes, reqCtx.ClientIP, site.OriginScheme, sitePassHost(site), site.HostHeader, func(fromClient bool, typ byte, payload []byte) error {
-			return s.inspectWebSocketMessage(r, site, reqCtx, fromClient, typ, payload)
-		}, func(resp *http.Response) error {
-			return inspectUpstreamResponse(site, siteRT, publicRequest, reqCtx, resp)
+		var proxyErr error
+		s.withUpstreamAttempt(target, func() {
+			proxyErr = proxyWebSocket(r.Context(), w, r, target, site.WAF.Performance.MaxBodyBytes, reqCtx.ClientIP, site.OriginScheme, sitePassHost(site), site.HostHeader, func(fromClient bool, typ byte, payload []byte) error {
+				return s.inspectWebSocketMessage(r, siteRT.site, reqCtx, fromClient, typ, payload)
+			}, func(resp *http.Response) error {
+				return inspectUpstreamResponse(siteRT, siteRT.responseInspectionRequest(publicRequest), reqCtx, resp)
+			})
 		})
-		lockRuntime()
-		release()
 		if proxyErr != nil {
 			if s.blockTamperedResponse(w, reqCtx, proxyErr, start) {
 				return
@@ -1049,18 +1094,16 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 				proxyErr = err
 			}
 			rp.ModifyResponse = func(resp *http.Response) error {
-				prepareUpstreamResponseTrailers(resp, grpcPassthroughRequest(publicRequest, site), reqCtx)
+				prepareUpstreamResponseTrailers(resp, grpcPassthroughRequest(publicRequest, siteRT.site), reqCtx)
 				if siteRT.inspector.Enabled() {
-					return inspectUpstreamResponse(site, siteRT, publicRequest, reqCtx, resp)
+					return inspectUpstreamResponse(siteRT, siteRT.responseInspectionRequest(publicRequest), reqCtx, resp)
 				}
 				return nil
 			}
 			recorder := &proxyStatusRecorder{ResponseWriter: w, status: http.StatusOK}
-			release := s.lb.Track(target)
-			unlockRuntime()
-			rp.ServeHTTP(recorder, r)
-			lockRuntime()
-			release()
+			s.withUpstreamAttempt(target, func() {
+				rp.ServeHTTP(recorder, r)
+			})
 			if proxyErr == nil {
 				s.markUpstreamForSite(site.ID, target, true)
 				s.writeLog(r.Context(), reqCtx, "pass", recorder.status, start, nil)
@@ -1099,18 +1142,19 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		proxyErr = err
 	}
 	rp.ModifyResponse = func(resp *http.Response) error {
-		prepareUpstreamResponseTrailers(resp, grpcPassthroughRequest(publicRequest, site), reqCtx)
+		prepareUpstreamResponseTrailers(resp, grpcPassthroughRequest(publicRequest, siteRT.site), reqCtx)
 		streaming := response.IsStreamingContentType(resp.Header.Get("Content-Type"))
 		cacheResponseCandidate := cacheCandidate && edgeRT.cache.MayStoreResponse(resp)
 		compressResponseCandidate := compressCandidate && edgeRT.compress.MayApplyResponse(r, resp)
-		tamperTarget := siteRT.inspector.HasTamperSnapshot(responseInspectionRequest(publicRequest, siteRT.trustedProxyCIDRs))
+		inspectionRequest := siteRT.responseInspectionRequest(publicRequest)
+		tamperTarget := siteRT.inspector.HasTamperSnapshot(inspectionRequest)
 		if streaming && !tamperTarget ||
 			(captureLimit > 0 && resp.ContentLength > captureLimit && !tamperTarget) ||
 			(!cacheResponseCandidate && !compressResponseCandidate && !tamperTarget) {
 			capture.DisableBuffering()
 		}
 		if siteRT.inspector.Enabled() {
-			if err := inspectUpstreamResponse(site, siteRT, publicRequest, reqCtx, resp); err != nil {
+			if err := inspectUpstreamResponse(siteRT, inspectionRequest, reqCtx, resp); err != nil {
 				return err
 			}
 			if tamperTarget && tamperFindingRecorded(reqCtx) {
@@ -1127,12 +1171,10 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	}
-	release := s.lb.Track(target)
-	unlockRuntime()
-	rp.ServeHTTP(capture, r)
-	capture.SyncPostCommitHeaders()
-	lockRuntime()
-	release()
+	s.withUpstreamAttempt(target, func() {
+		rp.ServeHTTP(capture, r)
+		capture.SyncPostCommitHeaders()
+	})
 	if capture.Committed() {
 		if proxyErr != nil || capture.Err() != nil {
 			err := proxyErr
@@ -1207,9 +1249,8 @@ func (s *Server) handleBotBehaviorVerify(w http.ResponseWriter, r *http.Request,
 	s.bot.VerifyBehaviorChallenge(w, r, clientIP, site.ID)
 }
 
-func inspectUpstreamResponse(site config.SiteConfig, siteRT *siteRuntime, request *http.Request, reqCtx *engine.RequestContext, resp *http.Response) error {
-	inspectionRequest := responseInspectionRequest(request, siteRT.trustedProxyCIDRs)
-	finding, err := siteRT.inspector.InspectHTTPForRequest(resp, inspectionRequest)
+func inspectUpstreamResponse(siteRT *siteRuntime, request *http.Request, reqCtx *engine.RequestContext, resp *http.Response) error {
+	finding, err := siteRT.inspector.InspectHTTPForRequest(resp, request)
 	if err != nil {
 		return err
 	}
@@ -1217,24 +1258,23 @@ func inspectUpstreamResponse(site config.SiteConfig, siteRT *siteRuntime, reques
 		return nil
 	}
 	resp.Header.Del("X-CheeseWAF-Response-Finding")
-	result := recordResponseFinding(reqCtx, finding, site.WAF.Mode)
+	result := recordResponseFinding(reqCtx, finding, siteRT.site.WAF.Mode)
 	if result != nil && result.Action == engine.ActionBlock {
 		return errResponseTamperDetected
 	}
 	return nil
 }
 
-func responseInspectionRequest(request *http.Request, trustedCIDRs []string) *http.Request {
-	if request == nil || request.URL == nil || request.URL.Scheme != "" {
+// Only a configured GET tamper snapshot needs the public URL scheme.
+func (rt *siteRuntime) responseInspectionRequest(request *http.Request) *http.Request {
+	if len(rt.site.WAF.Response.TamperSnapshots) == 0 || request == nil || request.Method != http.MethodGet || request.URL == nil || request.URL.Scheme != "" {
 		return request
 	}
 	clone := request.Clone(request.Context())
-	clonedURL := *request.URL
-	clonedURL.Scheme = "http"
-	if requestIsHTTPS(request, trustedCIDRs) {
-		clonedURL.Scheme = "https"
+	clone.URL.Scheme = "http"
+	if requestIsHTTPS(request, rt.trustedProxyCIDRs) {
+		clone.URL.Scheme = "https"
 	}
-	clone.URL = &clonedURL
 	return clone
 }
 
@@ -1602,9 +1642,21 @@ func (s *Server) blockDetection(w http.ResponseWriter, reqCtx *engine.RequestCon
 	})
 }
 
-func (s *Server) inspectWebSocketMessage(r *http.Request, site config.SiteConfig, parent *engine.RequestContext, fromClient bool, typ byte, payload []byte) error {
-	pipeline := s.currentPipeline()
-	if pipeline == nil {
+func (s *Server) inspectWebSocketMessage(r *http.Request, handshake config.SiteConfig, parent *engine.RequestContext, fromClient bool, typ byte, payload []byte) error {
+	// A domain can move to another site during a long-lived connection.
+	// Refresh policy and detectors by the original ID, never by Host.
+	set, pipeline := s.siteSnapshot()
+	var rt *siteRuntime
+	if set != nil {
+		rt = set.byID[handshake.ID]
+	}
+	if rt == nil || !rt.site.Enabled {
+		return errors.New("WebSocket site is no longer active")
+	}
+	// WebSocket admission and message size were fixed at the handshake.
+	// Whether to inspect this message is determined by the current WAF.
+	site := &rt.site
+	if !site.WAF.Enabled || strings.EqualFold(site.WAF.Mode, "off") || pipeline == nil {
 		return nil
 	}
 	message := r.Clone(r.Context())
@@ -1616,7 +1668,7 @@ func (s *Server) inspectWebSocketMessage(r *http.Request, site config.SiteConfig
 	} else {
 		message.Header.Set("Content-Type", "application/octet-stream")
 	}
-	ctx, err := engine.NewRequestContextDeferredBodyWithTrustedProxyPolicy(message, parent.SiteID, nil, site.WAF.Performance.MaxBodyBytes)
+	ctx, err := engine.NewRequestContextDeferredBodyWithTrustedProxyPolicy(message, handshake.ID, nil, handshake.WAF.Performance.MaxBodyBytes)
 	if err != nil {
 		return err
 	}
@@ -1634,7 +1686,7 @@ func (s *Server) inspectWebSocketMessage(r *http.Request, site config.SiteConfig
 	globalPolicy := s.protectionPolicy
 	s.runtimeMu.RUnlock()
 	policy := config.EffectiveProtectionPolicy(globalPolicy, site.WAF.ProtectionPolicy)
-	decision := evaluateWebAttackPolicyForSite(policy.WebAttack, result, ctx.Results, site, ctx)
+	decision := evaluateWebAttackPolicyForSite(policy.WebAttack, result, ctx.Results, *site, ctx)
 	if decision.Action == engine.ActionBlock.String() || decision.Action == engine.ActionChallenge.String() {
 		return fmt.Errorf("WebSocket message rejected: %s", result.Message)
 	}

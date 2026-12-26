@@ -89,7 +89,10 @@ func TestPluginIndexSkipsIncompatiblePack(t *testing.T) {
 		t.Fatalf("write pack: %v", err)
 	}
 	snapshot := index.Scan(dir, "0.4.5-beta")
-	factories := notifierPackFactories(snapshot, "0.4.5-beta")
+	factories, err := notifierPackFactories(snapshot, "0.4.5-beta")
+	if err != nil {
+		t.Fatalf("build factories: %v", err)
+	}
 	if _, ok := factories["future_alerts"]; ok {
 		t.Fatal("incompatible pack was registered")
 	}
@@ -101,6 +104,83 @@ func TestPluginIndexSkipsIncompatiblePack(t *testing.T) {
 	}
 	if err := pack.CheckHost("0.4.5-beta"); err == nil {
 		t.Fatal("pack outside the host range must be reported as incompatible")
+	}
+}
+
+func TestNotifierPackFactoriesRejectsDuplicateTypes(t *testing.T) {
+	dir := t.TempDir()
+	second := strings.Replace(testNotifierPack,
+		`"provider_id": "official-acme-alerts-1.0.0"`,
+		`"provider_id": "official-acme-alerts-2.0.0"`, 1)
+	writeTestNotifierPack(t, dir, "a.json", testNotifierPack)
+	writeTestNotifierPack(t, dir, "b.json", second)
+
+	factories, err := notifierPackFactories(index.Scan(dir, "0.4.5-beta"), "0.4.5-beta")
+	if err == nil || !strings.Contains(err.Error(), "duplicate notifier pack type") {
+		t.Fatalf("duplicate notifier type was not rejected: factories=%v err=%v", factories, err)
+	}
+	if len(factories) != 0 {
+		t.Fatalf("ambiguous snapshot returned partial factories: %v", factories)
+	}
+}
+
+func TestNotifierPackFactoriesAcceptsDistinctTypes(t *testing.T) {
+	dir := t.TempDir()
+	second := strings.NewReplacer(
+		`"provider_id": "official-acme-alerts-1.0.0"`, `"provider_id": "official-other-alerts-1.0.0"`,
+		`"type": "acme_alerts"`, `"type": "other_alerts"`,
+	).Replace(testNotifierPack)
+	writeTestNotifierPack(t, dir, "a.json", testNotifierPack)
+	writeTestNotifierPack(t, dir, "b.json", second)
+
+	factories, err := notifierPackFactories(index.Scan(dir, "0.4.5-beta"), "0.4.5-beta")
+	if err != nil {
+		t.Fatalf("distinct notifier types rejected: %v", err)
+	}
+	if len(factories) != 2 {
+		t.Fatalf("got %d factories, want 2", len(factories))
+	}
+	if _, ok := factories["acme_alerts"]; !ok {
+		t.Fatal("first notifier type is missing")
+	}
+	if _, ok := factories["other_alerts"]; !ok {
+		t.Fatal("second notifier type is missing")
+	}
+}
+
+func TestPluginIndexDuplicateReloadKeepsLastKnownGoodRegistry(t *testing.T) {
+	dir := t.TempDir()
+	writeTestNotifierPack(t, dir, "a.json", testNotifierPack)
+	registry := monitornotify.NewRegistry()
+	initial := index.Scan(dir, "0.4.5-beta")
+	if err := replaceNotifierPackSnapshot(registry, initial, "0.4.5-beta"); err != nil {
+		t.Fatalf("load initial snapshot: %v", err)
+	}
+	if !registry.Supports("acme_alerts") {
+		t.Fatal("initial valid pack was not registered")
+	}
+	initialGeneration := registry.Generation()
+
+	second := strings.Replace(testNotifierPack,
+		`"provider_id": "official-acme-alerts-1.0.0"`,
+		`"provider_id": "official-acme-alerts-2.0.0"`, 1)
+	writeTestNotifierPack(t, dir, "b.json", second)
+	err := replaceNotifierPackSnapshot(registry, index.Scan(dir, "0.4.5-beta"), "0.4.5-beta")
+	if err == nil || !strings.Contains(err.Error(), "duplicate notifier pack type") {
+		t.Fatalf("duplicate reload was not rejected: %v", err)
+	}
+	if got := registry.Generation(); got != initialGeneration {
+		t.Fatalf("failed reload changed registry generation: got %d, want %d", got, initialGeneration)
+	}
+	if !registry.Supports("acme_alerts") {
+		t.Fatal("failed reload removed the last known-good provider")
+	}
+}
+
+func writeTestNotifierPack(t *testing.T, dir, name, raw string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, name), []byte(raw), 0o600); err != nil {
+		t.Fatalf("write notifier pack %s: %v", name, err)
 	}
 }
 

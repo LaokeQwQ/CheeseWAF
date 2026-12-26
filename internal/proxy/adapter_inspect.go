@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"unicode"
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/adapterapi"
 	"github.com/LaokeQwQ/CheeseWAF/internal/config"
@@ -30,27 +32,21 @@ func (s *Server) InspectAdapter(ctx context.Context, request adapterapi.Request)
 	if s == nil {
 		return adapterapi.Decision{}, errors.New("proxy server is required")
 	}
-	site := s.lb.SiteForHost(request.Authority)
+	// A disabled site explicitly allows inspection; an unknown host does not.
+	site, siteRT, pipeline := s.requestSite(request.Authority, true)
 	if site.ID == "" {
-		// SiteForHost only indexes enabled sites. Distinguish a configured
-		// disabled site (explicitly allow) from an unknown host (block).
-		site = s.lb.ConfiguredSiteForHost(request.Authority)
-		if site.ID == "" {
-			return adapterapi.Decision{
-				Action:     adapterapi.ActionBlock,
-				StatusCode: http.StatusForbidden,
-				Reason:     "no matching site",
-			}.Normalized(), nil
-		}
+		return adapterapi.Decision{
+			Action:     adapterapi.ActionBlock,
+			StatusCode: http.StatusForbidden,
+			Reason:     "no matching site",
+		}.Normalized(), nil
 	}
 	if !site.Enabled || !site.WAF.Enabled || strings.EqualFold(site.WAF.Mode, "off") {
 		return adapterapi.Decision{Action: adapterapi.ActionAllow}.Normalized(), nil
 	}
-	siteSet := s.siteRuntimes.Load()
-	if siteSet == nil || siteSet.byID[site.ID] == nil {
+	if siteRT == nil {
 		return adapterapi.Decision{}, errors.New("site runtime is unavailable")
 	}
-	siteRT := siteSet.byID[site.ID]
 
 	target, err := url.ParseRequestURI(request.Path)
 	if err != nil {
@@ -133,7 +129,6 @@ func (s *Server) InspectAdapter(ctx context.Context, request adapterapi.Request)
 		policy.WebAttack,
 	)
 
-	pipeline := s.currentPipeline()
 	if pipeline == nil {
 		return adapterapi.Decision{}, errors.New("detection pipeline is unavailable")
 	}
@@ -155,11 +150,11 @@ func (s *Server) InspectAdapter(ctx context.Context, request adapterapi.Request)
 	decision := evaluateWebAttackPolicyForSite(policy.WebAttack, result, reqCtx.Results, site, reqCtx)
 	out := adapterapi.Decision{
 		Action:        adapterapi.ActionAllow,
-		Reason:        result.Message,
-		RuleID:        result.DetectorID,
-		PolicyVersion: decision.Level,
+		Reason:        adapterDecisionText(result.Message, 4*1024),
+		RuleID:        adapterDecisionText(result.DetectorID, 4*1024),
+		PolicyVersion: adapterDecisionText(decision.Level, 256),
 		Metadata: map[string]string{
-			"category": result.Category,
+			"category": adapterDecisionText(result.Category, 16*1024),
 		},
 	}
 	switch decision.Action {
@@ -179,4 +174,28 @@ func (s *Server) InspectAdapter(ctx context.Context, request adapterapi.Request)
 		out.StatusCode = 0
 	}
 	return out.Normalized(), nil
+}
+
+// adapterDecisionText keeps detector-provided text within the shared adapter
+// contract. Some detection messages include raw request fragments; encode
+// control characters visibly so a hostile header cannot make a valid WAF
+// decision fail the adapter contract or forge log/response lines.
+func adapterDecisionText(value string, maxBytes int) string {
+	if maxBytes <= 0 || value == "" {
+		return ""
+	}
+	value = strings.ToValidUTF8(value, "\uFFFD")
+	var out strings.Builder
+	out.Grow(min(len(value), maxBytes))
+	for _, r := range value {
+		part := string(r)
+		if unicode.IsControl(r) {
+			part = fmt.Sprintf("\\u%04X", r)
+		}
+		if out.Len()+len(part) > maxBytes {
+			break
+		}
+		out.WriteString(part)
+	}
+	return out.String()
 }

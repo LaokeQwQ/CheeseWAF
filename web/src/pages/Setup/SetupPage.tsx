@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode } from 'react';
 import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router';
 import {
   Activity,
   AlertTriangle,
@@ -41,7 +41,7 @@ import {
 } from '@/components/ui';
 import { APIRequestError, apiClient, captureSetupTokenFromFragment, hasSetupToken, sanitizeInternalReturnPath, setSetupTokenForSession, setupAdmin, unwrapAPIResponse } from '../../api/client';
 import BrandLogo from '../../components/BrandLogo';
-import i18n, { ensureLanguage, readPersistedLanguage } from '../../i18n';
+import { ensureLanguage, readPersistedLanguage } from '../../i18n';
 import { useAppStore, type Language } from '../../stores';
 import { themeOptions, type ThemeName } from '../../themes/tokens';
 import { classifyPassword, passwordClassCount, passwordPolicyErrorKey } from '../../utils/passwordPolicy';
@@ -194,14 +194,13 @@ const STATUS_STYLES: Record<CheckStatus, string> = {
  *
  * Backend facts a future maintainer needs (verified against the Go code, which
  * the wizard is not allowed to change):
- * - `setupDraftPatch` stores only non-secret checklist fields. Connection
- *   passwords and composed DSNs stay in this browser tab and only travel to
- *   the one-shot test endpoint.
+ * - `setupDraftPatch` stores only non-secret checklist fields. Only the
+ *   one-shot PostgreSQL test receives the password; the server builds the DSN.
  * - `dto.SetupRequest` only carries the administrator credentials, so the
  *   integrations step remains a checklist and does not claim to activate the
  *   runtime sinks during first install.
  * - Defaults below mirror configs/cheesewaf.yaml: postgresql.enabled=false,
- *   table=cheesewaf_logs (the wizard composes a DSN from separate fields);
+ *   table=cheesewaf_logs;
  *   monitor.prometheus.path=/metrics, public=false;
  *   storage.victorialogs.enabled=false, endpoint="".
  */
@@ -239,59 +238,168 @@ const DEFAULT_INTEGRATIONS: IntegrationsState = {
 
 const HTTP_ENDPOINT_RE = /^https?:\/\//i;
 
-type ConnectionTestStatus = 'idle' | 'testing' | 'success' | 'error';
-
-type ConnectionTestState = {
-  postgres: ConnectionTestStatus;
-  victoria: ConnectionTestStatus;
-};
-
-function buildPostgresDSN(state: IntegrationsState): string {
-  const username = encodeURIComponent(state.postgresUsername.trim());
-  const password = encodeURIComponent(state.postgresPassword);
-  const database = encodeURIComponent(state.postgresDatabase.trim());
-  const rawHost = state.postgresHost.trim();
-  const host = rawHost.includes(':') && !rawHost.startsWith('[') ? `[${rawHost}]` : rawHost;
-  const sslmode = state.postgresSSL ? 'require' : 'disable';
-  return `postgresql://${username}:${password}@${host}:${state.postgresPort.trim()}/${database}?sslmode=${sslmode}`;
-}
-
 /** Keep connection secrets and composed DSNs out of the setup draft API. */
 function integrationsDraftPayload(state: IntegrationsState) {
   return {
     postgresEnabled: state.postgresEnabled,
     postgresDsn: '',
-    postgresTable: state.postgresTable,
+    postgresTable: state.postgresEnabled ? state.postgresTable : DEFAULT_INTEGRATIONS.postgresTable,
     prometheusEnabled: state.prometheusEnabled,
-    prometheusPath: state.prometheusPath,
-    prometheusPublic: state.prometheusPublic,
+    prometheusPath: state.prometheusEnabled ? state.prometheusPath.trim() : DEFAULT_INTEGRATIONS.prometheusPath,
+    prometheusPublic: state.prometheusEnabled && state.prometheusPublic,
     victoriaEnabled: state.victoriaEnabled,
-    victoriaEndpoint: state.victoriaEndpoint,
+    victoriaEndpoint: state.victoriaEnabled ? state.victoriaEndpoint.trim() : '',
   };
 }
 
-/** Returns a resolved message when an enabled integration is filled in wrong. */
-function validateIntegrations(state: IntegrationsState, t: TFunction): string | null {
+type SetupDraft = {
+  profile?: ProfileKey;
+  username?: string;
+  integrations?: ReturnType<typeof integrationsDraftPayload>;
+  confirmed?: boolean;
+};
+
+type IntegrationIssue = { message: string } & (
+  | { service: 'postgres'; field: 'username' | 'host' | 'port' | 'database' }
+  | { service: 'prometheus'; field: 'path' }
+  | { service: 'victoria'; field: 'endpoint' }
+);
+
+function validatePostgres(state: IntegrationsState, t: TFunction): IntegrationIssue | null {
+  const port = state.postgresPort.trim();
+  const required = (field: 'username' | 'host' | 'port' | 'database'): IntegrationIssue => ({
+    service: 'postgres', field, message: t('setup.integrationsPostgresFieldsRequired'),
+  });
+  if (!state.postgresUsername.trim()) return required('username');
+  if (!state.postgresHost.trim()) return required('host');
+  if (!port) return required('port');
+  if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) {
+    return { service: 'postgres', field: 'port', message: t('setup.integrationsPostgresPortInvalid') };
+  }
+  if (!state.postgresDatabase.trim()) return required('database');
+  return null;
+}
+
+function validateVictoria(endpoint: string, t: TFunction): IntegrationIssue | null {
+  if (HTTP_ENDPOINT_RE.test(endpoint)) return null;
+  return {
+    service: 'victoria', field: 'endpoint',
+    message: endpoint ? t('setup.integrationsEndpointInvalid') : t('setup.integrationsEndpointRequired'),
+  };
+}
+
+function validateIntegrations(state: IntegrationsState, t: TFunction): IntegrationIssue | null {
   if (state.postgresEnabled) {
-    if (!state.postgresUsername.trim() || !state.postgresHost.trim() || !state.postgresPort.trim() || !state.postgresDatabase.trim()) {
-      return t('setup.integrationsPostgresFieldsRequired');
-    }
-    const port = Number(state.postgresPort.trim());
-    if (!Number.isInteger(port) || port < 1 || port > 65535) {
-      return t('setup.integrationsPostgresPortInvalid');
-    }
+    const issue = validatePostgres(state, t);
+    if (issue) return issue;
   }
   if (state.prometheusEnabled) {
     const path = state.prometheusPath.trim();
-    if (!path) return t('setup.integrationsPathRequired');
-    if (!path.startsWith('/')) return t('setup.integrationsPathInvalid');
+    if (!path.startsWith('/')) {
+      return {
+        service: 'prometheus', field: 'path',
+        message: path ? t('setup.integrationsPathInvalid') : t('setup.integrationsPathRequired'),
+      };
+    }
   }
-  if (state.victoriaEnabled) {
-    const endpoint = state.victoriaEndpoint.trim();
-    if (!endpoint) return t('setup.integrationsEndpointRequired');
-    if (!HTTP_ENDPOINT_RE.test(endpoint)) return t('setup.integrationsEndpointInvalid');
+  return state.victoriaEnabled ? validateVictoria(state.victoriaEndpoint.trim(), t) : null;
+}
+
+type ConnectionResult = 'idle' | 'testing' | 'success' | { error: string };
+
+function useIntegrationErrorToast(message: string) {
+  useEffect(() => {
+    if (!message) return;
+    const id = toast.error(message);
+    return () => { toast.dismiss(id); };
+  }, [message]);
+}
+
+type ConnectionTestProps = {
+  service: 'postgres' | 'victoria';
+  state: IntegrationsState;
+  onValidationError: (issue: IntegrationIssue) => void;
+};
+
+function ConnectionTest({ service, state, onValidationError }: ConnectionTestProps) {
+  const { t } = useTranslation();
+  const [result, setResult] = useState<ConnectionResult>('idle');
+  const pending = useRef<AbortController | null>(null);
+  const pg = service === 'postgres' ? state : null;
+  const endpoint = service === 'victoria' ? state.victoriaEndpoint.trim() : '';
+
+  // A disabled card or a step change unmounts this control. Only edits to
+  // fields actually sent by this card invalidate its in-flight or last result.
+  useLayoutEffect(() => {
+    setResult('idle');
+    return () => {
+      pending.current?.abort();
+      pending.current = null;
+    };
+  }, [
+    pg?.postgresUsername, pg?.postgresPassword, pg?.postgresHost, pg?.postgresPort,
+    pg?.postgresDatabase, pg?.postgresSSL, endpoint,
+  ]);
+
+  useIntegrationErrorToast(typeof result === 'object' ? result.error : '');
+
+  async function testConnection() {
+    if (pending.current) return;
+    const issue = pg ? validatePostgres(pg, t) : validateVictoria(endpoint, t);
+    if (issue) {
+      onValidationError(issue);
+      return;
+    }
+
+    const controller = new AbortController();
+    pending.current = controller;
+    setResult('testing');
+    const payload = pg ? {
+      username: pg.postgresUsername,
+      password: pg.postgresPassword,
+      host: pg.postgresHost,
+      port: pg.postgresPort,
+      database: pg.postgresDatabase,
+      ssl: pg.postgresSSL,
+    } : { endpoint };
+    try {
+      const path = pg ? '/setup/integrations/postgres/test' : '/setup/integrations/victoria/test';
+      const data = await unwrapAPIResponse<{ connected: boolean }>(
+        apiClient.post(path, payload, { signal: controller.signal }),
+      );
+      if (controller.signal.aborted) return;
+      setResult(data?.connected === true ? 'success' : { error: t('setup.integrationsTestFailed') });
+    } catch (err) {
+      if (controller.signal.aborted) return;
+      setResult({ error: err instanceof Error && err.message ? err.message : t('setup.integrationsTestFailed') });
+    } finally {
+      if (pending.current === controller) pending.current = null;
+    }
   }
-  return null;
+
+  return (
+    <div className="setup-integration-actions">
+      <Button
+        type="button"
+        className="setup-btn-secondary setup-integration-test"
+        variant="outline"
+        disabled={result === 'testing'}
+        onClick={testConnection}
+      >
+        {result === 'testing' ? t('setup.integrationsTesting') : t('setup.integrationsTestConnection')}
+      </Button>
+      {result === 'success' ? (
+        <span className="setup-connection-status is-success" role="status">
+          <CheckCircle2 size={15} />{t('setup.integrationsConnectedTestOnly')}
+        </span>
+      ) : null}
+      {typeof result === 'object' ? (
+        <span className="setup-connection-status is-error" role="alert">
+          <AlertTriangle size={15} />{result.error}
+        </span>
+      ) : null}
+    </div>
+  );
 }
 
 type TouchedFields = { username: boolean; password: boolean; confirm: boolean };
@@ -418,6 +526,7 @@ export default function SetupPage() {
   const setTheme = useAppStore((state) => state.setTheme);
   const [step, setStep] = useState(STEP_LANGUAGE);
   const [loading, setLoading] = useState(false);
+  const pendingStep = useRef<AbortController | null>(null);
   const [errorMessage, setErrorMessage] = useState('');
   const [done, setDone] = useState(false);
   const [securityEntryPath, setSecurityEntryPath] = useState('/');
@@ -434,10 +543,10 @@ export default function SetupPage() {
   const [showConfirm, setShowConfirm] = useState(false);
   const [accountError, setAccountError] = useState('');
   const [integrations, setIntegrations] = useState<IntegrationsState>(DEFAULT_INTEGRATIONS);
-  const [integrationsError, setIntegrationsError] = useState('');
-  const [expandedIntegration, setExpandedIntegration] = useState<string | null>(null);
+  const [integrationsError, setIntegrationsError] = useState<IntegrationIssue | null>(null);
+  useIntegrationErrorToast(integrationsError?.message ?? '');
+  const [expandedIntegration, setExpandedIntegration] = useState<IntegrationIssue['service'] | null>(null);
   const [showPostgresPassword, setShowPostgresPassword] = useState(false);
-  const [connectionTests, setConnectionTests] = useState<ConnectionTestState>({ postgres: 'idle', victoria: 'idle' });
   // Keep the wizard and token gate hidden until the one-time token has been
   // captured and the server has accepted it. Rendering either surface before
   // that handshake caused a valid URL to briefly show the token-missing state,
@@ -461,13 +570,17 @@ export default function SetupPage() {
     [typewriterPhrases],
   );
 
-  /** Clears stale toasts/errors before showing the next wizard step. */
+  /** Do not carry messages, confirmation or password visibility across steps. */
   const goToStep = (nextStep: number) => {
     toast.dismiss();
     setErrorMessage('');
     setAccountError('');
-    setIntegrationsError('');
+    setIntegrationsError(null);
     setProfileWarning('');
+    setConfirmed(false);
+    setShowPassword(false);
+    setShowConfirm(false);
+    setShowPostgresPassword(false);
     setStep(nextStep);
   };
 
@@ -483,20 +596,6 @@ export default function SetupPage() {
       void ensureLanguage(language === 'zh-CN' ? 'en-US' : 'zh-CN');
     }
   }, [step, language]);
-
-  useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      await ensureLanguage(language);
-      if (cancelled) return;
-      await i18n.changeLanguage(language);
-      if (cancelled) return;
-      document.documentElement.lang = language === 'zh-CN' ? 'zh-CN' : 'en';
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [language]);
 
   // Accept the one-time URL fragment without ever retaining it in the address
   // bar. A direct /setup visit stays at this gate until the operator pastes the
@@ -572,19 +671,57 @@ export default function SetupPage() {
 
   // Clear stale integration errors as soon as the operator edits any value.
   useEffect(() => {
-    setIntegrationsError('');
-    setConnectionTests({ postgres: 'idle', victoria: 'idle' });
+    setIntegrationsError(null);
   }, [integrations]);
 
-  async function persistDraft(patch: Record<string, unknown>) {
+  // A save can advance only the exact step and values that were validated.
+  // Returning to the same step does not make an older request current again.
+  useLayoutEffect(() => {
+    setLoading(false);
+    return () => {
+      pendingStep.current?.abort();
+      pendingStep.current = null;
+    };
+  }, [step, profile, account, integrations]);
+
+  async function saveAndAdvance(nextStep: number, patch: SetupDraft) {
+    if (pendingStep.current) return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    pendingStep.current = controller;
+    setLoading(true);
+    setErrorMessage('');
     try {
-      await unwrapAPIResponse(apiClient.patch('/setup/draft', patch));
+      await unwrapAPIResponse(apiClient.patch('/setup/draft', patch, { signal }));
     } catch {
-      /* draft optional when probe failed */
+      // Drafts are optional; only cancellation should stop this transition.
+    }
+    if (signal.aborted) return;
+
+    try {
+      if (nextStep === STEP_DONE) {
+        const result = await setupAdmin(account.username, account.password, '', '', profile);
+        if (signal.aborted) return;
+        setSecurityEntryPath(typeof result.security_entry_path === 'string'
+          ? sanitizeInternalReturnPath(result.security_entry_path)
+          : '/');
+        setDone(true);
+      }
+      goToStep(nextStep);
+    } catch (err) {
+      if (signal.aborted) return;
+      const message = err instanceof Error ? err.message : t('setup.failed');
+      setErrorMessage(message);
+      toast.error(message);
+    } finally {
+      if (pendingStep.current === controller) {
+        pendingStep.current = null;
+        setLoading(false);
+      }
     }
   }
 
-  async function handleAccountSubmit(event: FormEvent<HTMLFormElement>) {
+  function handleAccountSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setAccountError('');
     setTouched({ username: true, password: true, confirm: true });
@@ -620,79 +757,40 @@ export default function SetupPage() {
       return;
     }
 
-    setAccount((prev) => ({ ...prev, username }));
-    // Keep the credential only in this browser tab until the one-shot setup
-    // request. The draft is resumable state, so it must never receive secrets.
-    await persistDraft({ username });
-    goToStep(STEP_INTEGRATIONS);
+    // Keep the credential in this tab until the one-shot setup request.
+    void saveAndAdvance(STEP_INTEGRATIONS, { username });
   }
 
-  async function handleIntegrationsNext() {
-    const message = validateIntegrations(integrations, t);
-    if (message) {
-      setIntegrationsError(message);
-      toast.error(message);
-      return;
-    }
-    setIntegrationsError('');
-    await persistDraft({ integrations: integrationsDraftPayload(integrations) });
-    goToStep(STEP_REVIEW);
+  function reportIntegrationIssue(issue: IntegrationIssue) {
+    setExpandedIntegration(issue.service);
+    setIntegrationsError(issue);
   }
 
-  async function testPostgresConnection() {
-    const message = validateIntegrations({ ...integrations, postgresEnabled: true }, t);
-    if (message) {
-      setIntegrationsError(message);
-      toast.error(message);
-      return;
-    }
-    setConnectionTests((prev) => ({ ...prev, postgres: 'testing' }));
-    try {
-      await unwrapAPIResponse(apiClient.post('/setup/integrations/postgres/test', {
-        username: integrations.postgresUsername,
-        password: integrations.postgresPassword,
-        host: integrations.postgresHost,
-        port: integrations.postgresPort,
-        database: integrations.postgresDatabase,
-        ssl: integrations.postgresSSL,
-      }));
-      setConnectionTests((prev) => ({ ...prev, postgres: 'success' }));
-    } catch (err) {
-      setConnectionTests((prev) => ({ ...prev, postgres: 'error' }));
-      const message = err instanceof Error ? err.message : t('setup.integrationsTestFailed');
-      setIntegrationsError(message);
-      toast.error(message);
-    }
+  // Focus after React removes inert from the panel, including on repeated submissions.
+  useLayoutEffect(() => {
+    if (!integrationsError) return;
+    const { service, field } = integrationsError;
+    document.getElementById(`setup-${service}-${field}`)?.focus();
+  }, [integrationsError]);
+
+  function integrationInput(id: string) {
+    if (!integrationsError || id !== `setup-${integrationsError.service}-${integrationsError.field}`) return { id };
+    return { id, 'aria-invalid': true, 'aria-describedby': 'setup-integration-error' };
   }
 
-  async function testVictoriaConnection() {
-    const endpoint = integrations.victoriaEndpoint.trim();
-    if (!endpoint) {
-      const message = t('setup.integrationsEndpointRequired');
-      setIntegrationsError(message);
-      toast.error(message);
+  function handleIntegrationsNext() {
+    const issue = validateIntegrations(integrations, t);
+    if (issue) {
+      reportIntegrationIssue(issue);
       return;
     }
-    if (!HTTP_ENDPOINT_RE.test(endpoint)) {
-      const message = t('setup.integrationsEndpointInvalid');
-      setIntegrationsError(message);
-      toast.error(message);
-      return;
-    }
-    setConnectionTests((prev) => ({ ...prev, victoria: 'testing' }));
-    try {
-      await unwrapAPIResponse(apiClient.post('/setup/integrations/victoria/test', { endpoint }));
-      setConnectionTests((prev) => ({ ...prev, victoria: 'success' }));
-    } catch (err) {
-      setConnectionTests((prev) => ({ ...prev, victoria: 'error' }));
-      const message = err instanceof Error ? err.message : t('setup.integrationsTestFailed');
-      setIntegrationsError(message);
-      toast.error(message);
-    }
+    setIntegrationsError(null);
+    void saveAndAdvance(STEP_REVIEW, { integrations: integrationsDraftPayload(integrations) });
   }
 
   /** Skipping only turns the toggles off; typed values survive a later revisit. */
   function handleIntegrationsSkip() {
+    setExpandedIntegration(null);
     setIntegrations((prev) => ({
       ...prev,
       postgresEnabled: false,
@@ -702,36 +800,19 @@ export default function SetupPage() {
     goToStep(STEP_REVIEW);
   }
 
-  async function handleComplete() {
+  function handleComplete() {
     if (!confirmed) {
       const message = t('setup.confirmRequired');
       setErrorMessage(message);
       toast.error(message);
       return;
     }
-    setLoading(true);
-    setErrorMessage('');
-    try {
-      await persistDraft({
-        profile,
-        username: account.username,
-        confirmed: true,
-        integrations: integrationsDraftPayload(integrations),
-      });
-      const setupResult = await setupAdmin(account.username, account.password, '', '', profile);
-      const securityEntryPath = typeof setupResult.security_entry_path === 'string'
-        ? sanitizeInternalReturnPath(setupResult.security_entry_path)
-        : '/';
-      setSecurityEntryPath(securityEntryPath);
-      setDone(true);
-      goToStep(STEP_DONE);
-    } catch (err) {
-      const message = err instanceof Error ? err.message : t('setup.failed');
-      setErrorMessage(message);
-      toast.error(message);
-    } finally {
-      setLoading(false);
-    }
+    void saveAndAdvance(STEP_DONE, {
+      profile,
+      username: account.username,
+      confirmed: true,
+      integrations: integrationsDraftPayload(integrations),
+    });
   }
 
   const steps = [
@@ -871,18 +952,16 @@ export default function SetupPage() {
     onExpand: () => void,
     fields: ReactNode,
   ) {
+    const panelId = enabled ? `setup-integration-panel-${id}` : undefined;
     return (
       <section className="setup-card rounded-2xl p-5" data-testid={`setup-integration-${id}`}>
         <div className="setup-integration-header">
           <button
             type="button"
             className="setup-integration-summary"
-            aria-controls={`setup-integration-panel-${id}`}
+            aria-controls={panelId}
             aria-expanded={enabled && expanded}
-            onClick={() => {
-              if (!enabled) onToggle(true);
-              onExpand();
-            }}
+            onClick={enabled ? onExpand : () => onToggle(true)}
           >
             <span className="mt-0.5 text-muted-foreground" aria-hidden="true">{icon}</span>
             <span className="min-w-0 text-left">
@@ -894,13 +973,10 @@ export default function SetupPage() {
             <button
               type="button"
               className="setup-integration-expand-button"
-              aria-controls={`setup-integration-panel-${id}`}
+              aria-controls={panelId}
               aria-expanded={enabled && expanded}
               aria-label={`${title} · ${expanded ? t('setup.integrationsCollapse') : t('setup.integrationsExpand')}`}
-              onClick={() => {
-                if (!enabled) onToggle(true);
-                onExpand();
-              }}
+              onClick={enabled ? onExpand : () => onToggle(true)}
             >
               <span className={`setup-integration-chevron${expanded ? ' is-open' : ''}`} aria-hidden="true">
                 <ChevronDown size={17} />
@@ -916,7 +992,7 @@ export default function SetupPage() {
           </div>
         </div>
         {enabled ? (
-          <div id={`setup-integration-panel-${id}`} className={`setup-integration-panel${expanded ? ' is-open' : ''}`} aria-hidden={!expanded} inert={!expanded}>
+          <div id={panelId} className={`setup-integration-panel${expanded ? ' is-open' : ''}`} aria-hidden={!expanded} inert={!expanded}>
             <div className="setup-integration-fields grid gap-3">{fields}</div>
           </div>
         ) : null}
@@ -1119,7 +1195,7 @@ export default function SetupPage() {
                 </div>
               </div>
               <Select value={theme} onValueChange={(value) => setTheme(value as ThemeName)}>
-                <SelectTrigger className="setup-theme-select" aria-label={t('setup.appearanceTitle')}>
+                <SelectTrigger data-preference="theme" className="setup-theme-select" aria-label={t('setup.appearanceTitle')}>
                   <span className="setup-theme-select-value">
                     <SunMoon size={15} aria-hidden="true" />
                     <SelectValue />
@@ -1300,7 +1376,8 @@ export default function SetupPage() {
               <Button className="setup-btn-secondary" variant="outline" onClick={() => goToStep(STEP_ENVIRONMENT)}>{t('common.back')}</Button>
               <Button
                 className="setup-btn-primary flex-1"
-                onClick={async () => { await persistDraft({ profile }); goToStep(STEP_ACCOUNT); }}
+                loading={loading}
+                onClick={() => saveAndAdvance(STEP_ACCOUNT, { profile })}
               >
                 {t('setup.chooseProfile')}
               </Button>
@@ -1380,7 +1457,7 @@ export default function SetupPage() {
             {accountError ? <p className="form-error" role="alert">{accountError}</p> : null}
             <div className="setup-action-row mt-2">
               <Button type="button" className="setup-btn-secondary" variant="outline" onClick={() => goToStep(STEP_PROFILE)}>{t('common.back')}</Button>
-              <Button type="submit" className="setup-btn-primary flex-1">{t('common.next')}</Button>
+              <Button type="submit" className="setup-btn-primary flex-1" loading={loading}>{t('common.next')}</Button>
             </div>
           </form>
         )}
@@ -1397,6 +1474,7 @@ export default function SetupPage() {
               <Database size={16} />,
               integrations.postgresEnabled,
               (value) => {
+                setShowPostgresPassword(false);
                 setIntegrations((prev) => ({ ...prev, postgresEnabled: value }));
                 if (value) setExpandedIntegration('postgres');
                 else if (expandedIntegration === 'postgres') setExpandedIntegration(null);
@@ -1408,7 +1486,7 @@ export default function SetupPage() {
                   <div className="grid gap-1.5">
                     <Label htmlFor="setup-postgres-username">{t('setup.integrationsPostgresUsername')}</Label>
                     <Input
-                      id="setup-postgres-username"
+                      {...integrationInput('setup-postgres-username')}
                       className="setup-input"
                       value={integrations.postgresUsername}
                       placeholder={t('setup.integrationsPostgresUsernamePlaceholder')}
@@ -1442,7 +1520,7 @@ export default function SetupPage() {
                   <div className="grid gap-1.5">
                     <Label htmlFor="setup-postgres-host">{t('setup.integrationsPostgresHost')}</Label>
                     <Input
-                      id="setup-postgres-host"
+                      {...integrationInput('setup-postgres-host')}
                       className="setup-input"
                       value={integrations.postgresHost}
                       placeholder={t('setup.integrationsPostgresHostPlaceholder')}
@@ -1454,7 +1532,7 @@ export default function SetupPage() {
                   <div className="grid gap-1.5">
                     <Label htmlFor="setup-postgres-port">{t('setup.integrationsPostgresPort')}</Label>
                     <Input
-                      id="setup-postgres-port"
+                      {...integrationInput('setup-postgres-port')}
                       className="setup-input"
                       inputMode="numeric"
                       value={integrations.postgresPort}
@@ -1466,7 +1544,7 @@ export default function SetupPage() {
                   <div className="grid gap-1.5">
                     <Label htmlFor="setup-postgres-database">{t('setup.integrationsPostgresDatabase')}</Label>
                     <Input
-                      id="setup-postgres-database"
+                      {...integrationInput('setup-postgres-database')}
                       className="setup-input"
                       value={integrations.postgresDatabase}
                       placeholder={t('setup.integrationsPostgresDatabasePlaceholder')}
@@ -1497,19 +1575,7 @@ export default function SetupPage() {
                     {t('setup.integrationsPostgresSSL')}
                   </Label>
                 </div>
-                <div className="setup-integration-actions">
-                  <Button
-                    type="button"
-                    className="setup-btn-secondary setup-integration-test"
-                    variant="outline"
-                    disabled={connectionTests.postgres === 'testing'}
-                    onClick={testPostgresConnection}
-                  >
-                    {connectionTests.postgres === 'testing' ? t('setup.integrationsTesting') : t('setup.integrationsTestConnection')}
-                  </Button>
-                  {connectionTests.postgres === 'success' ? <span className="setup-connection-status is-success" role="status"><CheckCircle2 size={15} />{t('setup.integrationsConnectedTestOnly')}</span> : null}
-                  {connectionTests.postgres === 'error' ? <span className="setup-connection-status is-error" role="status"><AlertTriangle size={15} />{t('setup.integrationsTestFailed')}</span> : null}
-                </div>
+                <ConnectionTest service="postgres" state={integrations} onValidationError={reportIntegrationIssue} />
               </>,
             )}
 
@@ -1530,7 +1596,7 @@ export default function SetupPage() {
                 <div className="grid gap-1.5">
                   <Label htmlFor="setup-prometheus-path">{t('setup.integrationsPrometheusPath')}</Label>
                   <Input
-                    id="setup-prometheus-path"
+                    {...integrationInput('setup-prometheus-path')}
                     className="setup-input"
                     value={integrations.prometheusPath}
                     placeholder={t('setup.integrationsPrometheusPathPlaceholder')}
@@ -1569,7 +1635,7 @@ export default function SetupPage() {
                 <div className="grid gap-1.5">
                   <Label htmlFor="setup-victoria-endpoint">{t('setup.integrationsVictoriaEndpoint')}</Label>
                   <Input
-                    id="setup-victoria-endpoint"
+                    {...integrationInput('setup-victoria-endpoint')}
                     className="setup-input"
                     value={integrations.victoriaEndpoint}
                     placeholder={t('setup.integrationsVictoriaEndpointPlaceholder')}
@@ -1578,28 +1644,16 @@ export default function SetupPage() {
                     onChange={(event) => setIntegrations((prev) => ({ ...prev, victoriaEndpoint: event.target.value }))}
                   />
                 </div>
-                <div className="setup-integration-actions">
-                  <Button
-                    type="button"
-                    className="setup-btn-secondary setup-integration-test"
-                    variant="outline"
-                    disabled={connectionTests.victoria === 'testing'}
-                    onClick={testVictoriaConnection}
-                  >
-                    {connectionTests.victoria === 'testing' ? t('setup.integrationsTesting') : t('setup.integrationsTestConnection')}
-                  </Button>
-                  {connectionTests.victoria === 'success' ? <span className="setup-connection-status is-success" role="status"><CheckCircle2 size={15} />{t('setup.integrationsConnectedTestOnly')}</span> : null}
-                  {connectionTests.victoria === 'error' ? <span className="setup-connection-status is-error" role="status"><AlertTriangle size={15} />{t('setup.integrationsTestFailed')}</span> : null}
-                </div>
+                <ConnectionTest service="victoria" state={integrations} onValidationError={reportIntegrationIssue} />
               </>,
             )}
 
-            {integrationsError ? <p className="form-error" role="alert">{integrationsError}</p> : null}
+            {integrationsError ? <p id="setup-integration-error" className="form-error" role="alert">{integrationsError.message}</p> : null}
 
             <div className="setup-action-row setup-action-row-three mt-3">
               <Button className="setup-btn-secondary" variant="outline" onClick={() => goToStep(STEP_ACCOUNT)}>{t('common.back')}</Button>
               <Button className="setup-btn-secondary" variant="outline" onClick={handleIntegrationsSkip}>{t('setup.integrationsSkip')}</Button>
-              <Button className="setup-btn-primary flex-1" onClick={handleIntegrationsNext}>{t('common.next')}</Button>
+              <Button className="setup-btn-primary flex-1" loading={loading} onClick={handleIntegrationsNext}>{t('common.next')}</Button>
             </div>
           </div>
         )}
@@ -1674,6 +1728,7 @@ export default function SetupPage() {
             <div className="mt-3 flex items-start gap-2">
               <Checkbox
                 id="setup-confirm"
+                disabled={loading}
                 checked={confirmed}
                 onCheckedChange={(value) => setConfirmed(value === true)}
               />
@@ -1682,7 +1737,7 @@ export default function SetupPage() {
               </Label>
             </div>
             <div className="setup-action-row mt-3">
-              <Button className="setup-btn-secondary" variant="outline" onClick={() => goToStep(STEP_INTEGRATIONS)}>{t('common.back')}</Button>
+              <Button className="setup-btn-secondary" variant="outline" disabled={loading} onClick={() => goToStep(STEP_INTEGRATIONS)}>{t('common.back')}</Button>
               <Button className="setup-btn-primary flex-1" loading={loading} disabled={!confirmed || done} onClick={handleComplete}>
                 {t('setup.complete')}
               </Button>

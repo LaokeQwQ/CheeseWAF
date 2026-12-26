@@ -2,13 +2,17 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/config"
+	"github.com/LaokeQwQ/CheeseWAF/internal/monitor"
 	"github.com/LaokeQwQ/CheeseWAF/internal/storage"
 )
 
@@ -121,4 +125,88 @@ func (s *countingLogSink) Flush(context.Context) error {
 
 func (s *countingLogSink) Close() error {
 	return nil
+}
+
+type groupedMonitorSink struct {
+	countingLogSink
+	group          storage.LogTotals
+	supported      bool
+	err            error
+	groups, counts int
+}
+
+func (s *groupedMonitorSink) LogTotals(context.Context) (storage.LogTotals, bool, error) {
+	s.groups++
+	return s.group, s.supported, s.err
+}
+
+func (s *groupedMonitorSink) Count(ctx context.Context, f storage.LogFilter) (int64, bool, error) {
+	s.counts++
+	return s.countingLogSink.Count(ctx, f)
+}
+
+func TestMonitorEndpointsUseOneGroupAndOneSample(t *testing.T) {
+	sink := &groupedMonitorSink{
+		countingLogSink: countingLogSink{
+			items:  []storage.LogEntry{{Action: "block", StatusCode: 403, Category: "xss"}},
+			totals: map[string]int64{"": 900, "block": 500, "challenge": 200},
+		},
+		group: storage.LogTotals{Requests: 2000, Blocked: 400, Challenges: 60}, supported: true,
+	}
+	h := &Handler{Config: &config.Config{}, Sink: sink, StartedAt: time.Now()}
+	summary := httptest.NewRecorder()
+	h.MonitorSummary(summary, httptest.NewRequest(http.MethodGet, "/monitor", nil))
+	var response struct {
+		Data struct {
+			Snapshot monitor.Snapshot
+			Metrics  map[string]float64
+		}
+	}
+	if err := json.Unmarshal(summary.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	got := response.Data.Snapshot
+	if got.Requests != 2000 || got.Blocked != 400 || got.Challenges != 60 || got.StatusCodes[403] != 1 || got.Categories["xss"] != 1 {
+		t.Fatalf("summary did not separate totals from sample dimensions: %+v", got)
+	}
+	rec := httptest.NewRecorder()
+	h.Metrics(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	for name, want := range map[string]int{
+		"cheesewaf_requests_total": 2000, "cheesewaf_blocked_total": 400, "cheesewaf_challenges_total": 60,
+	} {
+		if response.Data.Metrics[name] != float64(want) || !strings.Contains(rec.Body.String(), name+" "+strconv.Itoa(want)+"\n") {
+			t.Errorf("expected %s=%d in both summary metrics and scrape", name, want)
+		}
+	}
+	if sink.groups != 2 || sink.counts != 0 || len(sink.queries) != 2 || sink.queries[0].Limit != 1000 || sink.queries[1].Limit != 1000 {
+		t.Fatalf("groups=%d legacy=%d queries=%+v", sink.groups, sink.counts, sink.queries)
+	}
+}
+
+func TestMonitorSnapshotFallsBackToOneCompleteSample(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		supported bool
+		err       error
+	}{
+		{"inconsistent", true, nil},
+		{"unsupported", false, nil},
+		{"read error", false, errors.New("unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &groupedMonitorSink{
+				countingLogSink: countingLogSink{
+					items:  []storage.LogEntry{{Action: "block"}, {Action: "pass"}, {Action: "challenge"}},
+					totals: map[string]int64{"": 500, "block": 200, "challenge": 90},
+				},
+				group:     storage.LogTotals{Requests: 2, Blocked: 2, Challenges: 1},
+				supported: tc.supported, err: tc.err,
+			}
+			h := &Handler{Config: &config.Config{}, Sink: sink, StartedAt: time.Now()}
+			got := h.monitorSnapshotFromContext(t.Context())
+			if got.Requests != 3 || got.Blocked != 1 || got.Challenges != 1 || sink.groups != 1 || sink.counts != 0 || len(sink.queries) != 1 {
+				t.Fatalf("mixed counts: %d/%d/%d groups=%d legacy=%d queries=%+v", got.Requests, got.Blocked, got.Challenges, sink.groups, sink.counts, sink.queries)
+			}
+		})
+	}
 }

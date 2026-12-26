@@ -46,6 +46,7 @@ import (
 	"github.com/LaokeQwQ/CheeseWAF/internal/passkey"
 	protectionip "github.com/LaokeQwQ/CheeseWAF/internal/protection/ip"
 	"github.com/LaokeQwQ/CheeseWAF/internal/realtime"
+	"github.com/LaokeQwQ/CheeseWAF/internal/review"
 	"github.com/LaokeQwQ/CheeseWAF/internal/setup"
 	"github.com/LaokeQwQ/CheeseWAF/internal/storage"
 	"github.com/LaokeQwQ/CheeseWAF/internal/timekeeper"
@@ -122,7 +123,7 @@ type Handler struct {
 	// must not persist/apply/publish a stale full snapshot over an unrelated
 	// configuration change that happens halfway through materialization.
 	protectionMaterializationMu    sync.RWMutex
-	siteMutationMu                 sync.Mutex
+	siteMutationMu                 review.SiteMutationLock
 	managementTokenFlushInterval   time.Duration
 	managementTokenScheduleMu      sync.Mutex
 	managementTokenCleanupAt       time.Time

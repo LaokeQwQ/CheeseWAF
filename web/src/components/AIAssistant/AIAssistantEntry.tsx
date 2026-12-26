@@ -20,7 +20,6 @@ export default function AIAssistantEntry() {
         fallback={(
           <AIAssistantFab
             label={t('assistant.title')}
-            className="ai-fab-working"
             loading
             onActivate={() => undefined}
           />

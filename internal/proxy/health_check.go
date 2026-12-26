@@ -36,7 +36,7 @@ func NewHealthRegistry(sites []config.SiteConfig) *HealthRegistry {
 }
 
 func siteHealthKey(siteID, address string) string {
-	return siteID + "\x00" + normalizeUpstream(address)
+	return siteID + "\x00" + upstreamKeyFromAddress(address)
 }
 func (r *HealthRegistry) Healthy(address string) bool {
 	if r == nil {
@@ -44,8 +44,9 @@ func (r *HealthRegistry) Healthy(address string) bool {
 	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
+	canonical := upstreamKeyFromAddress(address)
 	for key, state := range r.states {
-		if key == normalizeUpstream(address) || strings.HasSuffix(key, "\x00"+normalizeUpstream(address)) {
+		if key == canonical || strings.HasSuffix(key, "\x00"+canonical) {
 			if !state.healthy {
 				return false
 			}
@@ -95,8 +96,9 @@ func (r *HealthRegistry) Set(address string, healthy bool) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	canonical := upstreamKeyFromAddress(address)
 	for key, state := range r.states {
-		if key == normalizeUpstream(address) || strings.HasSuffix(key, "\x00"+normalizeUpstream(address)) {
+		if key == canonical || strings.HasSuffix(key, "\x00"+canonical) {
 			r.states[key] = updateHealth(state, healthy)
 		}
 	}
@@ -182,10 +184,9 @@ func (h *HealthChecker) Start(ctx context.Context) {
 		ctx = context.Background()
 	}
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.parent = ctx
-	old := h.restartLocked()
-	h.mu.Unlock()
-	waitHealthGeneration(old)
+	h.restartLocked()
 }
 
 // UpdateSites replaces the checker generation after the previous loops exit.
@@ -194,17 +195,20 @@ func (h *HealthChecker) UpdateSites(sites []config.SiteConfig) {
 		return
 	}
 	h.mu.Lock()
+	defer h.mu.Unlock()
 	h.sites = append([]config.SiteConfig(nil), sites...)
-	var old *healthGeneration
 	if h.parent != nil {
-		old = h.restartLocked()
+		h.restartLocked()
 	}
-	h.mu.Unlock()
-	waitHealthGeneration(old)
 }
 
-func (h *HealthChecker) restartLocked() *healthGeneration {
-	old := h.generation
+func (h *HealthChecker) restartLocked() {
+	// Only Start/UpdateSites take mu. Drain old probes before a new
+	// generation can publish health for the same upstream and site ID.
+	if old := h.generation; old != nil {
+		old.cancel()
+		old.wg.Wait()
+	}
 	ctx, cancel := context.WithCancel(h.parent)
 	next := &healthGeneration{cancel: cancel}
 	for _, site := range h.sites {
@@ -219,15 +223,6 @@ func (h *HealthChecker) restartLocked() *healthGeneration {
 		}()
 	}
 	h.generation = next
-	return old
-}
-
-func waitHealthGeneration(generation *healthGeneration) {
-	if generation == nil {
-		return
-	}
-	generation.cancel()
-	generation.wg.Wait()
 }
 
 func (h *HealthChecker) loop(ctx context.Context, site config.SiteConfig) {

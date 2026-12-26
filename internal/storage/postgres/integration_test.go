@@ -7,6 +7,7 @@ import (
 	"github.com/LaokeQwQ/CheeseWAF/internal/storage"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	"os"
+	"strings"
 	"testing"
 	"time"
 )
@@ -50,6 +51,50 @@ func TestPostgreSQLManagementStoreIntegration(t *testing.T) {
 	if err := s.Health(ctx); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("ClaimReviewItemRollback", func(t *testing.T) {
+		item := &storage.ReviewItem{SiteID: "catalog", URI: "/items"}
+		if err := s.CreateReviewItem(ctx, item); err != nil {
+			t.Fatal(err)
+		}
+		// PostgreSQL accepts infinity, but dbTime cannot scan it into a Go timestamp.
+		if _, err := db.ExecContext(ctx, `UPDATE review_items SET decided_at='infinity' WHERE id=$1`, item.ID); err != nil {
+			t.Fatal(err)
+		}
+		if claim, err := s.ClaimReviewItem(ctx, item.ID, "allow"); claim != nil || err == nil || !strings.Contains(err.Error(), "decided_at") {
+			t.Fatalf("expected decided_at scan failure, claimed=%t err=%v", claim != nil, err)
+		}
+		// Repair only the timestamp: a leaked decision_claim would prevent this retry.
+		if _, err := db.ExecContext(ctx, `UPDATE review_items SET decided_at=NULL WHERE id=$1`, item.ID); err != nil {
+			t.Fatal(err)
+		}
+		claim, err := s.ClaimReviewItem(ctx, item.ID, "allow")
+		if err != nil || claim == nil || claim.Token == "" || claim.Item == nil || claim.Item.ID != item.ID || claim.Item.Status != "pending" {
+			t.Fatalf("retry did not claim pending item: claimed=%t err=%v", claim != nil, err)
+		}
+		if other, err := s.ClaimReviewItem(ctx, item.ID, "block_uri"); err != nil || other != nil {
+			t.Fatalf("second claim: claimed=%t err=%v", other != nil, err)
+		}
+		// Completion replaces decided_at, so make the unchanged created_at
+		// unreadable. Repairing just that column must allow the same token.
+		if _, err := db.ExecContext(ctx, `UPDATE review_items SET created_at='infinity' WHERE id=$1`, item.ID); err != nil {
+			t.Fatal(err)
+		}
+		decision := storage.ReviewDecision{Decision: "allow"}
+		if got, err := s.CompleteReviewItem(ctx, item.ID, claim.Token, decision); got != nil || err == nil || !strings.Contains(err.Error(), "created_at") {
+			t.Fatalf("expected completion created_at scan failure, item=%+v err=%v", got, err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE review_items SET created_at=$1 WHERE id=$2`, claim.Item.CreatedAt, item.ID); err != nil {
+			t.Fatal(err)
+		}
+		previous, err := s.GetReviewItem(ctx, item.ID)
+		if err != nil || previous == nil || previous.Status != "pending" || previous.Decision != "" || !previous.DecidedAt.IsZero() {
+			t.Fatalf("completion changed the item on scan failure: item=%+v err=%v", previous, err)
+		}
+		completed, err := s.CompleteReviewItem(ctx, item.ID, claim.Token, decision)
+		if err != nil || completed == nil || completed.Status != "allowed" || completed.Decision != "allow" {
+			t.Fatalf("complete review: item=%+v err=%v", completed, err)
+		}
+	})
 	site := &storage.Site{ID: "site-timestamp-precision", Name: "Timestamp precision", Domains: []string{"example.test"}, Upstreams: []string{"http://127.0.0.1:8080"}}
 	if err := s.CreateSite(ctx, site); err != nil {
 		t.Fatal(err)

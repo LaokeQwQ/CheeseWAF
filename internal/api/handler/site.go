@@ -1,11 +1,11 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/LaokeQwQ/CheeseWAF/internal/api/middleware"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -14,10 +14,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/LaokeQwQ/CheeseWAF/internal/api/middleware"
 	"github.com/LaokeQwQ/CheeseWAF/internal/config"
+	"github.com/LaokeQwQ/CheeseWAF/internal/review"
 	"github.com/LaokeQwQ/CheeseWAF/internal/storage"
 	"github.com/go-chi/chi/v5"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 const maxConfigVersionFiles = 20
@@ -265,7 +267,7 @@ func (h *Handler) syncSitesOrRollback(r *http.Request, rollback func() error) er
 		h.configMutationMu.Lock()
 		h.freezeConfigWritesLocked(fmt.Sprintf("site sync failed: %v; site store rollback failed: %v", err, rollbackErr))
 		h.configMutationMu.Unlock()
-		return fmt.Errorf("%w; rollback site store: %v", err, rollbackErr)
+		return &configReconciliationError{fmt.Errorf("%w; rollback site store: %v", err, rollbackErr)}
 	}
 	return err
 }
@@ -275,8 +277,38 @@ func (h *Handler) syncSites(r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	configSites := storage.SitesToConfig(sites)
-	_, err = h.commitConfigMutation(func(candidate *config.Config) error {
+	_, err = h.commitSites(storage.SitesToConfig(sites))
+	return err
+}
+
+// ReviewPayloadRules uses the same mutation lock and configuration commit
+// as a manual edit. Otherwise a delayed ListSites response could overwrite
+// a newer publication, or the next settings save could drop the new rule.
+func (h *Handler) ReviewPayloadRules() *review.PayloadRules {
+	return &review.PayloadRules{
+		Store: h.Store, SiteLock: &h.siteMutationMu, Publish: h.commitSites, RequireAutoAgree: true,
+		CheckWrite: func() error {
+			h.configMutationMu.RLock()
+			defer h.configMutationMu.RUnlock()
+			return h.checkConfigWritableLocked()
+		},
+	}
+}
+
+// configReconciliationError marks a change that may still be visible.
+// A plain rejection or a confirmed restoration needs no second publication;
+// only an unresolved write must keep a claim pending until reconciliation.
+type configReconciliationError struct{ error }
+
+func (e *configReconciliationError) Unwrap() error { return e.error }
+
+func needsConfigReconciliation(err error) bool {
+	var unresolved *configReconciliationError
+	return errors.As(err, &unresolved)
+}
+
+func (h *Handler) commitSites(configSites []config.SiteConfig) (bool, error) {
+	_, err := h.commitConfigMutation(func(candidate *config.Config) error {
 		if err := h.preservePersistedRestartOnlyConfig(candidate); err != nil {
 			return err
 		}
@@ -288,7 +320,7 @@ func (h *Handler) syncSites(r *http.Request) error {
 		}
 		return h.OnSitesChanged(candidate.Sites)
 	})
-	return err
+	return err == nil || needsConfigReconciliation(err), err
 }
 
 // preservePersistedRestartOnlyConfig keeps file values that are intentionally
@@ -390,8 +422,16 @@ func (h *Handler) persistConfigCandidateLocked(candidate *config.Config) error {
 	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("read previous config: %w", err)
 	}
+	missing := os.IsNotExist(err)
 	if err := config.Save(h.ConfigPath, candidate); err != nil {
-		return err
+		// Replacement can involve moving the old file aside on Windows.
+		// Never infer the final state from the write error alone.
+		current, readErr := os.ReadFile(h.ConfigPath)
+		if (missing && os.IsNotExist(readErr)) || (!missing && readErr == nil && bytes.Equal(current, previous)) {
+			return err
+		}
+		h.freezeConfigWritesLocked(fmt.Sprintf("config save failed: %v; previous file could not be confirmed", err))
+		return &configReconciliationError{err}
 	}
 	if len(previous) == 0 {
 		return nil
@@ -399,7 +439,7 @@ func (h *Handler) persistConfigCandidateLocked(candidate *config.Config) error {
 	if err := h.writeConfigVersion(previous, candidate); err != nil {
 		if rollbackErr := writeConfigBytesAtomic(h.ConfigPath, previous); rollbackErr != nil {
 			h.freezeConfigWritesLocked(fmt.Sprintf("version save failed: %v; config rollback failed: %v", err, rollbackErr))
-			return fmt.Errorf("save config version: %w; rollback config: %v", err, rollbackErr)
+			return &configReconciliationError{fmt.Errorf("save config version: %w; rollback config: %v", err, rollbackErr)}
 		}
 		return fmt.Errorf("save config version: %w", err)
 	}
@@ -534,6 +574,16 @@ func (h *Handler) freezeConfigWritesLocked(reason string) {
 	}
 }
 
+func (h *Handler) checkConfigWritableLocked() error {
+	if h.configWriteFrozen {
+		return fmt.Errorf("configuration writes are frozen: %s", h.configFreezeReason)
+	}
+	if ok, reason := h.clusterConfigWritable("zh-CN"); !ok {
+		return fmt.Errorf("cluster protection mode: %s", reason)
+	}
+	return nil
+}
+
 func (h *Handler) commitConfigMutation(mutate func(*config.Config) error, applyRuntime func(*config.Config) error) (*config.Config, error) {
 	h.protectionMaterializationMu.RLock()
 	defer h.protectionMaterializationMu.RUnlock()
@@ -541,11 +591,8 @@ func (h *Handler) commitConfigMutation(mutate func(*config.Config) error, applyR
 	defer h.configPersistMu.Unlock()
 	h.configMutationMu.Lock()
 	defer h.configMutationMu.Unlock()
-	if h.configWriteFrozen {
-		return nil, fmt.Errorf("configuration writes are frozen: %s", h.configFreezeReason)
-	}
-	if ok, reason := h.clusterConfigWritable("zh-CN"); !ok {
-		return nil, fmt.Errorf("cluster protection mode: %s", reason)
+	if err := h.checkConfigWritableLocked(); err != nil {
+		return nil, err
 	}
 	// Keep an independent previous snapshot for rollback; do not rely on h.currentConfig()
 	// after applyRuntime may have mutated shared nested pointers.
@@ -573,7 +620,7 @@ func (h *Handler) commitConfigMutation(mutate func(*config.Config) error, applyR
 		if err := applyRuntime(candidate); err != nil {
 			if rollbackErr := applyRuntime(previous); rollbackErr != nil {
 				h.freezeConfigWritesLocked(fmt.Sprintf("runtime apply failed: %v; runtime rollback failed: %v", err, rollbackErr))
-				return nil, fmt.Errorf("apply runtime config: %w; rollback runtime config: %v", err, rollbackErr)
+				return nil, &configReconciliationError{fmt.Errorf("apply runtime config: %w; rollback runtime config: %v", err, rollbackErr)}
 			}
 			return nil, fmt.Errorf("apply runtime config: %w", err)
 		}
@@ -582,13 +629,14 @@ func (h *Handler) commitConfigMutation(mutate func(*config.Config) error, applyR
 		if applyRuntime != nil {
 			if rollbackErr := applyRuntime(previous); rollbackErr != nil {
 				h.freezeConfigWritesLocked(fmt.Sprintf("config save failed: %v; runtime rollback failed: %v", err, rollbackErr))
-				return nil, fmt.Errorf("save config: %w; rollback runtime config: %v", err, rollbackErr)
+				return nil, &configReconciliationError{fmt.Errorf("save config: %w; rollback runtime config: %v", err, rollbackErr)}
 			}
 		}
 		return nil, err
 	}
 	if err := h.publishConfig(candidate); err != nil {
-		return nil, err
+		// Persistence and runtime application have already succeeded.
+		return nil, &configReconciliationError{err}
 	}
 	return candidate, nil
 }

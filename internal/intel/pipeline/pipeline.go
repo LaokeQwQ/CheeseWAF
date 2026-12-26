@@ -154,7 +154,11 @@ func New(config Config) (*Pipeline, error) {
 // replayed items, evaluates trust per item, extracts, compiles, and estimates
 // impact. It always returns the candidates it produced; a non-nil error
 // summarizes bounded per-item rejections and must not be read as "no
-// candidates". Nothing is persisted or activated.
+// candidates". If a transient extraction/cancellation error occurs, dedupe
+// state for the batch is not committed and a retry may return candidates that
+// were already returned by the partial attempt. Candidate IDs are deterministic
+// for a fixed item and rule; consumers should upsert by Candidate.ID. Nothing
+// is persisted or activated by this method.
 func (p *Pipeline) Ingest(ctx context.Context, sourceID string, body []byte, sequence uint64, scope intel.Scope) ([]Candidate, error) {
 	if ctx == nil {
 		return nil, fmt.Errorf("%w: context is required", ErrInvalid)
@@ -173,8 +177,54 @@ func (p *Pipeline) Ingest(ctx context.Context, sourceID string, body []byte, seq
 	if err != nil {
 		return nil, err
 	}
-	accepted, rejected := p.dedupe.Filter(source.ID, sequence, items)
-	issues := make([]error, 0, len(rejected))
+	sources := p.registry.IntelSources()
+	candidates := make([]Candidate, 0, len(items))
+	issues := make([]error, 0)
+	var transientErr error
+	_, rejected, filterErr := p.dedupe.FilterWithCommit(source.ID, sequence, items, func(accepted []feed.FeedItem) error {
+		for _, feedItem := range accepted {
+			if err := ctx.Err(); err != nil {
+				transientErr = err
+				return err
+			}
+			item := mapItem(feedItem)
+			item, decision := p.trustDecision(item, sources)
+			if !decision.Allowed {
+				issues = append(issues, fmt.Errorf("%w: item %q: %s", ErrQuarantined, item.ID, decision.Reason))
+				continue
+			}
+
+			extractions, err := p.extractor.Extract(ctx, item)
+			if err != nil {
+				issue := fmt.Errorf("%w: item %q: %w", ErrExtractionFailed, item.ID, err)
+				issues = append(issues, issue)
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					transientErr = ctxErr
+					return ctxErr
+				}
+				if transientErr == nil {
+					transientErr = issue
+				}
+				continue
+			}
+			if err := ctx.Err(); err != nil {
+				transientErr = err
+				return err
+			}
+			built, itemIssues := p.buildCandidates(ctx, item, decision, extractions, scope)
+			candidates = append(candidates, built...)
+			issues = append(issues, itemIssues...)
+			if err := ctx.Err(); err != nil {
+				transientErr = err
+				return err
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			transientErr = err
+			return err
+		}
+		return transientErr
+	})
 	for _, rejection := range rejected {
 		label := strings.TrimSpace(rejection.Item.ExternalID)
 		if label == "" {
@@ -186,28 +236,14 @@ func (p *Pipeline) Ingest(ctx context.Context, sourceID string, body []byte, seq
 		}
 		issues = append(issues, fmt.Errorf("%w: source %q item %q: %w", ErrInvalid, source.ID, label, rejection.Err))
 	}
-
-	sources := p.registry.IntelSources()
-	candidates := make([]Candidate, 0, len(accepted))
-	for _, feedItem := range accepted {
-		if err := ctx.Err(); err != nil {
-			return candidates, err
-		}
-		item := mapItem(feedItem)
-		item, decision := p.trustDecision(item, sources)
-		if !decision.Allowed {
-			issues = append(issues, fmt.Errorf("%w: item %q: %s", ErrQuarantined, item.ID, decision.Reason))
-			continue
-		}
-
-		extractions, err := p.extractor.Extract(ctx, item)
-		if err != nil {
-			issues = append(issues, fmt.Errorf("%w: item %q: %w", ErrExtractionFailed, item.ID, err))
-			continue
-		}
-		built, itemIssues := p.buildCandidates(ctx, item, decision, extractions, scope)
-		candidates = append(candidates, built...)
-		issues = append(issues, itemIssues...)
+	if err := ctx.Err(); err != nil {
+		return candidates, err
+	}
+	if filterErr != nil && transientErr == nil {
+		// FilterWithCommit currently returns only callback errors. Preserve an
+		// unexpected one in the public error rather than silently committing or
+		// dropping it if that contract changes later.
+		issues = append(issues, filterErr)
 	}
 	return candidates, joinIssues(issues)
 }

@@ -7,6 +7,10 @@ import (
 	"time"
 )
 
+// ReviewDecisionClaimLease bounds how long an abandoned decision reservation
+// blocks a retry. Active manual and automatic decisions renew their lease.
+const ReviewDecisionClaimLease = 2 * time.Minute
+
 // LogEntry represents a single WAF log entry (attack or access).
 // WAF 日志条目（攻击日志或访问日志）。
 type LogEntry struct {
@@ -166,10 +170,38 @@ type ReviewStore interface {
 	ClaimReviewItem(ctx context.Context, id, decision string) (*ReviewDecisionClaim, error)
 	ReleaseReviewItem(ctx context.Context, id, token string) error
 	CompleteReviewItem(ctx context.Context, id, token string, decision ReviewDecision) (*ReviewItem, error)
+	// DecidePendingReviewItem only finalizes an automatic decision while the
+	// item is still pending and unclaimed by a manual reviewer.
+	DecidePendingReviewItem(ctx context.Context, id string, decision ReviewDecision) (*ReviewItem, error)
 	DecideReviewItem(ctx context.Context, id string, decision ReviewDecision) (*ReviewItem, error)
 	UpsertSitePromote(ctx context.Context, siteID string, until time.Time) error
 	ListSitePromotes(ctx context.Context) (map[string]time.Time, error)
 	DeleteSitePromote(ctx context.Context, siteID string) error
+}
+
+// ReviewClaimRecoveryStore is implemented by durable stores that support
+// reclaiming an abandoned automatic-review lease. It stays separate from
+// ReviewStore so lightweight test stores and external adapters remain source
+// compatible; callers can use it when the capability is available.
+type ReviewClaimRecoveryStore interface {
+	RecoverExpiredReviewClaims(ctx context.Context, before time.Time, batchSize int) ([]ReviewItem, error)
+}
+
+// ReviewAutomaticClaimStore marks claims created by the automatic review
+// worker. Startup recovery must never reinterpret an expired manual decision
+// claim as permission to run AutoAgree.
+type ReviewAutomaticClaimStore interface {
+	ClaimReviewItemForAutomation(ctx context.Context, id, decision string) (*ReviewDecisionClaim, error)
+}
+
+// ReviewClaimOwnershipStore lets cleanup distinguish a live reservation from
+// an expired/replaced token before undoing an external side effect.
+type ReviewClaimOwnershipStore interface {
+	OwnsReviewItemClaim(ctx context.Context, id, token string, now time.Time) (bool, error)
+}
+
+type ReviewClaimRenewalStore interface {
+	RenewReviewItemClaim(ctx context.Context, id, token string) (bool, error)
 }
 
 type ReviewItem struct {
@@ -228,6 +260,9 @@ type ReviewDecision struct {
 type ReviewDecisionClaim struct {
 	Item  *ReviewItem
 	Token string
+	// ExpiresAt is the persisted lease deadline. Long-running callers should
+	// renew before expiry; completing/releasing with an old token is fenced.
+	ExpiresAt time.Time
 }
 
 // NotificationStore manages persistent, user-scoped management notifications.

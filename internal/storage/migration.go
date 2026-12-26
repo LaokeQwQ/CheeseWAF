@@ -6,13 +6,19 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 )
 
 // ErrSQLiteSchemaTooNew means the database was written by a newer CheeseWAF
 // version and must not be opened by this binary.
 var ErrSQLiteSchemaTooNew = errors.New("newer SQLite schema version")
 
-const sqliteSchemaVersion = 7
+const sqliteSchemaVersion = 9
+
+// CurrentSQLiteSchemaVersion is the latest management SQLite schema supported
+// by this build. Higher-level migration snapshots use this value to stay in
+// lockstep with the runtime database migrations.
+const CurrentSQLiteSchemaVersion = sqliteSchemaVersion
 
 type sqliteMigration struct {
 	version int
@@ -55,6 +61,16 @@ var sqliteMigrations = []sqliteMigration{
 		version: 7,
 		name:    "passkey administrative audit",
 		apply:   migrateSQLitePasskeyAudit,
+	},
+	{
+		version: 8,
+		name:    "review decision claim leases",
+		apply:   migrateSQLiteReviewDecisionClaimLeases,
+	},
+	{
+		version: 9,
+		name:    "automatic review claim marker",
+		apply:   migrateSQLiteAutomaticReviewClaimMarker,
 	},
 }
 
@@ -153,6 +169,27 @@ func migrateSQLiteInitialSchema(ctx context.Context, tx *sql.Tx) error {
 func migrateSQLiteReviewDecisionClaims(ctx context.Context, tx *sql.Tx) error {
 	return ensureColumns(ctx, tx, "review_items", []sqliteColumnMigration{
 		{column: "decision_claim", statement: `ALTER TABLE review_items ADD COLUMN decision_claim TEXT NOT NULL DEFAULT ''`},
+	})
+}
+
+func migrateSQLiteReviewDecisionClaimLeases(ctx context.Context, tx *sql.Tx) error {
+	if err := ensureColumns(ctx, tx, "review_items", []sqliteColumnMigration{
+		{column: "decision_claim_expires_at", statement: `ALTER TABLE review_items ADD COLUMN decision_claim_expires_at TEXT NOT NULL DEFAULT ''`},
+	}); err != nil {
+		return err
+	}
+	// Give in-flight owners from the previous schema a short grace period. A
+	// process that already knows its token may finish before another owner can
+	// reclaim it; abandoned claims then become recoverable.
+	_, err := tx.ExecContext(ctx, `UPDATE review_items SET decision_claim_expires_at=? WHERE decision_claim<>'' AND decision_claim_expires_at=''`, formatTime(time.Now().UTC().Add(ReviewDecisionClaimLease)))
+	return err
+}
+
+func migrateSQLiteAutomaticReviewClaimMarker(ctx context.Context, tx *sql.Tx) error {
+	// Claims created before provenance was recorded may belong to a human.
+	// Leave them at the false default: an unknown intent is never auto-replayed.
+	return ensureColumns(ctx, tx, "review_items", []sqliteColumnMigration{
+		{column: "decision_claim_auto", statement: `ALTER TABLE review_items ADD COLUMN decision_claim_auto INTEGER NOT NULL DEFAULT 0`},
 	})
 }
 

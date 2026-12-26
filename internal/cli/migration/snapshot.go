@@ -21,12 +21,13 @@ import (
 	"github.com/LaokeQwQ/CheeseWAF/internal/config"
 	"github.com/LaokeQwQ/CheeseWAF/internal/setup"
 	setupmigration "github.com/LaokeQwQ/CheeseWAF/internal/setup/migration"
-	"gopkg.in/yaml.v3"
+	"github.com/LaokeQwQ/CheeseWAF/internal/storage"
+	"go.yaml.in/yaml/v4"
 )
 
 const (
 	managementSnapshotVersion      = 1
-	supportedSQLiteSchemaVersion   = 7
+	supportedSQLiteSchemaVersion   = storage.CurrentSQLiteSchemaVersion
 	securityArtifactSnapshotMaxLen = 32 << 20
 )
 
@@ -74,7 +75,7 @@ var managementTableSpecs = []managementTableSpec{
 	{name: "users", columns: []string{"id", "username", "password_hash", "role", "two_fa_enabled", "two_fa_secret", "created_at", "updated_at", "credential_epoch"}, orderBy: []string{"id"}, importToPG: true, booleans: stringSet("two_fa_enabled")},
 	{name: "admin_sessions", columns: []string{"id", "user_id", "username", "role", "issued_at", "expires_at", "revoked_at", "created_at", "updated_at", "credential_epoch"}, orderBy: []string{"id"}},
 	{name: "notifications", columns: []string{"id", "user_id", "type", "title", "message", "target", "is_read", "is_pinned", "created_at", "updated_at"}, orderBy: []string{"id"}, importToPG: true, booleans: stringSet("is_read", "is_pinned")},
-	{name: "review_items", columns: []string{"id", "trace_id", "site_id", "client_ip", "method", "uri", "category", "severity", "payload", "protection_level", "shape", "source", "param_name", "fingerprint", "status", "ai_verdict", "decided_by_subject", "decided_by_name", "decided_by_role", "decided_at", "decision", "applied_rule_id", "decision_claim", "created_at"}, orderBy: []string{"id"}, importToPG: true, nullEmpty: stringSet("decided_at")},
+	{name: "review_items", columns: []string{"id", "trace_id", "site_id", "client_ip", "method", "uri", "category", "severity", "payload", "protection_level", "shape", "source", "param_name", "fingerprint", "status", "ai_verdict", "decided_by_subject", "decided_by_name", "decided_by_role", "decided_at", "decision", "applied_rule_id", "decision_claim", "decision_claim_expires_at", "decision_claim_auto", "created_at"}, orderBy: []string{"id"}, importToPG: true, booleans: stringSet("decision_claim_auto"), nullEmpty: stringSet("decided_at", "decision_claim_expires_at")},
 	{name: "site_promotes", columns: []string{"site_id", "until_at"}, orderBy: []string{"site_id"}, importToPG: true},
 	{name: "totp_consumed", columns: []string{"user_id", "counter", "expires_at", "created_at"}, orderBy: []string{"user_id", "counter"}, importToPG: true},
 	{name: "user_username_repairs", columns: []string{"id", "user_id", "old_username", "new_username", "actor", "reason", "revoked_sessions", "created_at"}, orderBy: []string{"id"}, importToPG: true},
@@ -456,7 +457,7 @@ func canonicalProductionValue(column string, value any) (snapshotCell, error) {
 	if value == nil {
 		return snapshotCell{Kind: "null"}, nil
 	}
-	if column == "enable_ssl" || column == "waf_enabled" || column == "enabled" || column == "two_fa_enabled" || column == "backup_eligible" || column == "is_read" || column == "is_pinned" {
+	if column == "enable_ssl" || column == "waf_enabled" || column == "enabled" || column == "two_fa_enabled" || column == "backup_eligible" || column == "is_read" || column == "is_pinned" || column == "decision_claim_auto" {
 		boolean, ok := canonicalDatabaseBool(value)
 		if !ok {
 			return snapshotCell{}, errors.New("invalid production boolean")

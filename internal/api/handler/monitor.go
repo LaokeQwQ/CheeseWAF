@@ -30,10 +30,6 @@ var prometheusMetricCategories = map[string]struct{}{
 	"xss": {}, "xxe": {},
 }
 
-type logCounter interface {
-	Count(context.Context, storage.LogFilter) (int64, bool, error)
-}
-
 type validateRequestPayload struct {
 	Method        string            `json:"method"`
 	Path          string            `json:"path"`
@@ -129,64 +125,35 @@ func (h *Handler) monitorSnapshot(r *http.Request) monitor.Snapshot {
 }
 
 func (h *Handler) monitorSnapshotFromContext(ctx context.Context) monitor.Snapshot {
-	logs, total, ok := h.queryLogsWithTotalContext(ctx, storage.LogFilter{Limit: 1000})
-	snapshot := monitor.Collect(h.StartedAt, len(h.currentConfig().Sites), logs, map[string]int64{
-		"data": h.cachedDirSize(h.currentConfig().Setup.DataDir),
-		"logs": h.cachedDirSize(logDir(h.currentConfig().Logging.Output.File.Path)),
+	// Use the same grouped read as remote write. The single bounded sample
+	// supplies status/category dimensions and all three totals on fallback.
+	totals, supported, err := storage.ReadLogTotals(ctx, h.Sink)
+	logs := h.queryLogsFromContext(ctx, storage.LogFilter{Limit: 1000})
+	cfg := h.currentConfig()
+	snapshot := monitor.Collect(h.StartedAt, len(cfg.Sites), logs, map[string]int64{
+		"data": h.cachedDirSize(cfg.Setup.DataDir),
+		"logs": h.cachedDirSize(logDir(cfg.Logging.Output.File.Path)),
 	})
-	if ok {
-		snapshot.Requests = intFromTotal(total)
-		if blocked, ok := h.logCountFromContext(ctx, storage.LogFilter{Action: "block"}); ok {
-			snapshot.Blocked = intFromTotal(blocked)
-		}
-		if challenges, ok := h.logCountFromContext(ctx, storage.LogFilter{Action: "challenge"}); ok {
-			snapshot.Challenges = intFromTotal(challenges)
-		}
+	if err == nil && supported {
+		snapshot.Requests = intFromTotal(totals.Requests)
+		snapshot.Blocked = intFromTotal(totals.Blocked)
+		snapshot.Challenges = intFromTotal(totals.Challenges)
 	}
 	return snapshot
 }
 
 func (h *Handler) recentLogs(r *http.Request, limit int) []storage.LogEntry {
-	logs, _, _ := h.queryLogsWithTotal(r, storage.LogFilter{Limit: limit})
-	return logs
-}
-
-func (h *Handler) logCount(r *http.Request, filter storage.LogFilter) (int64, bool) {
-	return h.logCountFromContext(r.Context(), filter)
-}
-
-func (h *Handler) logCountFromContext(ctx context.Context, filter storage.LogFilter) (int64, bool) {
-	if h.Sink == nil {
-		return 0, false
-	}
-	if counter, ok := h.Sink.(logCounter); ok {
-		total, supported, err := counter.Count(ctx, filter)
-		if err == nil && supported {
-			return total, true
-		}
-	}
-	filter.Limit = 1
-	_, total, ok := h.queryLogsWithTotalContext(ctx, filter)
-	return total, ok
-}
-
-func (h *Handler) queryLogsWithTotal(r *http.Request, filter storage.LogFilter) ([]storage.LogEntry, int64, bool) {
-	return h.queryLogsWithTotalContext(r.Context(), filter)
-}
-
-func (h *Handler) queryLogsWithTotalContext(ctx context.Context, filter storage.LogFilter) ([]storage.LogEntry, int64, bool) {
-	if h.Sink == nil {
-		return nil, 0, false
-	}
-	logs, total, err := h.Sink.Query(ctx, filter)
-	if err != nil {
-		return nil, 0, false
-	}
-	return logs, total, true
+	return h.queryLogsFromContext(r.Context(), storage.LogFilter{Limit: limit})
 }
 
 func (h *Handler) queryLogsFromContext(ctx context.Context, filter storage.LogFilter) []storage.LogEntry {
-	logs, _, _ := h.queryLogsWithTotalContext(ctx, filter)
+	if h.Sink == nil {
+		return nil
+	}
+	logs, _, err := h.Sink.Query(ctx, filter)
+	if err != nil {
+		return nil
+	}
 	return logs
 }
 

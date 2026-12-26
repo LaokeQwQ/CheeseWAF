@@ -14,7 +14,7 @@ GO           := go
 GOFLAGS      := -trimpath
 CGO_ENABLED  := 0
 
-.PHONY: all build build-cli run test test-go semantic-bench semantic-bench-report web-test web-build security-corpus security-corpus-http security-gate corpus-governance evaluation-split evaluation-replay evaluation-lock blind-lab blind-lab-test lint clean dev help
+.PHONY: all build build-cli run test test-go semantic-bench semantic-bench-report web-test web-build security-corpus security-corpus-http security-gate corpus-governance evaluation-split evaluation-replay evaluation-lock blind-lab blind-lab-test waf2026-controls lint clean dev help
 
 ## help: Show this help message
 help:
@@ -30,6 +30,7 @@ help:
 	@echo "  make web-build   Build the web dashboard"
 	@echo "  make security-corpus      Run curated semantic corpus against analyzer"
 	@echo "  make corpus-governance   Validate and classify all semantic JSONL corpora"
+	@echo "  make waf2026-controls SOURCE=.../normal_requests.jsonl.gz  Import 2026 protocol controls"
 	@echo "  make evaluation-split    Build a manifest-bound train/validation/blind split (CORPUS=..., SPLIT_CONFIG=..., GOVERNANCE_MANIFEST=..., optional GOVERNANCE_FORMAL=..., OUTPUT=...)"
 	@echo "  make evaluation-replay   Replay one governed split with an independently stored artifact hash (CORPUS=..., GOVERNANCE_MANIFEST=..., EVALUATION_SPLIT=..., EXPECTED_ARTIFACT_SHA256=..., optional OUTPUT=...)"
 	@echo "  make evaluation-lock     Capture a first-use lock record for a governed split (CORPUS=..., GOVERNANCE_MANIFEST=..., EVALUATION_SPLIT=..., LOCK_OUTPUT=...)"
@@ -107,7 +108,7 @@ build-darwin:
 ## build-all: Build for all platforms (Linux amd64/arm64, macOS amd64/arm64, Windows amd64/arm64, LoongArch)
 build-all:
 	@echo "Building for all platforms..."
-	@for goos in linux darwin windows; do \
+	@set -e; for goos in linux darwin windows; do \
 		for goarch in amd64 arm64; do \
 			ext=""; \
 			if [ "$$goos" = "windows" ]; then ext=".exe"; fi; \
@@ -174,6 +175,11 @@ eval-shards:
 ## corpus-governance: Run read-only corpus governance into a temporary directory
 corpus-governance:
 	bash scripts/ci/run-corpus-governance.sh
+
+## waf2026-controls: Import the cleaned 2026 normal protocol controls (SOURCE=...)
+waf2026-controls:
+	@if [ -z "$(SOURCE)" ]; then echo "SOURCE is required (path to normal_requests.jsonl.gz)" >&2; exit 1; fi
+	python scripts/corpus/import_waf2026_controls.py --source "$(SOURCE)"
 
 ## evaluation-split: Build a complete, group-aware independent evaluation artifact
 evaluation-split:

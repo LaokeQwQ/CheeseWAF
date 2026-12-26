@@ -6,52 +6,45 @@
  *  - why the risk is accepted for CheeseWAF today
  *  - the follow-up that removes the allowlist entry
  *
- * SPA (Vite + React 18 + pure shadcn/Radix) does not use React Router RSC / SSR
- * single-fetch action pipelines. The only remaining high finding
- * (GHSA-qwww-vcr4-c8h2) is fixed in react-router 8.3.0, which requires
- * React >=19.2.7 and dropping react-router-dom.
+ * Currently empty: the React Router 8 migration removed the last exception.
  */
-import { execFileSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 
 /** @type {Record<string, { reason: string; followUp: string }>} */
-const ALLOWLIST = {
-  "GHSA-QWWW-VCR4-C8H2": {
-    reason:
-      "RSC-mode CSRF in react-router 7.12–8.2; CheeseWAF admin is a client-only SPA without RSC/SSR actions.",
-    followUp:
-      "Upgrade to React 19.2.7+ and react-router 8.3.0 (design system no longer blocks React 19).",
-  },
-};
+const ALLOWLIST = {};
 
-function runNpmAuditJson() {
-  // Prefer PATH resolution without shell to avoid Windows arg concatenation warnings.
-  const npmCmd = process.platform === "win32" ? "npm.cmd" : "npm";
-  try {
-    return execFileSync(npmCmd, ["audit", "--json"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-  } catch (error) {
-    // npm audit exits non-zero when findings exist; JSON is still on stdout.
-    const stdout = error && typeof error === "object" ? error.stdout : "";
-    return String(stdout ?? "");
-  }
+function runNpmAudit() {
+  const options = { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 16 * 1024 * 1024 };
+  // Windows ships npm as a .cmd shim. Only pass a constant command to the shell.
+  return process.platform === "win32"
+    ? spawnSync("npm audit --json --include=dev", { ...options, shell: true })
+    : spawnSync("npm", ["audit", "--json", "--include=dev"], options);
 }
 
-function main() {
-  const raw = runNpmAuditJson();
-  if (!raw.trim()) {
-    console.error("npm audit produced no JSON output");
-    process.exit(2);
+function evaluateAudit({ status, stdout, error }) {
+  // Exit 1 can mean findings OR a registry error. Only accept a complete report.
+  if (error || (status !== 0 && status !== 1)) {
+    throw new Error(`npm audit failed to run (${error?.code ?? status ?? "interrupted"})`);
   }
-
-  const report = JSON.parse(raw);
-  const vulns = report.vulnerabilities ?? {};
+  let report;
+  try {
+    report = JSON.parse(stdout);
+  } catch {
+    throw new Error("npm audit produced invalid JSON");
+  }
+  const vulns = report?.vulnerabilities;
+  if (report?.error || !vulns || typeof vulns !== "object" || Array.isArray(vulns)
+    || (status === 1 && Object.keys(vulns).length === 0)) {
+    throw new Error("npm audit did not return a usable report");
+  }
   const blocking = [];
   const allowed = [];
 
   for (const [name, entry] of Object.entries(vulns)) {
-    const severity = String(entry.severity ?? "").toLowerCase();
+    const severity = String(entry?.severity ?? "").toLowerCase();
+    if (!["info", "low", "moderate", "high", "critical"].includes(severity)) {
+      throw new Error("npm audit reported an invalid severity");
+    }
     if (severity !== "high" && severity !== "critical") {
       continue;
     }
@@ -93,6 +86,11 @@ function main() {
     blocking.push({ name, severity, ids: [...ids], via: ghsas });
   }
 
+  return { allowed, blocking };
+}
+
+function main() {
+  const { allowed, blocking } = evaluateAudit(runNpmAudit());
   if (allowed.length) {
     console.log("Allowed high/critical findings (documented):");
     for (const item of allowed) {
@@ -111,10 +109,16 @@ function main() {
     for (const item of blocking) {
       console.error(`- ${item.name} (${item.severity}) ids=${item.ids.join(",")}`);
     }
-    process.exit(1);
+    return 1;
   }
 
   console.log("web npm audit gate passed (no unallowlisted high/critical).");
+  return 0;
 }
 
-main();
+try {
+  process.exitCode = main();
+} catch (error) {
+  console.error(error.message);
+  process.exitCode = 2;
+}

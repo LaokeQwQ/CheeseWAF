@@ -2,7 +2,7 @@ import type { Translator } from '@/i18n';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Badge, Button, Input, Switch, toast } from '@/components/ui';
 import { useMutation, useQuery } from '@tanstack/react-query';
-import { Bot, ChevronDown, ChevronUp, Send, X } from 'lucide-react';
+import { ArrowUpRight, ChartNoAxesCombined, ChevronDown, ChevronUp, Send, Settings2, ShieldCheck, Sparkles, X } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
 import { APIRequestError, approveAIApproval, askAIAssistantStream, continueAIApprovalStream, fetchAIApprovals, fetchAITools, rejectAIApproval } from '../../api/client';
 import type { AIApprovalRequest, AIAssistantReply, AIAssistantTraceEvent, AIToolExecution } from '../../types/api';
@@ -374,7 +374,7 @@ export default function AIAssistant({ initialOpen = false }: AIAssistantProps) {
   ];
 
   useEffect(() => {
-    if (!open || !threadRef.current) {
+    if (!open || !threadRef.current || !messages.length) {
       return;
     }
     const thread = threadRef.current;
@@ -477,17 +477,22 @@ export default function AIAssistant({ initialOpen = false }: AIAssistantProps) {
       label={t('assistant.title')}
       expanded={open}
       controls={renderPanel ? 'cheesewaf-ai-assistant-panel' : undefined}
-      className={[
-        renderPanel ? 'ai-fab-open' : '',
-        assistantBusy ? 'ai-fab-working' : '',
-      ].filter(Boolean).join(' ')}
+      busy={assistantBusy}
       onActivate={toggleAssistant}
     >
       {renderPanel && (
         <section
           id="cheesewaf-ai-assistant-panel"
           role="dialog"
+          tabIndex={-1}
           aria-modal="false"
+          inert={!open}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape' && !event.nativeEvent.isComposing) {
+              event.stopPropagation();
+              closeAssistant();
+            }
+          }}
           aria-label={t('assistant.title')}
           className={open ? 'ai-assistant-panel' : 'ai-assistant-panel ai-assistant-panel-closing'}
           onAnimationEnd={(event) => {
@@ -498,8 +503,8 @@ export default function AIAssistant({ initialOpen = false }: AIAssistantProps) {
           }}
         >
           <header>
-            <strong>{t('assistant.title')}</strong>
-            {tools?.length ? <Badge variant="secondary">{t('assistant.toolsAvailable', { count: tools.length })}</Badge> : null}
+            <strong><Sparkles size={18} aria-hidden="true" />{t('assistant.title')}</strong>
+            {tools?.length ? <Badge className="assistant-tool-badge" variant="secondary">{t('assistant.toolsAvailable', { count: tools.length })}</Badge> : null}
             <button
               className="assistant-close-button"
               type="button"
@@ -517,18 +522,19 @@ export default function AIAssistant({ initialOpen = false }: AIAssistantProps) {
           <div className="assistant-thread" ref={threadRef} aria-live="polite">
             {messages.length === 0 && (
               <section className="assistant-empty-state">
-                <span className="assistant-empty-icon"><Bot size={30} /></span>
                 <strong>{t('assistant.emptyTitle')}</strong>
                 <p>{t('assistant.emptyHint')}</p>
                 <div className="assistant-quick-prompts">
-                  {assistantQuickPrompts(t).map((prompt) => (
+                  {assistantQuickPrompts(t).map(({ prompt, icon: Icon }) => (
                     <button
                       key={prompt}
                       type="button"
                       disabled={assistantBusy}
                       onClick={() => sendMessage(prompt)}
                     >
-                      {prompt}
+                      <Icon size={17} aria-hidden="true" />
+                      <span>{prompt}</span>
+                      <ArrowUpRight size={15} aria-hidden="true" />
                     </button>
                   ))}
                 </div>
@@ -758,7 +764,7 @@ export default function AIAssistant({ initialOpen = false }: AIAssistantProps) {
               placeholder={t('assistant.placeholder')}
               onChange={(event) => setDraft(event.target.value)}
               onKeyDown={(event) => {
-                if (event.key === 'Enter' && !event.shiftKey) {
+                if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
                   event.preventDefault();
                   submit();
                 }
@@ -776,9 +782,9 @@ export default function AIAssistant({ initialOpen = false }: AIAssistantProps) {
 
 function assistantQuickPrompts(t: Translator) {
   return [
-    t('assistant.quickToday'),
-    t('assistant.quickWeek'),
-    t('assistant.quickSettings'),
+    { prompt: t('assistant.quickToday'), icon: ShieldCheck },
+    { prompt: t('assistant.quickWeek'), icon: ChartNoAxesCombined },
+    { prompt: t('assistant.quickSettings'), icon: Settings2 },
   ];
 }
 

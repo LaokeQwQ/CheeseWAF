@@ -1,31 +1,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent, type PointerEvent } from 'react';
 import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
-import { Navigate, useLocation, useNavigate } from 'react-router-dom';
-import { AlertTriangle, Clock3, Droplets, Fingerprint, Heart, Languages, Leaf, LockKeyhole, Monitor, MoveRight, Paintbrush, Palette, RefreshCcw, Server, ShieldCheck, Sun, UserRound, WifiOff, X } from 'lucide-react';
+import { Navigate, useLocation, useNavigate } from 'react-router';
+import { ArrowRight, Fingerprint, MoveRight, RefreshCcw, ShieldCheck, X } from 'lucide-react';
 import {
   Button,
   Dialog,
   DialogContent,
   DialogDescription,
   DialogTitle,
-  Input,
-  Label,
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
   toast,
 } from '@/components/ui';
-import { APIRequestError, beginPasskeyLogin, fetchLoginCaptcha, fetchLoginOptions, fetchPasskeyOptions, fetchSession, finishPasskeyLogin, isAuthenticatedFlag, login, sanitizeInternalReturnPath, verifyLoginCaptcha } from '../../api/client';
+import { APIRequestError, beginPasskeyLogin, fetchLoginCaptcha, fetchPasskeyOptions, fetchSession, finishPasskeyLogin, isAuthenticatedFlag, login, sanitizeInternalReturnPath, verifyLoginCaptcha } from '../../api/client';
 import { isPasskeyCancellation, isPasskeySupported, parsePasskeyRequestOptions, passkeyCredentialToJSON } from '../../utils/webauthn';
 import { safeImageDataUri } from '../../features/captcha/protocol';
 import BrandLogo from '../../components/BrandLogo';
 import { CapLoginCaptcha } from './CapLoginCaptcha';
-import { useAppStore, type Language } from '../../stores';
-import { ensureLanguage } from '../../i18n';
-import { themeOptions, type ThemeName } from '../../themes/tokens';
+import { LoginField } from './LoginField';
+import { LoginOptionsNotice } from './LoginOptionsNotice';
+import { LoginShell } from './LoginShell';
+import { useLoginOptions } from './useLoginOptions';
+import { useAppStore } from '../../stores';
 import { isCanonicalUsername, usernameValidationError } from '../../utils/username';
 import type {
   LoginCAPTCHAChallenge,
@@ -36,64 +31,19 @@ import type {
   LoginSliderCAPTCHAChallenge,
 } from '../../types/api';
 
-const ALLOWED_LANGUAGES: readonly Language[] = ['zh-CN', 'en-US'];
-
-function isThemeName(value: unknown): value is ThemeName {
-  return themeOptions.some((option) => option.value === value);
-}
-
-function isLanguage(value: unknown): value is Language {
-  return typeof value === 'string' && (ALLOWED_LANGUAGES as readonly string[]).includes(value);
-}
-
-function ThemeOptionIcon({ value }: { value: ThemeName }) {
-  if (value === 'system') return <Monitor size={15} aria-hidden="true" />;
-  if (value === 'light') return <Sun size={15} aria-hidden="true" />;
-  if (value === 'dark') return <Palette size={15} aria-hidden="true" />;
-  if (value === 'blackGold') return <Paintbrush size={15} aria-hidden="true" />;
-  if (value === 'blueWhite') return <Droplets size={15} aria-hidden="true" />;
-  if (value === 'pinkWhite') return <Heart size={15} aria-hidden="true" />;
-  return <Leaf size={15} aria-hidden="true" />;
-}
-
 type CAPTCHAState = 'loading' | 'ready' | 'solving' | 'checking' | 'verified' | 'invalid' | 'disabled' | 'error';
 type LoginCAPTCHAMode = 'slider' | 'pow';
 type LoginCAPTCHAProvider = 'builtin' | 'cap';
-type LoginOptionsErrorKind = 'network' | 'timeout' | 'gateway' | 'unavailable' | 'server' | 'unknown';
 const CAPTCHA_USERNAME_DEBOUNCE_MS = 300;
 const CAPTCHA_RETRY_DELAY_MS = 1000;
 const CAPTCHA_RETRY_MAX_FAILURES = 4;
 const CAPTCHA_RETRY_MAX_DELAY_MS = 4000;
-const LOGIN_OPTIONS_RETRY_MIN_FEEDBACK_MS = 900;
-
-function classifyLoginOptionsError(error: unknown): LoginOptionsErrorKind {
-  const apiError = error instanceof APIRequestError ? error : null;
-  const code = apiError?.code;
-  const status = apiError?.status;
-  const message = error instanceof Error ? error.message : String(error ?? '');
-  if (code === 'NETWORK_ERROR' || /network|fetch|connect/i.test(message)) return 'network';
-  if (code === 'REQUEST_TIMEOUT' || status === 408 || status === 504 || /timeout|timed out/i.test(message)) return 'timeout';
-  if (status === 502 || /bad gateway|gateway/i.test(message)) return 'gateway';
-  if (status === 503 || /unavailable|temporarily unavailable/i.test(message)) return 'unavailable';
-  if ((status ?? 0) >= 500 || /server error|internal server/i.test(message)) return 'server';
-  return 'unknown';
-}
-
-function LoginOptionsErrorIcon({ kind }: { kind: LoginOptionsErrorKind }) {
-  if (kind === 'network') return <WifiOff size={20} strokeWidth={1.8} />;
-  if (kind === 'timeout') return <Clock3 size={20} strokeWidth={1.8} />;
-  if (kind === 'gateway' || kind === 'unavailable' || kind === 'server') return <Server size={20} strokeWidth={1.8} />;
-  return <AlertTriangle size={20} strokeWidth={1.8} />;
-}
 
 export default function LoginPage() {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
-  const theme = useAppStore((state) => state.theme);
   const language = useAppStore((state) => state.language);
-  const setTheme = useAppStore((state) => state.setTheme);
-  const setLanguage = useAppStore((state) => state.setLanguage);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [invalidField, setInvalidField] = useState<'username' | 'password' | 'totp' | null>(null);
@@ -102,11 +52,8 @@ export default function LoginPage() {
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [totpCode, setTotpCode] = useState('');
-  const [options, setOptions] = useState<LoginOptions | null>(null);
-  const [optionsError, setOptionsError] = useState('');
-  const [optionsErrorKind, setOptionsErrorKind] = useState<LoginOptionsErrorKind>('unknown');
-  const [optionsRetrying, setOptionsRetrying] = useState(false);
-  const [optionsLoading, setOptionsLoading] = useState(true);
+  const { load, retry } = useLoginOptions();
+  const options = useMemo(() => load.status === 'ready' ? normalizeLoginOptions(load.options) : null, [load]);
   const [passkeyEnabled, setPasskeyEnabled] = useState(false);
   const [challenge, setChallenge] = useState<LoginCAPTCHAChallenge | null>(null);
   const [capChallenge, setCapChallenge] = useState<LoginCapCAPTCHAChallenge | null>(null);
@@ -123,7 +70,6 @@ export default function LoginPage() {
   const [captchaState, setCaptchaState] = useState<CAPTCHAState>('loading');
   const [captchaSuccessHeight, setCaptchaSuccessHeight] = useState(0);
   const [captchaModalOpen, setCaptchaModalOpen] = useState(false);
-  const [loadMs, setLoadMs] = useState<number | null>(null);
   const [sliderTrack, setSliderTrack] = useState<Array<{ x: number; y: number; t: number; type: 'down' | 'move' | 'up' }>>([]);
   const mobileCaptcha = useMobileCaptchaMode();
   const dragRef = useRef<{ pointerId: number; originX: number; startX: number; startedAt: number } | null>(null);
@@ -344,60 +290,30 @@ export default function LoginPage() {
     }
   }, [applyCaptchaResponse, mobileCaptcha, options, resetSlider, t]);
 
-  const loadLoginOptions = useCallback(async (isRetry = false) => {
-    const started = performance.now();
-    setOptionsRetrying(isRetry);
-    setOptionsLoading(true);
-    if (!isRetry) {
-      setOptionsError('');
-      setOptionsErrorKind('unknown');
+  useEffect(() => {
+    if (load.status === 'offline') setCaptchaState('error');
+    if (!options) return;
+    let active = true;
+    // Discover passkey support once after configuration succeeds; a slow
+    // discovery response must not delay password login or trigger another GET.
+    void fetchPasskeyOptions()
+      .then((passkeyOptions) => {
+        if (active) setPasskeyEnabled(passkeyOptions.enabled === true && isPasskeySupported());
+      })
+      .catch(() => { if (active) setPasskeyEnabled(false); });
+    if (!options.captcha.enabled) {
+      setChallenge(null);
+      setCapChallenge(null);
+      setPowPayload(null);
+      setSlider(null);
+      resetSlider();
+      setCaptchaState('disabled');
     }
-    try {
-      const nextOptions = normalizeLoginOptions(await fetchLoginOptions());
-      setOptions(nextOptions);
-      setOptionsError('');
-      setOptionsErrorKind('unknown');
-      // Passkey discovery never delays the password form. A slow or missing
-      // endpoint only hides the optional button.
-      void fetchPasskeyOptions()
-        .then((passkeyOptions) => setPasskeyEnabled(passkeyOptions.enabled === true && isPasskeySupported()))
-        .catch(() => setPasskeyEnabled(false));
-      if (!nextOptions.captcha.enabled) {
-        setChallenge(null);
-        setCapChallenge(null);
-        setPowPayload(null);
-        setSlider(null);
-        resetSlider();
-        setCaptchaState('disabled');
-      }
-    } catch (err) {
-      setOptions(null);
-      setPasskeyEnabled(false);
-      setOptionsErrorKind(classifyLoginOptionsError(err));
-      setOptionsError(err instanceof Error && err.message.trim() ? err.message : t('login.optionsLoadFailed'));
-      setCaptchaState('error');
-    } finally {
-      if (isRetry) {
-        const elapsed = performance.now() - started;
-        const remaining = LOGIN_OPTIONS_RETRY_MIN_FEEDBACK_MS - elapsed;
-        if (remaining > 0) {
-          await new Promise<void>((resolve) => window.setTimeout(resolve, remaining));
-        }
-      }
-      setOptionsLoading(false);
-      setOptionsRetrying(false);
-      setLoadMs(Math.round(performance.now() - started));
-    }
-  }, [resetSlider, t]);
+    return () => { active = false; };
+  }, [load.status, options, resetSlider]);
 
   useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      if (cancelled) return;
-      await loadLoginOptions();
-    })();
     return () => {
-      cancelled = true;
       captchaIssueControllerRef.current?.abort();
       captchaIssueSequenceRef.current += 1;
       if (navigateTimerRef.current != null) {
@@ -405,7 +321,7 @@ export default function LoginPage() {
         navigateTimerRef.current = null;
       }
     };
-  }, [loadLoginOptions]);
+  }, []);
 
   useEffect(() => {
     if (!options?.captcha.enabled) {
@@ -555,18 +471,6 @@ export default function LoginPage() {
     video.addEventListener('loadedmetadata', showFirstFrame);
     return () => video.removeEventListener('loadedmetadata', showFirstFrame);
   }, [safeBackgroundURL, prefersReducedMotion]);
-
-  function handleThemeChange(value: string) {
-    if (isThemeName(value)) {
-      setTheme(value);
-    }
-  }
-
-  function handleLanguageChange(value: string) {
-    if (isLanguage(value)) {
-      setLanguage(value);
-    }
-  }
 
   function completeLogin(message: string) {
     setSuccess(message);
@@ -937,200 +841,73 @@ export default function LoginPage() {
     || captchaState === 'checking'
     || captchaState === 'verified';
 
-  return (
-    <main className={safeBackgroundURL ? 'auth-screen auth-screen-media' : 'auth-screen'}>
-      <div className="auth-toolbar" role="toolbar" aria-label={t('system.theme')}>
-        <Select value={isThemeName(theme) ? theme : 'light'} onValueChange={handleThemeChange}>
-          <SelectTrigger hideIndicator className="auth-toolbar-select auth-toolbar-select-icon-only" aria-label={t('system.theme')} title={t('system.theme')}>
-            <span className="auth-toolbar-trigger-icon" aria-hidden="true">
-              <ThemeOptionIcon value={isThemeName(theme) ? theme : 'light'} />
-            </span>
-            <SelectValue className="auth-toolbar-select-value" />
-          </SelectTrigger>
-          <SelectContent className="auth-toolbar-select-content" position="popper" sideOffset={8} align="end">
-            {themeOptions.map((option) => (
-              <SelectItem
-                key={option.value}
-                value={option.value}
-                icon={<span className="auth-toolbar-option-icon"><ThemeOptionIcon value={option.value} /></span>}
-                className="auth-toolbar-select-item auth-toolbar-theme-item"
-              >
-                {t(option.labelKey)}
-              </SelectItem>
-            ))}
-          </SelectContent>
-        </Select>
-        <Select
-          value={isLanguage(language) ? language : 'zh-CN'}
-          onValueChange={handleLanguageChange}
-          onOpenChange={(open) => {
-            if (open) void ensureLanguage(language === 'zh-CN' ? 'en-US' : 'zh-CN');
-          }}
-        >
-          <SelectTrigger hideIndicator className="auth-toolbar-select auth-toolbar-select-icon-only" aria-label={t('system.language')} title={t('system.language')}>
-            <span className="auth-toolbar-trigger-icon" aria-hidden="true">
-              <Languages size={15} />
-            </span>
-            <SelectValue className="auth-toolbar-select-value" />
-          </SelectTrigger>
-          <SelectContent className="auth-toolbar-select-content" position="popper" sideOffset={8} align="end">
-            <SelectItem value="zh-CN" className="auth-toolbar-select-item auth-toolbar-language-item">中文</SelectItem>
-            <SelectItem value="en-US" className="auth-toolbar-select-item auth-toolbar-language-item">English</SelectItem>
-          </SelectContent>
-        </Select>
-      </div>
-      {showBackgroundVideo && (
-        <video
-          ref={backgroundVideoRef}
-          className="auth-background-media"
-          src={safeBackgroundURL}
-          autoPlay={!prefersReducedMotion}
-          muted
-          loop={!prefersReducedMotion}
-          playsInline
-          preload={prefersReducedMotion ? 'metadata' : 'auto'}
-        />
-      )}
-      {showBackgroundImage && (
-        <div className="auth-background-media auth-background-image" style={{ backgroundImage: `url("${safeBackgroundURL}")` }} />
-      )}
-      {(showBackgroundVideo || showBackgroundImage) && <div className="auth-background-shade" />}
-      <div className="auth-stack">
-        <section
-          className="auth-panel"
-        >
-          <div className="auth-brand">
-            <span><BrandLogo /></span>
-            <div>
-              <h1>{t('login.title')}</h1>
-              <p>{t('login.subtitle')}</p>
-            </div>
-          </div>
+  const backgroundMedia = showBackgroundVideo ? (
+    <video
+      ref={backgroundVideoRef}
+      className="auth-background-media"
+      src={safeBackgroundURL}
+      autoPlay={!prefersReducedMotion}
+      muted
+      loop={!prefersReducedMotion}
+      playsInline
+      preload={prefersReducedMotion ? 'metadata' : 'auto'}
+      aria-hidden="true"
+    />
+  ) : showBackgroundImage ? (
+    <div className="auth-background-media auth-background-image" style={{ backgroundImage: `url("${safeBackgroundURL}")` }} />
+  ) : null;
 
-          <form className="auth-form" onSubmit={handleSubmit}>
-            <div className="mb-3.5 grid gap-1.5">
-              <Label htmlFor="login-username">{t('login.username')}</Label>
-              <div className="relative">
-                <UserRound className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
-                <Input
-                  id="login-username"
-                  className="pl-9"
-                  autoComplete="username"
-                  aria-invalid={invalidField === 'username'}
-                  aria-describedby={invalidField === 'username' && error ? 'login-error' : undefined}
-                  value={username}
-                  onChange={(event) => handleUsernameChange(event.target.value)}
-                />
-              </div>
-            </div>
-            <div className="mb-3.5 grid gap-1.5">
-              <Label htmlFor="login-password">{t('login.password')}</Label>
-              <div className="relative">
-                <LockKeyhole className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
-                <Input
-                  id="login-password"
-                  type="password"
-                  className="pl-9"
-                  autoComplete="current-password"
-                  aria-invalid={invalidField === 'password'}
-                  aria-describedby={invalidField === 'password' && error ? 'login-error' : undefined}
-                  value={password}
-                  onChange={(event) => setPassword(event.target.value)}
-                />
-              </div>
-            </div>
-            {requires2FA && (
-              <div className="mb-3.5 grid gap-1.5">
-                <Label htmlFor="login-totp">{t('login.totp')}</Label>
-                <div className="relative">
-                  <LockKeyhole className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden="true" />
-                  <Input
-                    id="login-totp"
-                    className="pl-9"
-                    maxLength={6}
-                    inputMode="numeric"
-                    autoComplete="one-time-code"
-                    aria-invalid={invalidField === 'totp'}
-                    aria-describedby={invalidField === 'totp' && error ? 'login-error' : undefined}
-                    value={totpCode}
-                    onChange={(event) => setTotpCode(event.target.value)}
-                  />
-                </div>
-              </div>
-            )}
-            {(optionsError || optionsRetrying) && (
-              <div
-                className={`inline-error login-options-error login-options-error-${optionsErrorKind}${optionsRetrying ? ' login-options-error-loading' : ''}`}
-                role="alert"
-                aria-live="polite"
-                aria-busy={optionsRetrying}
-              >
-                <span className="login-options-error-icon" aria-hidden="true">
-                  <LoginOptionsErrorIcon kind={optionsErrorKind} />
-                </span>
-                <div className="login-options-error-content">
-                  <strong>{t(optionsRetrying ? 'login.optionsError.retrying.title' : `login.optionsError.${optionsErrorKind}.title`)}</strong>
-                  <span>{optionsError}</span>
-                </div>
-                <div className="login-options-error-action">
-                  <Button size="sm" loading={optionsLoading} onClick={() => void loadLoginOptions(true)}>
-                    {!optionsLoading && <RefreshCcw size={14} aria-hidden="true" />}
-                    <span>{t('common.retry')}</span>
-                  </Button>
-                </div>
-              </div>
-            )}
-            {options?.captcha.enabled && isLoginUsernameReady(username) && (
-              <button
-                type="button"
-                className={`auth-captcha-gate auth-captcha-state-${captchaState}`}
-                onClick={openCaptchaModal}
-                disabled={captchaGateDisabled}
-              >
-                <span className="auth-captcha-gate-main">
-                  <span className="auth-captcha-gate-icon" aria-hidden="true">
-                    <ShieldCheck size={16} />
-                  </span>
-                  <span className="auth-captcha-gate-label">{t(`login.captchaState.${captchaState}`)}</span>
-                </span>
-              </button>
-            )}
-            <div className="pressable">
-              <Button type="submit" className="w-full" loading={loading} disabled={Boolean(optionsError) || optionsLoading}>
-                {t('login.submit')}
-              </Button>
-            </div>
-            {passkeyEnabled && (
-              <div className="pressable mt-2">
-                <Button
-                  type="button"
-                  variant="outline"
-                  className="w-full"
-                  loading={loading}
-                  disabled={Boolean(optionsError) || optionsLoading}
-                  onClick={() => void handlePasskeyLogin()}
-                >
-                  {!loading && <Fingerprint size={16} aria-hidden="true" />}
-                  <span>{t('login.passkey')}</span>
-                </Button>
-              </div>
-            )}
-            {error && <p id="login-error" className="form-error" role="alert">{error}</p>}
-            {success && <p className="form-success" role="status">{success}</p>}
-          </form>
-          {(copyrightText || showProductVersion) && (
-            <footer className="auth-footer">
-              {copyrightText ? <p className="auth-footer-copyright">{copyrightText}</p> : null}
-              {showProductVersion ? (
-                <p className="auth-footer-version">{t('login.productVersion', { version: productVersion })}</p>
-              ) : null}
-            </footer>
+  return (
+    <LoginShell
+      background={backgroundMedia}
+      reducedMotion={prefersReducedMotion}
+      copyright={copyrightText}
+      version={showProductVersion ? productVersion : undefined}
+      loadMs={load.loadMs}
+    >
+      <form className="signin-form" aria-labelledby="signin-title" onSubmit={handleSubmit}>
+        <LoginField name="username" value={username} onChange={handleUsernameChange} invalid={invalidField === 'username' && Boolean(error)} />
+        <LoginField name="password" value={password} onChange={setPassword} invalid={invalidField === 'password' && Boolean(error)} />
+        {requires2FA && (
+          <LoginField name="totp" value={totpCode} onChange={setTotpCode} invalid={invalidField === 'totp' && Boolean(error)} />
+        )}
+        {load.status === 'offline' && <LoginOptionsNotice failure={load} onRetry={retry} />}
+        {options?.captcha.enabled && isLoginUsernameReady(username) && (
+          <button
+            type="button"
+            className={`auth-captcha-gate auth-captcha-state-${captchaState}`}
+            onClick={openCaptchaModal}
+            disabled={captchaGateDisabled}
+          >
+            <span className="auth-captcha-gate-main">
+              <span className="auth-captcha-gate-icon" aria-hidden="true">
+                <ShieldCheck size={16} />
+              </span>
+              <span className="auth-captcha-gate-label">{t(`login.captchaState.${captchaState}`)}</span>
+            </span>
+          </button>
+        )}
+        {error && <p id="login-error" className="form-error" role="alert">{error}</p>}
+        {success && <p className="form-success" role="status">{success}</p>}
+        <div className="signin-actions">
+          <Button type="submit" loading={loading} disabled={!options}>
+            {t('login.submit')}
+            {!loading && <ArrowRight size={16} aria-hidden="true" />}
+          </Button>
+          {passkeyEnabled && (
+            <Button
+              type="button"
+              variant="outline"
+              loading={loading}
+              disabled={!options}
+              onClick={() => void handlePasskeyLogin()}
+            >
+              {!loading && <Fingerprint size={16} aria-hidden="true" />}
+              <span>{t('login.passkey')}</span>
+            </Button>
           )}
-        </section>
-        <div className="auth-load-time">
-          {loadMs == null ? t('login.loading') : t('login.loadTime', { ms: loadMs })}
         </div>
-      </div>
+      </form>
       <Dialog
         open={captchaModalOpen}
         modal={false}
@@ -1268,7 +1045,7 @@ export default function LoginPage() {
           </div>
         </DialogContent>
       </Dialog>
-    </main>
+    </LoginShell>
   );
 }
 

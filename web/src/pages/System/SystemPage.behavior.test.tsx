@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { SystemConfig, TimeSyncConfig } from '../../types/api';
 
@@ -167,6 +167,95 @@ describe('SystemPage persistence failures', () => {
     expect(apiMocks.fetchSystemConfig).toHaveBeenCalledTimes(1);
     expect(client.getQueryData(['system'])).toEqual(initial);
     expect(input.value).toBe(':8080');
+  });
+});
+
+describe('SystemPage independent drafts', () => {
+  function openTab(name: string) {
+    fireEvent.mouseDown(screen.getByRole('tab', { name }), { button: 0, ctrlKey: false });
+  }
+
+  it('saves just the selected tab and retains edits from another tab after refetch', async () => {
+    const initial = systemWithListen(':18080');
+    const persisted = systemWithListen(':18080');
+    persisted.storage.sqlite.path = '/data/site.db';
+    apiMocks.fetchSystemConfig.mockResolvedValueOnce(initial).mockResolvedValue(persisted);
+    apiMocks.updateSystemConfig.mockResolvedValue(persisted);
+    renderSystem();
+
+    fireEvent.change(await screen.findByDisplayValue(':18080'), { target: { value: ':18888' } });
+    openTab('system.storage');
+    fireEvent.change(await screen.findByDisplayValue(initial.storage.sqlite.path), { target: { value: '/data/./site.db' } });
+    fireEvent.click(screen.getByRole('button', { name: 'common.save' }));
+
+    await screen.findByDisplayValue('/data/site.db');
+    expect(Object.keys(apiMocks.updateSystemConfig.mock.calls[0][0])).toEqual(['storage']);
+    await waitFor(() => expect(apiMocks.fetchSystemConfig).toHaveBeenCalledTimes(2));
+    openTab('system.runtime');
+    expect(await screen.findByDisplayValue(':18888')).toBeTruthy();
+  });
+
+  it('accepts normalized values but keeps edits made during a pending save in the same section', async () => {
+    const initial = systemWithListen(':18080');
+    initial.server.listen_tls = ':19443';
+    const persisted = systemWithListen(':8080');
+    persisted.server.listen_tls = ':19443';
+    apiMocks.fetchSystemConfig.mockResolvedValueOnce(initial).mockResolvedValue(persisted);
+    let finish!: (value: SystemConfig) => void;
+    const pending = new Promise<SystemConfig>((resolve) => { finish = resolve; });
+    apiMocks.updateSystemConfig.mockReturnValueOnce(pending);
+    renderSystem();
+
+    await screen.findByDisplayValue(':18080');
+    const path = screen.getByDisplayValue(initial.logging.output.file.path);
+    fireEvent.change(path, { target: { value: '/logs/first.log' } });
+    await editRuntimeListenAndSave(':18080', ' :8080 ');
+    await waitFor(() => expect(apiMocks.updateSystemConfig).toHaveBeenCalledTimes(1));
+    fireEvent.change(screen.getByDisplayValue(':19443'), { target: { value: ':18443' } });
+    fireEvent.change(path, { target: { value: '/logs/second.log' } });
+    expect(apiMocks.updateSystemConfig.mock.calls[0][0].logging.output.file.path).toBe('/logs/first.log');
+    await act(async () => { finish(persisted); await pending; });
+
+    await screen.findByDisplayValue(':8080');
+    await waitFor(() => expect(apiMocks.fetchSystemConfig).toHaveBeenCalledTimes(2));
+    expect(screen.getByDisplayValue(':18443')).toBeTruthy();
+    expect(screen.getByDisplayValue('/logs/second.log')).toBeTruthy();
+  });
+
+  it('takes fresh server values for untouched fields rather than resubmitting a stale section', async () => {
+    const initial = systemWithListen(':18080');
+    const updated = systemWithListen(':19090');
+    updated.storage.redis.address = 'redis.example.test:6380';
+    updated.time_sync = { ...backendTimeSyncConfig, sources: ['new.example.test'] };
+    apiMocks.fetchSystemConfig.mockResolvedValueOnce(initial).mockResolvedValue(updated);
+    const { client } = renderSystem();
+    await screen.findByDisplayValue(':18080');
+    openTab('system.storage');
+    fireEvent.change(await screen.findByDisplayValue(initial.storage.sqlite.path), { target: { value: '/new.db' } });
+    await act(async () => { await client.invalidateQueries({ queryKey: ['system'] }); });
+
+    await screen.findByDisplayValue('redis.example.test:6380');
+    expect(screen.getByDisplayValue('/new.db')).toBeTruthy();
+    openTab('system.runtime');
+    expect(await screen.findByDisplayValue(':19090')).toBeTruthy();
+    expect(screen.getByDisplayValue('new.example.test')).toBeTruthy();
+  });
+
+  it('does not restore a draft for a section removed by a server refresh', async () => {
+    const refreshed = systemWithListen(':19090');
+    delete refreshed.time_sync;
+    apiMocks.fetchSystemConfig.mockResolvedValueOnce(systemWithListen(':18080')).mockResolvedValue(refreshed);
+    apiMocks.updateSystemConfig.mockResolvedValue(refreshed);
+    const { client } = renderSystem();
+    const sources = await screen.findByPlaceholderText('system.timeSyncSourcesPlaceholder');
+    fireEvent.change(sources, { target: { value: 'local.example.test' } });
+    await act(async () => { await client.invalidateQueries({ queryKey: ['system'] }); });
+
+    await screen.findByDisplayValue(':19090');
+    expect(screen.queryByPlaceholderText('system.timeSyncSourcesPlaceholder')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'common.save' }));
+    await waitFor(() => expect(apiMocks.updateSystemConfig).toHaveBeenCalledTimes(1));
+    expect(apiMocks.updateSystemConfig.mock.calls[0][0]).not.toHaveProperty('time_sync');
   });
 });
 

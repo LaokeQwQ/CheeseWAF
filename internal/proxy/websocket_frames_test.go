@@ -17,7 +17,7 @@ import (
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/config"
 	"github.com/LaokeQwQ/CheeseWAF/internal/engine"
-	"nhooyr.io/websocket"
+	"github.com/coder/websocket"
 )
 
 type reviewFramePipeline struct{}

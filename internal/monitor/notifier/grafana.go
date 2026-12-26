@@ -72,7 +72,11 @@ func grafanaAnnotationsEndpoint(cfg config.NotifierConfig) (string, error) {
 	}
 	parsed.Path = strings.TrimRight(parsed.Path, "/") + "/api/annotations"
 	parsed.RawPath = ""
-	return parsed.String(), nil
+	endpoint := parsed.String()
+	if err := requireHTTPSForNotifierCredentials(endpoint, cfg); err != nil {
+		return "", err
+	}
+	return endpoint, nil
 }
 
 func grafanaAnnotationTags(alert monitor.Alert) []string {
