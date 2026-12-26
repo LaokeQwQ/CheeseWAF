@@ -91,7 +91,6 @@ support-bundle*.zip
 !internal/cli/migration/credential.go
 !internal/recovery/kms/credential.go
 !internal/storage/credential_epoch_test.go
-forgejo-credential*
 *.session
 *.secret
 

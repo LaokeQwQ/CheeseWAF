@@ -208,7 +208,7 @@ def metadata_value(*names):
 runner_class = metadata_value("SEMANTIC_BENCH_RUNNER_CLASS")
 runner_image = metadata_value("ImageOS", "RUNNER_IMAGE", "CI_RUNNER_IMAGE")
 runner_image_version = metadata_value("ImageVersion", "RUNNER_IMAGE_VERSION", "CI_RUNNER_IMAGE_VERSION")
-runner_labels = metadata_value("RUNNER_LABELS", "FORGEJO_RUNNER_LABELS")
+runner_labels = metadata_value("RUNNER_LABELS")
 if runner_class == "unknown":
     runner_os = metadata_value("RUNNER_OS", "CI_RUNNER_OS")
     runner_arch = metadata_value("RUNNER_ARCH", "CI_RUNNER_ARCH")

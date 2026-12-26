@@ -36,7 +36,7 @@
 
 1. 定义中性的复核接口和决定文件格式，复核结果必须绑定记录指纹、规则版本和复核人；可选记录 RFC3339 复核时间。
 2. 只有 `approve` 且通过所有硬性安全检查的隔离样本才可生成 formal 候选集；复核文件缺失、复核人缺失、指纹不匹配或版本不一致时默认拒绝。
-3. 将治理命令接入 `cmd/cheesewaf-corpus`、Makefile、GitHub Actions 和 Forgejo Actions；默认只读输入，输出到临时目录。
+3. 将治理命令接入 `cmd/cheesewaf-corpus`、Makefile 和 GitHub Actions；默认只读输入，输出到临时目录。
 4. 评估器读取治理 manifest，报告正式集、隔离集、重复、修复、未知标签和不可适配样本，禁止静默改变分母。
 
 ### P2：检测质量、性能和安全边界
