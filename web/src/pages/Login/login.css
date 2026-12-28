@@ -48,6 +48,7 @@
   background: var(--surface);
   border: 1px solid var(--border-subtle);
   border-radius: 18px;
+  box-shadow: 0 14px 44px color-mix(in srgb, var(--shadow-color) 52%, transparent);
 }
 
 .signin-identity {
@@ -145,12 +146,27 @@
 .signin-field,
 .signin-actions {
   display: grid;
+  --row-gap: 18px;
   grid-template-columns: minmax(0, 1fr);
-  gap: 18px;
+  gap: var(--row-gap);
 }
 
 .signin-field {
   gap: 8px;
+}
+
+.signin-step {
+  display: grid;
+  grid-template-rows: 1fr;
+}
+
+.signin-step > div {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--row-gap);
+  min-height: 0;
+  overflow: clip;
+  overflow-clip-margin: 5px;
 }
 
 .signin-field label {
@@ -190,14 +206,31 @@
   display: none;
 }
 
-.signin-input input[aria-invalid='true'] {
-  border-color: var(--accent-danger);
-}
-
 .signin-input input:focus {
   outline: 0;
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.signin-input input[aria-invalid='true'] {
+  border-color: var(--accent-danger);
+}
+
+.signin-input:focus-within > svg {
+  color: var(--accent);
+}
+
+.signin-input input[aria-invalid='true']:focus {
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-danger) 14%, transparent);
+}
+
+.signin-input:has([aria-invalid='true']) > svg {
+  color: var(--accent-danger);
+}
+
+.signin-input #login-totp:not(:placeholder-shown) {
+  font-variant-numeric: tabular-nums;
+  letter-spacing: .2em;
 }
 
 .signin-input button {
@@ -228,7 +261,7 @@
 }
 
 .signin-actions {
-  gap: 10px;
+  --row-gap: 10px;
   margin-top: 8px;
 }
 
@@ -239,6 +272,170 @@
   font-size: 14px;
   font-weight: 550;
   white-space: normal;
+}
+
+.signin-divider {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.signin-divider::before,
+.signin-divider::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border-subtle);
+}
+
+.signin-actions button[type='submit'][aria-busy='true'] {
+  background: var(--accent);
+  color: var(--accent-contrast);
+}
+
+/* Swap the arrow for a spinner without shifting the label. */
+.signin-actions button[type='submit'] .animate-spin {
+  order: 1;
+}
+
+.signin-actions button[type='button'][aria-busy='true'] {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--accent-strong);
+}
+
+.signin-actions button[data-success='true'],
+.signin-form .auth-captcha-state-verified {
+  background: color-mix(in srgb, var(--accent-success) 8%, var(--surface));
+  border-color: color-mix(in srgb, var(--accent-success) 40%, var(--border));
+  color: var(--text);
+}
+
+.signin-actions button[data-success='true'] svg,
+.signin-form .auth-captcha-state-verified .auth-captcha-gate-label {
+  color: var(--accent-success);
+}
+
+.signin-form .auth-captcha-gate-label {
+  white-space: normal;
+  text-align: center;
+}
+
+/* The existing verification dialog is portalled outside .signin. */
+.auth-captcha-modal {
+  box-shadow: 0 16px 48px var(--shadow-color), 0 0 0 100vmax rgb(10 23 44 / 18%);
+}
+
+.auth-captcha-modal .auth-captcha-widget {
+  grid-template-columns: minmax(0, 1fr);
+  max-height: calc(100dvh - 24px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.auth-captcha-modal .auth-captcha-widget::before,
+.auth-captcha-modal .auth-slider-track::after {
+  animation-iteration-count: 1;
+}
+
+/* Keep the image, track and controls together in a short landscape viewport. */
+@media (max-height: 344px) {
+  .auth-captcha-modal .auth-captcha-widget {
+    padding-block: 6px !important;
+    gap: 6px !important;
+  }
+
+  .auth-captcha-modal .auth-slider {
+    gap: 6px !important;
+    /* Reserve 165px for the heading, controls and viewport clearance. */
+    max-width: max(260px, calc((100dvh - 165px) * 2));
+  }
+
+  .auth-captcha-modal .auth-slider-copy {
+    font-size: 13px;
+  }
+}
+
+/* Travel = a fraction of the track minus the same fraction of the thumb.
+   Both translations follow the actual sizes, including after a resize. */
+.auth-slider-position {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  pointer-events: none;
+  transform: translateX(var(--thumb-x));
+  transition: transform var(--motion-duration-standard) var(--motion-ease-standard);
+}
+
+.auth-slider-position .auth-slider-thumb {
+  pointer-events: auto;
+  transform: translateX(calc(-1 * var(--thumb-x)));
+}
+
+.auth-slider-thumb[aria-disabled='true'] {
+  cursor: default;
+}
+
+.auth-slider-dragging .auth-slider-position {
+  transition: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .signin-frame,
+  .auth-captcha-modal[data-state='open'] {
+    animation: signin-reveal var(--motion-duration-enter) var(--motion-ease-enter) backwards;
+  }
+
+  .signin-content,
+  .signin-form .form-error {
+    animation: signin-reveal var(--motion-duration-standard) var(--motion-ease-enter) backwards;
+  }
+
+  .signin-step {
+    animation: signin-expand var(--motion-duration-enter) var(--motion-ease-enter) backwards;
+  }
+
+  /* Release the gate's transform after entry so press feedback stays visible. */
+  .signin-form .auth-captcha-gate {
+    animation-fill-mode: backwards;
+  }
+
+  .signin-form .auth-captcha-state-verified .auth-captcha-gate-icon,
+  .signin-actions button[data-success='true'] svg {
+    animation: signin-confirm var(--motion-duration-fast) var(--motion-ease-enter);
+  }
+
+  .signin-input > svg,
+  .signin-actions button[type='submit'] svg {
+    transition: color var(--motion-duration-fast), transform var(--motion-duration-fast) var(--motion-ease-standard);
+  }
+
+  .signin-actions button[type='submit']:enabled:is(:hover, :focus-visible) svg {
+    transform: translateX(3px);
+  }
+
+  .signin-actions button:enabled:active {
+    transform: translateY(1px);
+  }
+
+  .auth-captcha-widget-foot button[aria-busy='true'] svg {
+    animation: signin-retry 720ms linear infinite;
+  }
+}
+
+@keyframes signin-reveal {
+  from { opacity: 0; transform: translateY(6px); }
+}
+
+@keyframes signin-expand {
+  from { grid-template-rows: 0fr; margin-block-start: calc(-1 * var(--row-gap)); opacity: 0; }
+}
+
+@keyframes signin-confirm {
+  from { opacity: 0; transform: scale(.75); }
 }
 
 .signin .signin-footer {
@@ -345,6 +542,16 @@
   }
 }
 
+@media (min-width: 761px) and (min-height: 681px) and (max-height: 820px) {
+  .signin .signin-content {
+    padding-block: 28px;
+  }
+
+  .signin-form {
+    --row-gap: 14px;
+  }
+}
+
 @media (max-height: 680px) {
   .signin.auth-screen {
     padding-block: 8px;
@@ -364,7 +571,7 @@
   }
 
   .signin-form {
-    gap: 12px;
+    --row-gap: 12px;
   }
 
   .signin-content h1 {

@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent, type PointerEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
 import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { Navigate, useLocation, useNavigate } from 'react-router';
-import { ArrowRight, Fingerprint, MoveRight, RefreshCcw, ShieldCheck, X } from 'lucide-react';
+import { ArrowRight, Check, Fingerprint, MoveRight, RefreshCcw, ShieldCheck, X } from 'lucide-react';
 import {
   Button,
   Dialog,
@@ -16,7 +16,7 @@ import { isPasskeyCancellation, isPasskeySupported, parsePasskeyRequestOptions, 
 import { safeImageDataUri } from '../../features/captcha/protocol';
 import BrandLogo from '../../components/BrandLogo';
 import { CapLoginCaptcha } from './CapLoginCaptcha';
-import { LoginField } from './LoginField';
+import { LoginField, type LoginFieldName } from './LoginField';
 import { LoginOptionsNotice } from './LoginOptionsNotice';
 import { LoginShell } from './LoginShell';
 import { useLoginOptions } from './useLoginOptions';
@@ -31,6 +31,16 @@ import type {
   LoginSliderCAPTCHAChallenge,
 } from '../../types/api';
 
+type LoginMethod = 'password' | 'passkey';
+type SliderDrag = {
+  pointerId: number;
+  originX: number;
+  startX: number;
+  startedAt: number;
+  bounds: DOMRect;
+  scale: number;
+  points: ReturnType<typeof sliderTrackPoint>[];
+};
 type CAPTCHAState = 'loading' | 'ready' | 'solving' | 'checking' | 'verified' | 'invalid' | 'disabled' | 'error';
 type LoginCAPTCHAMode = 'slider' | 'pow';
 type LoginCAPTCHAProvider = 'builtin' | 'cap';
@@ -39,15 +49,21 @@ const CAPTCHA_RETRY_DELAY_MS = 1000;
 const CAPTCHA_RETRY_MAX_FAILURES = 4;
 const CAPTCHA_RETRY_MAX_DELAY_MS = 4000;
 
+// Keep the real controls mounted and focusable throughout their reveal.
+function LoginStep({ children }: { children: ReactNode }) {
+  return <div className="signin-step"><div>{children}</div></div>;
+}
+
 export default function LoginPage() {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const location = useLocation();
   const language = useAppStore((state) => state.language);
-  const [loading, setLoading] = useState(false);
+  const [pending, setPending] = useState<LoginMethod | null>(null);
+  const [success, setSuccess] = useState<LoginMethod | null>(null);
+  const loading = pending !== null || success !== null;
   const [error, setError] = useState('');
-  const [invalidField, setInvalidField] = useState<'username' | 'password' | 'totp' | null>(null);
-  const [success, setSuccess] = useState('');
+  const [invalidField, setInvalidField] = useState<LoginFieldName | null>(null);
   const [requires2FA, setRequires2FA] = useState(false);
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
@@ -61,6 +77,11 @@ export default function LoginPage() {
   const [powPayload, setPowPayload] = useState<LoginCAPTCHAPayload | null>(null);
   const [activeCaptchaMode, setActiveCaptchaMode] = useState<LoginCAPTCHAMode>('slider');
   const [slider, setSlider] = useState<LoginSliderCAPTCHAChallenge | null>(null);
+  // A pointer move must not rescan both base64 images.
+  const sliderImages = useMemo(() => ({
+    image: safeCaptchaImageSource(slider?.image) || undefined,
+    piece: safeCaptchaImageSource(slider?.piece) || undefined,
+  }), [slider]);
   const [sliderX, setSliderX] = useState(0);
   const [sliderDone, setSliderDone] = useState(false);
   const [sliderPayload, setSliderPayload] = useState<LoginCAPTCHAPayload['slider'] | null>(null);
@@ -70,12 +91,11 @@ export default function LoginPage() {
   const [captchaState, setCaptchaState] = useState<CAPTCHAState>('loading');
   const [captchaSuccessHeight, setCaptchaSuccessHeight] = useState(0);
   const [captchaModalOpen, setCaptchaModalOpen] = useState(false);
-  const [sliderTrack, setSliderTrack] = useState<Array<{ x: number; y: number; t: number; type: 'down' | 'move' | 'up' }>>([]);
   const mobileCaptcha = useMobileCaptchaMode();
-  const dragRef = useRef<{ pointerId: number; originX: number; startX: number; startedAt: number } | null>(null);
-  const trackRef = useRef<HTMLDivElement | null>(null);
+  const dragRef = useRef<SliderDrag | null>(null);
   const captchaContentRef = useRef<HTMLDivElement | null>(null);
-  const sliderImageRef = useRef<HTMLImageElement | null>(null);
+  const captchaGateRef = useRef<HTMLButtonElement | null>(null);
+  const submitRef = useRef<HTMLButtonElement | null>(null);
   const captchaCloseTimerRef = useRef<number | null>(null);
   const captchaRefreshTimerRef = useRef<number | null>(null);
   const navigateTimerRef = useRef<number | null>(null);
@@ -118,7 +138,6 @@ export default function LoginPage() {
     setSliderPayload(null);
     setCaptchaReceipt(null);
     setLastSliderDragMs(null);
-    setSliderTrack([]);
   }, [resetSliderMotion]);
 
   const cancelCaptchaWork = useCallback((clearChallenge = false) => {
@@ -153,18 +172,26 @@ export default function LoginPage() {
     }
   }, [resetSlider]);
 
-  const handleUsernameChange = useCallback((value: string) => {
-    if (value === username) {
-      return;
+  const handleFieldChange = useCallback((name: LoginFieldName, value: string) => {
+    if (name === 'username') {
+      if (value === usernameRef.current) return;
+      usernameRef.current = value;
+      cancelCaptchaWork(true);
+      setCaptchaModalOpen(false);
+      setCaptchaState(options?.captcha.enabled && isLoginUsernameReady(value) ? 'loading' : options?.captcha.enabled ? 'ready' : 'disabled');
+      setRequires2FA(false);
+      setTotpCode('');
+      setUsername(value);
+    } else if (name === 'password') {
+      setPassword(value);
+    } else {
+      setTotpCode(value);
     }
-    usernameRef.current = value;
-    cancelCaptchaWork(true);
-    setCaptchaModalOpen(false);
-    setCaptchaState(options?.captcha.enabled && isLoginUsernameReady(value) ? 'loading' : options?.captcha.enabled ? 'ready' : 'disabled');
-    setInvalidField(null);
-    setError('');
-    setUsername(value);
-  }, [cancelCaptchaWork, options?.captcha.enabled, username]);
+    if (name === 'username' || name === invalidField) {
+      setInvalidField(null);
+      setError('');
+    }
+  }, [cancelCaptchaWork, invalidField, options?.captcha.enabled]);
 
   const applyCaptchaResponse = useCallback(async (response: Awaited<ReturnType<typeof fetchLoginCaptcha>>, activeOptions: LoginOptions | null, signal?: AbortSignal) => {
     if (!response.enabled) {
@@ -258,11 +285,11 @@ export default function LoginPage() {
     if (options?.captcha.provider === 'cap') {
       setCaptchaReceipt(null);
     }
+    resetSliderMotion();
     setCaptchaSuccessHeight(0);
     setCaptchaState('loading');
     if (clearFeedback) {
       setError('');
-      setSuccess('');
     }
     try {
       const response = await fetchLoginCaptcha(mobileCaptcha && options?.captcha.provider !== 'cap' ? 'pow' : undefined, controller.signal);
@@ -281,6 +308,8 @@ export default function LoginPage() {
       if (captchaUsernameRef.current === requestedUsername) {
         captchaUsernameRef.current = '';
       }
+      // Do not mount the previous puzzle again while a manual retry is pending.
+      setSlider(null);
       setCaptchaState('error');
       setError(err instanceof Error ? err.message : t('login.captchaUnavailable'));
     } finally {
@@ -288,7 +317,7 @@ export default function LoginPage() {
         captchaIssueControllerRef.current = null;
       }
     }
-  }, [applyCaptchaResponse, mobileCaptcha, options, resetSlider, t]);
+  }, [applyCaptchaResponse, mobileCaptcha, options, resetSlider, resetSliderMotion, t]);
 
   useEffect(() => {
     if (load.status === 'offline') setCaptchaState('error');
@@ -472,9 +501,9 @@ export default function LoginPage() {
     return () => video.removeEventListener('loadedmetadata', showFirstFrame);
   }, [safeBackgroundURL, prefersReducedMotion]);
 
-  function completeLogin(message: string) {
-    setSuccess(message);
-    toast.success(message);
+  function completeLogin(method: LoginMethod) {
+    setSuccess(method);
+    toast.success(t('login.success'));
     if (navigateTimerRef.current != null) {
       window.clearTimeout(navigateTimerRef.current);
     }
@@ -484,12 +513,24 @@ export default function LoginPage() {
     }, 220);
   }
 
+  // Let a just-closed verification dialog release focus before revealing the code field.
+  useEffect(() => {
+    if (requires2FA) document.getElementById('login-totp')?.focus();
+  }, [requires2FA]);
+
+  function showCodeError(message: string) {
+    setInvalidField('totp');
+    setError(message);
+    const input = document.querySelector<HTMLInputElement>('#login-totp');
+    input?.focus();
+    input?.select();
+  }
+
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    setLoading(true);
+    if (!options || loading) return;
     setError('');
     setInvalidField(null);
-    setSuccess('');
     try {
       const submittedUsername = normalizeLoginUsername(username);
       const usernameIssue = usernameValidationError(submittedUsername);
@@ -507,13 +548,18 @@ export default function LoginPage() {
         setError(t('login.passwordRequired'));
         return;
       }
-      if (options?.captcha.enabled && (captchaState !== 'verified' || captchaUsernameRef.current !== submittedUsername)) {
-        if (activeCaptchaProvider === 'cap' || activeCaptchaMode === 'slider') {
-          setCaptchaModalOpen(true);
+      if (requires2FA && !/^\d{6}$/.test(totpCode)) {
+        showCodeError(t('login.totpRequired'));
+        return;
+      }
+      if (options.captcha.enabled && (captchaState !== 'verified' || captchaUsernameRef.current !== submittedUsername)) {
+        if (!captchaBusy && (activeCaptchaProvider === 'cap' || activeCaptchaMode === 'slider')) {
+          void openCaptchaModal();
         }
         setError(localizedLoginText(t, 'login.captchaRequired', 'Complete browser verification first.'));
         return;
       }
+      setPending('password');
       const captcha = await buildLoginCaptchaIfNeeded({
         options,
         challenge,
@@ -531,14 +577,13 @@ export default function LoginPage() {
         captcha.username = submittedUsername;
       }
       await login(submittedUsername, password, totpCode || undefined, captcha);
-      completeLogin(t('login.success'));
+      completeLogin('password');
     } catch (err) {
+      // A late response must not reopen the previous account's verification step.
+      if (usernameRef.current !== username) return;
       if (err instanceof APIRequestError && err.code === 'TWO_FA_REQUIRED') {
+        setCaptchaModalOpen(false);
         setRequires2FA(true);
-        setInvalidField('totp');
-        requestAnimationFrame(() => document.getElementById('login-totp')?.focus());
-        setError(t('login.totpRequired'));
-        toast.warning(t('login.totpRequired'));
         await refreshCaptcha(false);
         return;
       }
@@ -546,23 +591,27 @@ export default function LoginPage() {
         const message = t('login.captchaInvalid');
         setError(message);
         await refreshCaptcha(false);
-        setCaptchaModalOpen(true);
+        if (usernameRef.current === username) setCaptchaModalOpen(true);
         return;
       }
       const message = loginErrorMessage(err, t);
-      setError(message);
+      if (err instanceof APIRequestError && err.code === 'INVALID_TWO_FA_CODE') {
+        showCodeError(message);
+      } else {
+        setError(message);
+      }
       if (options?.captcha.enabled) {
         await refreshCaptcha(false);
       }
     } finally {
-      setLoading(false);
+      setPending(null);
     }
   }
 
   async function handlePasskeyLogin() {
+    if (!options || loading) return;
     setError('');
     setInvalidField(null);
-    setSuccess('');
     const submittedUsername = normalizeLoginUsername(username);
     const usernameIssue = usernameValidationError(submittedUsername);
     if (usernameIssue) {
@@ -573,7 +622,7 @@ export default function LoginPage() {
         : localizedLoginText(t, usernameIssue === 'required' ? 'login.usernameRequired' : 'login.usernameInvalid', 'Enter a valid username.'));
       return;
     }
-    setLoading(true);
+    setPending('passkey');
     try {
       const begin = await beginPasskeyLogin(submittedUsername);
       const assertion = await navigator.credentials.get({
@@ -584,8 +633,9 @@ export default function LoginPage() {
         return;
       }
       await finishPasskeyLogin(submittedUsername, begin.session_token, passkeyCredentialToJSON(assertion));
-      completeLogin(t('login.success'));
+      completeLogin('passkey');
     } catch (err) {
+      if (usernameRef.current !== username) return;
       if (isPasskeyCancellation(err)) {
         setError(t('login.passkeyCancelled'));
       } else if (err instanceof APIRequestError && err.code === 'INVALID_CREDENTIALS') {
@@ -599,17 +649,16 @@ export default function LoginPage() {
         setError(t('login.passkeyFailed'));
       }
     } finally {
-      setLoading(false);
+      setPending(null);
     }
   }
 
   function handlePointerDown(event: PointerEvent<HTMLElement>) {
-    if (!slider || loading || captchaState === 'loading' || captchaState === 'solving' || captchaState === 'checking' || captchaState === 'verified' || captchaState === 'invalid' || captchaState === 'error') {
+    if (!slider || !sliderInteractive) {
       return;
     }
-    if (!(event.target instanceof Element) || !event.target.closest('.auth-slider-thumb')) {
-      return;
-    }
+    const thumb = event.target instanceof Element && event.target.closest('.auth-slider-thumb');
+    if (!thumb || dragRef.current) return;
     if (captchaRefreshTimerRef.current != null) {
       window.clearTimeout(captchaRefreshTimerRef.current);
       captchaRefreshTimerRef.current = null;
@@ -623,8 +672,16 @@ export default function LoginPage() {
     setCaptchaReceipt(null);
     setLastSliderDragMs(null);
     setCaptchaState('ready');
-    dragRef.current = { pointerId: event.pointerId, originX: event.clientX, startX: sliderX, startedAt: performance.now() };
-    setSliderTrack([sliderTrackPoint(event, sliderX, 'down', 0)]);
+    // The fixed track does not move during a drag. Measure before any animation
+    // updates, and keep the non-visual trace out of React's render cycle.
+    const bounds = event.currentTarget.getBoundingClientRect();
+    const renderedTravel = bounds.width - thumb.getBoundingClientRect().width;
+    const travel = getSliderLayoutTravel(slider);
+    dragRef.current = {
+      pointerId: event.pointerId, originX: event.clientX, startX: sliderX, startedAt: performance.now(),
+      bounds, scale: renderedTravel > 0 && travel > 0 ? travel / renderedTravel : 1,
+      points: [sliderTrackPoint(event, bounds, sliderX, 'down', 0)],
+    };
   }
 
   function handlePointerMove(event: PointerEvent<HTMLElement>) {
@@ -632,17 +689,18 @@ export default function LoginPage() {
     if (!drag || drag.pointerId !== event.pointerId || !slider) {
       return;
     }
-    const trackWidth = getSliderLayoutTravel(slider);
-    const delta = pointerDeltaToSliderDelta(event.clientX - drag.originX, slider, trackRef.current);
-    const nextX = Math.round(clamp(drag.startX + delta, 0, trackWidth));
+    const nextX = sliderDragPosition(event.clientX, drag, slider);
     setSliderX(nextX);
-    setSliderDone(false);
-    const elapsed = Math.round(performance.now() - drag.startedAt);
-    const point = sliderTrackPoint(event, nextX, 'move', elapsed);
-    setSliderTrack((items) => [...items.slice(-90), point]);
+    const elapsed = performance.now() - drag.startedAt;
+    if (drag.points.length >= 90) drag.points.shift();
+    drag.points.push(sliderTrackPoint(event, drag.bounds, nextX, 'move', elapsed));
   }
 
-  async function verifySliderPosition(visualX: number, dragMs: number, currentSlider: LoginSliderCAPTCHAChallenge, track = sliderTrack) {
+  function cancelSliderDrag(event: PointerEvent<HTMLElement>) {
+    if (dragRef.current?.pointerId === event.pointerId) resetSliderMotion();
+  }
+
+  async function verifySliderPosition(visualX: number, dragMs: number, currentSlider: LoginSliderCAPTCHAChallenge, track: SliderDrag['points'] = []) {
     if (visualX <= 0) {
       setCaptchaState('invalid');
       setError('');
@@ -707,27 +765,21 @@ export default function LoginPage() {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
     const currentSlider = slider;
-    const trackWidth = getSliderLayoutTravel(slider);
-    const delta = pointerDeltaToSliderDelta(event.clientX - drag.originX, slider, trackRef.current);
-    const finalVisualX = Math.round(clamp(drag.startX + delta, 0, trackWidth));
+    const finalVisualX = sliderDragPosition(event.clientX, drag, currentSlider);
     const elapsed = Math.max(0, Math.round(performance.now() - drag.startedAt));
     setLastSliderDragMs(elapsed);
-    const finalTrack = [
-      ...sliderTrack.slice(-90),
-      sliderTrackPoint(event, finalVisualX, 'up', elapsed),
-    ];
-    setSliderTrack(finalTrack);
+    drag.points.push(sliderTrackPoint(event, drag.bounds, finalVisualX, 'up', elapsed));
     dragRef.current = null;
     setSliderDragging(false);
     setSliderX(0);
     setSliderDone(false);
     setSliderPayload(null);
     setCaptchaReceipt(null);
-    await verifySliderPosition(finalVisualX, elapsed, currentSlider, finalTrack);
+    await verifySliderPosition(finalVisualX, elapsed, currentSlider, drag.points);
   }
 
   function handleSliderKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
-    if (!slider || captchaState === 'checking' || captchaState === 'verified') {
+    if (!slider || !sliderInteractive || dragRef.current) {
       return;
     }
     const trackWidth = getSliderLayoutTravel(slider);
@@ -807,25 +859,14 @@ export default function LoginPage() {
       return;
     }
     setCaptchaModalOpen(true);
-    if (activeCaptchaProvider === 'cap') {
-      if (captchaState === 'error' || !capChallenge) await refreshCaptcha(true, requestedUsername);
-      return;
-    }
-    if (activeCaptchaMode !== 'slider' || !slider) {
-      await refreshCaptcha(true, requestedUsername);
-      if (activeCaptchaMode !== 'slider') {
-        return;
-      }
-    }
-    if (activeCaptchaMode !== 'slider') {
-      return;
-    }
-    if (captchaState === 'error' || !slider) {
+    const hasChallenge = activeCaptchaProvider === 'cap' ? capChallenge : activeCaptchaMode === 'slider' && slider;
+    if (captchaState === 'error' || !hasChallenge) {
       await refreshCaptcha(true, requestedUsername);
     }
   }
 
   const sliderMode = activeCaptchaMode === 'slider';
+  const progress = slider ? sliderProgress(sliderX, slider) : 0;
   const sliderClass = ['auth-slider', sliderDone ? 'auth-slider-done' : '', sliderDragging ? 'auth-slider-dragging' : ''].filter(Boolean).join(' ');
   const sliderCopy = captchaState === 'checking'
     ? t('login.sliderChecking')
@@ -834,12 +875,39 @@ export default function LoginPage() {
       : sliderDone
         ? t('login.sliderReleasedWithTime', { seconds: formatSeconds(lastSliderDragMs) })
         : t('login.sliderHint');
-  const showSliderFeedback = captchaState === 'invalid';
-  const captchaGateDisabled = loading
-    || captchaState === 'loading'
-    || captchaState === 'solving'
-    || captchaState === 'checking'
-    || captchaState === 'verified';
+  const sliderInteractive = captchaState === 'ready' && !loading;
+  const captchaBusy = captchaState === 'loading' || captchaState === 'solving' || captchaState === 'checking';
+  const captchaGateDisabled = loading || captchaBusy || captchaState === 'verified';
+  const showChallenge = captchaState !== 'error';
+
+  function captchaDescription() {
+    if (captchaState === 'verified') return t('login.captchaWidgetVerified');
+    if (captchaState === 'error') return t('login.captchaUnavailable');
+    if (captchaState === 'loading') return t('login.captchaState.loading');
+    if (activeCaptchaProvider === 'cap') return t('login.capVerifyAriaLabel');
+    return sliderMode ? t('login.captchaWidgetHint') : t('login.powHint');
+  }
+
+  const captchaControls = captchaModalOpen && (
+    <div className="auth-captcha-widget-foot">
+      <span className="auth-captcha-widget-brand"><BrandLogo /> <strong>CheeseWAF</strong></span>
+      <div>
+        <button
+          type="button"
+          onClick={() => void refreshCaptcha()}
+          aria-label={t('login.captchaRefresh')}
+          autoFocus={captchaState === 'error'}
+          aria-busy={captchaState === 'loading'}
+          disabled={captchaState === 'checking' || captchaState === 'loading'}
+        >
+          <RefreshCcw size={15} />
+        </button>
+        <button type="button" onClick={closeCaptchaModal} aria-label={t('login.captchaModalClose')}>
+          <X size={16} />
+        </button>
+      </div>
+    </div>
+  );
 
   const backgroundMedia = showBackgroundVideo ? (
     <video
@@ -861,50 +929,77 @@ export default function LoginPage() {
     <LoginShell
       background={backgroundMedia}
       reducedMotion={prefersReducedMotion}
+      pauseGlobe={captchaModalOpen}
       copyright={copyrightText}
       version={showProductVersion ? productVersion : undefined}
       loadMs={load.loadMs}
     >
       <form className="signin-form" aria-labelledby="signin-title" onSubmit={handleSubmit}>
-        <LoginField name="username" value={username} onChange={handleUsernameChange} invalid={invalidField === 'username' && Boolean(error)} />
-        <LoginField name="password" value={password} onChange={setPassword} invalid={invalidField === 'password' && Boolean(error)} />
+        <LoginField name="username" value={username} onChange={handleFieldChange} invalid={invalidField === 'username' && Boolean(error)} />
+        <LoginField name="password" value={password} onChange={handleFieldChange} invalid={invalidField === 'password' && Boolean(error)} />
         {requires2FA && (
-          <LoginField name="totp" value={totpCode} onChange={setTotpCode} invalid={invalidField === 'totp' && Boolean(error)} />
+          <LoginStep>
+            <LoginField name="totp" value={totpCode} onChange={handleFieldChange} invalid={invalidField === 'totp' && Boolean(error)} />
+          </LoginStep>
         )}
         {load.status === 'offline' && <LoginOptionsNotice failure={load} onRetry={retry} />}
         {options?.captcha.enabled && isLoginUsernameReady(username) && (
-          <button
-            type="button"
-            className={`auth-captcha-gate auth-captcha-state-${captchaState}`}
-            onClick={openCaptchaModal}
-            disabled={captchaGateDisabled}
-          >
-            <span className="auth-captcha-gate-main">
-              <span className="auth-captcha-gate-icon" aria-hidden="true">
-                <ShieldCheck size={16} />
+          <LoginStep>
+            <button
+              type="button"
+              className={`auth-captcha-gate auth-captcha-state-${captchaState}`}
+              ref={captchaGateRef}
+              onClick={openCaptchaModal}
+              aria-haspopup="dialog"
+              aria-expanded={captchaModalOpen}
+              aria-busy={captchaBusy}
+              disabled={captchaGateDisabled}
+            >
+              <span className="auth-captcha-gate-main">
+                <span className="auth-captcha-gate-icon" aria-hidden="true">
+                  <ShieldCheck size={16} />
+                </span>
+                <span className="auth-captcha-gate-label" aria-live="polite">{t(`login.captchaState.${captchaState}`)}</span>
               </span>
-              <span className="auth-captcha-gate-label">{t(`login.captchaState.${captchaState}`)}</span>
-            </span>
-          </button>
+            </button>
+          </LoginStep>
         )}
         {error && <p id="login-error" className="form-error" role="alert">{error}</p>}
-        {success && <p className="form-success" role="status">{success}</p>}
+        {success && <p className="sr-only" role="status">{t('login.success')}</p>}
         <div className="signin-actions">
-          <Button type="submit" loading={loading} disabled={!options}>
-            {t('login.submit')}
-            {!loading && <ArrowRight size={16} aria-hidden="true" />}
+          <Button
+            type="submit"
+            ref={submitRef}
+            aria-busy={pending === 'password'}
+            loading={pending === 'password'}
+            disabled={!options || loading}
+            data-success={success === 'password'}
+          >
+            {success === 'password' ? (
+              <><Check size={16} aria-hidden="true" />{t('login.signedIn')}</>
+            ) : (
+              <>{t('login.submit')}{pending !== 'password' && <ArrowRight size={16} aria-hidden="true" />}</>
+            )}
           </Button>
           {passkeyEnabled && (
-            <Button
-              type="button"
-              variant="outline"
-              loading={loading}
-              disabled={!options}
-              onClick={() => void handlePasskeyLogin()}
-            >
-              {!loading && <Fingerprint size={16} aria-hidden="true" />}
-              <span>{t('login.passkey')}</span>
-            </Button>
+            <LoginStep>
+              <span className="signin-divider">{t('login.or')}</span>
+              <Button
+                type="button"
+                variant="outline"
+                aria-busy={pending === 'passkey'}
+                loading={pending === 'passkey'}
+                disabled={!options || loading}
+                data-success={success === 'passkey'}
+                onClick={() => void handlePasskeyLogin()}
+              >
+                {success === 'passkey' ? (
+                  <><Check size={16} aria-hidden="true" />{t('login.signedIn')}</>
+                ) : (
+                  <>{pending !== 'passkey' && <Fingerprint size={16} aria-hidden="true" />}{t('login.passkey')}</>
+                )}
+              </Button>
+            </LoginStep>
           )}
         </div>
       </form>
@@ -922,6 +1017,13 @@ export default function LoginPage() {
         <DialogContent
           className="auth-captcha-modal w-[min(94vw,368px)] max-w-[min(94vw,368px)] gap-0 overflow-hidden border p-0 sm:rounded-xl"
           showCloseButton={false}
+          onCloseAutoFocus={(event) => {
+            // This dialog can also open on submit. Respect focus moved by an outside click.
+            if (document.activeElement !== document.body) return;
+            event.preventDefault();
+            const gate = captchaGateRef.current;
+            (gate?.disabled ? submitRef.current : gate)?.focus();
+          }}
         >
           <div className={`auth-captcha-widget auth-captcha-state-${captchaState}`}>
             <div className="auth-captcha-widget-head">
@@ -929,8 +1031,8 @@ export default function LoginPage() {
                 <DialogTitle className="text-base font-semibold leading-none tracking-tight">
                   {t('login.captchaWidgetTitle')}
                 </DialogTitle>
-                <DialogDescription className="text-sm text-muted-foreground">
-                  {captchaState === 'verified' ? t('login.captchaWidgetVerified') : t('login.captchaWidgetHint')}
+                <DialogDescription className="text-sm text-muted-foreground" aria-live="polite">
+                  {captchaDescription()}
                 </DialogDescription>
               </div>
             </div>
@@ -944,7 +1046,7 @@ export default function LoginPage() {
                   <span>{activeCaptchaProvider === 'cap' ? t('login.captchaWidgetVerified') : t('login.sliderReleasedWithTime', { seconds: formatSeconds(lastSliderDragMs) })}</span>
                 </div>
               </div>
-            ) : activeCaptchaProvider === 'cap' && capChallenge ? (
+            ) : showChallenge && activeCaptchaProvider === 'cap' && capChallenge ? (
               <div ref={captchaContentRef} className="grid min-h-24 place-items-center gap-2 px-4 py-5">
                 <CapLoginCaptcha
                   challenge={capChallenge}
@@ -952,32 +1054,22 @@ export default function LoginPage() {
                   onSolve={handleCapSolve}
                   onError={handleCapError}
                 />
-                <div className="auth-captcha-widget-foot w-full">
-                  <span className="auth-captcha-widget-brand"><BrandLogo /> <strong>CheeseWAF</strong></span>
-                  <div>
-                    <button type="button" onClick={() => void refreshCaptcha()} aria-label={t('login.captchaRefresh')} disabled={captchaState === 'checking' || captchaState === 'loading'}>
-                      <RefreshCcw size={15} />
-                    </button>
-                    <button type="button" onClick={closeCaptchaModal} aria-label={t('login.captchaModalClose')}>
-                      <X size={16} />
-                    </button>
-                  </div>
-                </div>
+                {captchaControls}
               </div>
-            ) : sliderMode && slider ? (
+            ) : showChallenge && sliderMode && slider ? (
               <div ref={captchaContentRef} className={sliderClass} style={{ '--slider-width': `${slider.width}px` } as CSSProperties}>
                 <div className="auth-slider-stage" aria-label={t('login.sliderImage')} role="img" style={{ aspectRatio: `${slider.width} / ${slider.height}` }}>
-                  <img ref={sliderImageRef} className="auth-slider-image" src={safeCaptchaImageSource(slider.image) || undefined} width={slider.width} height={slider.height} alt="" draggable={false} />
+                  <img className="auth-slider-image" src={sliderImages.image} width={slider.width} height={slider.height} alt="" draggable={false} />
                   {slider.piece && (
                     <img
                       className="auth-slider-piece"
-                      src={safeCaptchaImageSource(slider.piece) || undefined}
+                      src={sliderImages.piece}
                       width={slider.piece_size}
                       height={slider.piece_size}
                       alt={t('login.sliderPiece')}
                       draggable={false}
                       style={{
-                        left: `${(sliderX / slider.width) * 100}%`,
+                        transform: `translateX(${(sliderX / Math.max(1, slider.piece_size)) * 100}%)`,
                         top: `${(slider.target_y / slider.height) * 100}%`,
                         width: `${(slider.piece_size / slider.width) * 100}%`,
                         height: 'auto',
@@ -992,56 +1084,44 @@ export default function LoginPage() {
                     </div>
                   )}
                 </div>
-                {showSliderFeedback && (
+                {captchaState === 'invalid' && (
                   <div className="auth-slider-feedback" aria-live="polite">
                     <div>
                       <strong>{sliderCopy}</strong>
-                      <span>{captchaState === 'invalid' ? t('login.sliderReloading') : t('login.captchaGateHint')}</span>
+                      <span>{t('login.sliderReloading')}</span>
                     </div>
                   </div>
                 )}
                 <div
-                  ref={trackRef}
                   className={sliderX > 0 ? 'auth-slider-track auth-slider-track-progress' : 'auth-slider-track'}
                   onPointerDown={handlePointerDown}
                   onPointerMove={handlePointerMove}
                   onPointerUp={handlePointerUp}
-                  onPointerCancel={handlePointerUp}
+                  onPointerCancel={cancelSliderDrag}
+                  onLostPointerCapture={cancelSliderDrag}
                 >
-                  <span className="auth-slider-fill" style={{ transform: `scaleX(${sliderX > 0 ? sliderProgress(sliderX, slider) : 0})` }} />
-                  <button
-                    type="button"
-                    className={sliderDone ? 'auth-slider-thumb auth-slider-thumb-done' : 'auth-slider-thumb'}
-                    style={{ left: `${sliderProgress(sliderX, slider) * 100}%`, transform: `translateX(-${sliderProgress(sliderX, slider) * 100}%)` }}
-                    role="slider"
-                    aria-valuemin={0}
-                    aria-valuemax={getSliderLayoutTravel(slider)}
-                    aria-valuenow={toServerSliderX(sliderX, slider)}
-                    aria-label={t('login.sliderLabel')}
-                    aria-disabled={captchaState === 'checking'}
-                    onKeyDown={handleSliderKeyDown}
-                  >
-                    <MoveRight size={18} />
-                  </button>
+                  <span className="auth-slider-fill" style={{ transform: `scaleX(${progress})` }} />
+                  <span className="auth-slider-position" style={{ '--thumb-x': `${progress * 100}%` } as CSSProperties}>
+                    <button
+                      type="button"
+                      className={sliderDone ? 'auth-slider-thumb auth-slider-thumb-done' : 'auth-slider-thumb'}
+                      autoFocus
+                      role="slider"
+                      aria-valuemin={0}
+                      aria-valuemax={getSliderLayoutTravel(slider)}
+                      aria-valuenow={toServerSliderX(sliderX, slider)}
+                      aria-label={t('login.sliderLabel')}
+                      aria-disabled={!sliderInteractive}
+                      onKeyDown={handleSliderKeyDown}
+                    >
+                      <MoveRight size={18} />
+                    </button>
+                  </span>
                   <span className={sliderDone ? 'auth-slider-copy auth-slider-copy-done' : 'auth-slider-copy'}>{sliderCopy}</span>
                 </div>
-                <div className="auth-captcha-widget-foot">
-                  <span className="auth-captcha-widget-brand"><BrandLogo /> <strong>CheeseWAF</strong></span>
-                  <div>
-                    <button type="button" onClick={() => void refreshCaptcha()} aria-label={t('login.captchaRefresh')} disabled={captchaState === 'checking' || captchaState === 'loading'}>
-                      <RefreshCcw size={15} />
-                    </button>
-                    <button type="button" onClick={closeCaptchaModal} aria-label={t('login.captchaModalClose')}>
-                      <X size={16} />
-                    </button>
-                  </div>
-                </div>
+                {captchaControls}
               </div>
-            ) : (
-              <div ref={captchaContentRef} className="auth-captcha-compact">
-                <span>{captchaState === 'loading' ? t('login.captchaState.loading') : t('login.powHint')}</span>
-              </div>
-            )}
+            ) : captchaControls}
           </div>
         </DialogContent>
       </Dialog>
@@ -1251,18 +1331,9 @@ function getSliderLayoutTravel(slider: LoginSliderCAPTCHAChallenge) {
   return slider.track_width || Math.max(0, slider.width - slider.piece_size);
 }
 
-function pointerDeltaToSliderDelta(pointerDeltaX: number, slider: LoginSliderCAPTCHAChallenge, track: HTMLElement | null) {
-  if (!track) {
-    return pointerDeltaX;
-  }
-  const rectWidth = track.getBoundingClientRect().width;
-  const thumbWidth = track.querySelector<HTMLElement>('.auth-slider-thumb')?.getBoundingClientRect().width ?? 0;
-  const renderedTravel = rectWidth - thumbWidth;
-  const serverTravel = getSliderLayoutTravel(slider);
-  if (!Number.isFinite(renderedTravel) || renderedTravel <= 0 || serverTravel <= 0) {
-    return pointerDeltaX;
-  }
-  return pointerDeltaX * (serverTravel / renderedTravel);
+function sliderDragPosition(clientX: number, drag: SliderDrag, slider: LoginSliderCAPTCHAChallenge) {
+  const delta = (clientX - drag.originX) * drag.scale;
+  return Math.round(clamp(drag.startX + delta, 0, getSliderLayoutTravel(slider)));
 }
 
 function sliderProgress(value: number, slider: LoginSliderCAPTCHAChallenge) {
@@ -1280,11 +1351,11 @@ function toServerSliderX(visualX: number, slider: LoginSliderCAPTCHAChallenge) {
 
 function sliderTrackPoint(
   event: PointerEvent<HTMLElement>,
+  rect: DOMRect,
   sliderX: number,
   type: 'down' | 'move' | 'up',
   elapsedMs: number,
 ) {
-  const rect = event.currentTarget.getBoundingClientRect();
   return {
     x: Math.round(sliderX),
     y: Math.round(Number.isFinite(rect.height) && rect.height > 0 ? event.clientY - rect.top : 0),
@@ -1294,7 +1365,7 @@ function sliderTrackPoint(
 }
 
 function serializeSliderTrack(
-  points: Array<{ x: number; y: number; t: number; type: 'down' | 'move' | 'up' }>,
+  points: SliderDrag['points'],
   slider: LoginSliderCAPTCHAChallenge,
   finalVisualX: number,
   dragMs: number,

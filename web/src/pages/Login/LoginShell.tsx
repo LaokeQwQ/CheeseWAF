@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { memo, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Droplets, Heart, Languages, Leaf, Monitor, Moon, Paintbrush, Sun, type LucideIcon } from 'lucide-react';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui';
@@ -19,7 +19,7 @@ const themeIcons: Record<ThemeName, LucideIcon> = {
   mikuGreen: Leaf,
 };
 
-function LoginPreferences() {
+const LoginPreferences = memo(function LoginPreferences() {
   const { t } = useTranslation();
   const theme = useAppStore((state) => state.theme);
   const language = useAppStore((state) => state.language);
@@ -69,18 +69,37 @@ function LoginPreferences() {
       </Select>
     </div>
   );
-}
+});
+
+// Username edits and slider movement do not need to re-render the globe.
+type LoginIdentityProps = { illustrated: boolean; reducedMotion: boolean; pauseGlobe: boolean };
+
+const LoginIdentity = memo(function LoginIdentity({ illustrated, reducedMotion, pauseGlobe }: LoginIdentityProps) {
+  const { t } = useTranslation();
+  return (
+    <div className="signin-identity">
+      <div className="signin-wordmark"><BrandLogo alt="" />{t('login.title')}</div>
+      {illustrated && (
+        <>
+          <span className="signin-product">{t('login.productType')}</span>
+          <LoginGlobe reducedMotion={reducedMotion} paused={pauseGlobe} />
+        </>
+      )}
+    </div>
+  );
+});
 
 type LoginShellProps = {
   children: ReactNode;
   background?: ReactNode;
   reducedMotion: boolean;
+  pauseGlobe: boolean;
   copyright: string;
   version?: string;
   loadMs: number | null;
 };
 
-export function LoginShell({ children, background, copyright, version, loadMs, reducedMotion }: LoginShellProps) {
+export function LoginShell({ children, background, copyright, version, loadMs, reducedMotion, pauseGlobe }: LoginShellProps) {
   const { t } = useTranslation();
   return (
     <main className={background ? 'auth-screen signin auth-screen-media' : 'auth-screen signin signin-illustrated'}>
@@ -88,15 +107,7 @@ export function LoginShell({ children, background, copyright, version, loadMs, r
       {background && <div className="auth-background-shade" />}
       <LoginPreferences />
       <div className="auth-stack signin-frame">
-        <div className="signin-identity">
-          <div className="signin-wordmark"><BrandLogo alt="" />{t('login.title')}</div>
-          {!background && (
-            <>
-              <span className="signin-product">{t('login.productType')}</span>
-              <LoginGlobe reducedMotion={reducedMotion} />
-            </>
-          )}
-        </div>
+        <LoginIdentity illustrated={!background} reducedMotion={reducedMotion} pauseGlobe={pauseGlobe} />
         <section className="signin-content" aria-labelledby="signin-title">
           <h1 id="signin-title">{t('login.heading')}</h1>
           {children}
