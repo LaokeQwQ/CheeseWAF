@@ -46,10 +46,25 @@ type Analyzer struct {
 }
 
 type InputPoint struct {
-	Source string   `json:"source"`
-	Name   string   `json:"name"`
-	Raw    string   `json:"raw"`
-	Layers []string `json:"layers"`
+	Source  string   `json:"source"`
+	Name    string   `json:"name"`
+	Raw     string   `json:"raw"`
+	Layers  []string `json:"layers"`
+	jsonKey bool
+}
+
+// Keep key syntax visible to every detector, but never treat a JSON object
+// key as a value supplied to its own field. Its public source and dotted
+// name stay unchanged for allowlists and reports.
+func (p *InputPoint) valueSource() string {
+	if p.jsonKey && p.Source == "body.json" {
+		return "body.json.key"
+	}
+	return p.Source
+}
+
+func jsonKeyPoint(source, name, key string) InputPoint {
+	return InputPoint{Source: source, Name: name, Raw: clipRaw(key), Layers: rawLayersOnly, jsonKey: true}
 }
 
 type AnalysisReport struct {
@@ -550,7 +565,7 @@ func anomalyContribution(h Hit) (string, int) {
 }
 
 func (a *Analyzer) analyzeCandidate(candidate semanticCandidate) []Hit {
-	bareCommandSinkValue := a.enabled["rce"] && rceBareCommandSinkValueForSource(candidate.input.Source, candidate.input.Name, candidate.text)
+	bareCommandSinkValue := a.enabled["rce"] && rceBareCommandSinkValueForSource(candidate.input.valueSource(), candidate.input.Name, candidate.text)
 	// Ultra-cheap prefilter before any hash/lock: ordinary ids/slugs/versions.
 	// A known bare command value such as "id" or "whoami" is a complete payload
 	// when it sits in an execution sink, so it must reach the context-aware RCE
@@ -568,7 +583,7 @@ func (a *Analyzer) analyzeCandidate(candidate semanticCandidate) []Hit {
 	cacheable := len(candidate.text) <= maxCacheableCandidateBytes
 	var key uint64
 	if cacheable {
-		key = candidateCacheKey(a.mode, a.catFP, candidate.input.Source, candidate.input.Name, candidate.text)
+		key = candidateCacheKey(a.mode, a.catFP, candidate.input.valueSource(), candidate.input.Name, candidate.text)
 		if scope, scoped := ssrfRequestCacheScope(candidate); scoped {
 			key = candidateCacheKeyWithSSRFScope(key, scope)
 		}
@@ -1294,7 +1309,7 @@ func extractCandidatesWithProfile(reqCtx *engine.RequestContext, allow map[strin
 					// The cursor has already consumed this field. A novel
 					// remaining representation is omitted even when all
 					// the other source cursors are exhausted.
-					if !dedupHit(candidates, input.Source, input.Name, text) {
+					if !dedupHit(candidates, &input, text) {
 						candidateBudgetExceeded = true
 						break
 					}
@@ -1307,16 +1322,16 @@ func extractCandidatesWithProfile(reqCtx *engine.RequestContext, allow map[strin
 				if seen == nil && len(candidates) >= dedupMapThreshold {
 					seen = make(map[uint64]struct{}, maxCandidates)
 					for i := range candidates {
-						seen[candidateDedupKey(candidates[i].input.Source, candidates[i].input.Name, candidates[i].text)] = struct{}{}
+						seen[candidateDedupKey(&candidates[i].input, candidates[i].text)] = struct{}{}
 					}
 				}
 				if seen == nil {
-					if dedupHit(candidates, input.Source, input.Name, text) {
+					if dedupHit(candidates, &input, text) {
 						continue
 					}
 				} else {
-					key := candidateDedupKey(input.Source, input.Name, text)
-					if _, ok := seen[key]; ok && dedupHit(candidates, input.Source, input.Name, text) {
+					key := candidateDedupKey(&input, text)
+					if _, ok := seen[key]; ok && dedupHit(candidates, &input, text) {
 						continue
 					}
 					seen[key] = struct{}{}
@@ -1361,7 +1376,7 @@ func hasUnconsumedNovelInput(cursors []fairInputCursor, candidates []semanticCan
 	var scratch [maxDecodeVariants]decodedVariant
 	seen := make(map[uint64]struct{}, len(candidates))
 	for _, candidate := range candidates {
-		seen[candidateDedupKey(candidate.input.Source, candidate.input.Name, candidate.text)] = struct{}{}
+		seen[candidateDedupKey(&candidate.input, candidate.text)] = struct{}{}
 	}
 	// The cap decision runs only after maxCandidates are retained. Inspect a
 	// bounded sample of remaining inputs so a duplicate-only tail does not mark
@@ -1385,11 +1400,11 @@ func hasUnconsumedNovelInput(cursors []fairInputCursor, candidates []semanticCan
 				if text == "" {
 					continue
 				}
-				key := candidateDedupKey(input.Source, input.Name, text)
+				key := candidateDedupKey(&input, text)
 				if _, ok := seen[key]; !ok {
 					return true
 				}
-				if !dedupHit(candidates, input.Source, input.Name, text) {
+				if !dedupHit(candidates, &input, text) {
 					return true
 				}
 			}
@@ -1517,24 +1532,25 @@ func (c *fairInputCursor) next() (InputPoint, bool) {
 	return input, true
 }
 
-// candidateDedupKey fingerprints source+name+text with FNV-1a, matching the
-// old "source\x00name\x00text" string key without allocating it.
-func candidateDedupKey(source, name, text string) uint64 {
+// Include the JSON role in the fingerprint as well as the exact check,
+// so same-text keys and values need not trigger a linear collision scan.
+func candidateDedupKey(input *InputPoint, text string) uint64 {
 	h := uint64(14695981039346656037)
-	h = fnv64aAddString(h, source)
+	h = fnv64aAddString(h, input.valueSource())
 	h = fnv64aAddByte(h, 0)
-	h = fnv64aAddString(h, name)
+	h = fnv64aAddString(h, input.Name)
 	h = fnv64aAddByte(h, 0)
 	return fnv64aAddString(h, text)
 }
 
 // dedupHit confirms a fingerprint match is a real duplicate. Keeps dedup exact
 // so a hash collision can never silently drop a distinct attack candidate.
-func dedupHit(candidates []semanticCandidate, source, name, text string) bool {
+func dedupHit(candidates []semanticCandidate, input *InputPoint, text string) bool {
 	for i := range candidates {
 		if candidates[i].text == text &&
-			candidates[i].input.Source == source &&
-			candidates[i].input.Name == name {
+			candidates[i].input.Source == input.Source &&
+			candidates[i].input.Name == input.Name &&
+			candidates[i].input.jsonKey == input.jsonKey {
 			return true
 		}
 	}
@@ -2324,7 +2340,7 @@ func streamJSONValue(decoder *json.Decoder, source, prefix string, depth int, co
 			if prefix != "" {
 				name = prefix + "." + key
 			}
-			collector.addRaw(key, InputPoint{Source: source, Name: name, Raw: clipRaw(key), Layers: rawLayersOnly})
+			collector.addRaw(key, jsonKeyPoint(source, name, key))
 			if err := streamJSONValue(decoder, source, name, depth+1, collector); err != nil {
 				return err
 			}
@@ -2455,7 +2471,7 @@ func flattenJSONValueBoundedWithStatus(source, prefix string, value any, depth i
 			if prefix != "" {
 				name = prefix + "." + key
 			}
-			collector.addRaw(key, InputPoint{Source: source, Name: name, Raw: clipRaw(key), Layers: rawLayersOnly})
+			collector.addRaw(key, jsonKeyPoint(source, name, key))
 			flattenJSONValueBoundedWithStatus(source, name, value, depth+1, nodes, collector, status)
 		}
 	case []any:
@@ -5876,11 +5892,12 @@ func analyzeRCE(candidate semanticCandidate) (Hit, bool) {
 	// are expected.  Keep the historical authority of the short `cmd`/`exec`
 	// aliases, while requiring an execution-shaped value for the newer compound
 	// aliases.  Strong RCE regexes still provide independent evidence below.
-	sink := rceExecutionSinkForValue(candidate.input.Source, candidate.input.Name, text)
+	valueSource := candidate.input.valueSource()
+	sink := rceExecutionSinkForValue(valueSource, candidate.input.Name, text)
 	// Compound aliases are common in build metadata.  Keep their interpreter
 	// grammar conservative: a plain `python3 -c print(1)` is a diagnostic script,
 	// whereas a sink value carrying an OS/process primitive remains actionable.
-	narrowSink := rceSinkAllowed(candidate.input.Source, candidate.input.Name) &&
+	narrowSink := rceSinkAllowed(valueSource, candidate.input.Name) &&
 		rceNarrowSinkAlias(candidate.input.Name)
 	interpreterInlineEvidence := rceInterpreterInlineMayMatch(lower) &&
 		matchRCE(rceInterpreterInline) &&
@@ -5961,7 +5978,7 @@ func analyzeRCE(candidate semanticCandidate) (Hit, bool) {
 	// expression itself matched; otherwise a prose fragment like
 	// "please review; route details" would mint two reasons without any regex
 	// evidence and bypass the hard-signal gate.
-	if patternZeroMatched && rceIndexedAliasCommandIntentForSource(text, tableMarkup, candidate.input.Source, candidate.input.Name) {
+	if patternZeroMatched && rceIndexedAliasCommandIntentForSource(text, tableMarkup, valueSource, candidate.input.Name) {
 		reasons["syntax: shell metacharacter plus executable command"] = true
 		reasons["semantics: command execution intent"] = true
 	}
@@ -5970,7 +5987,7 @@ func analyzeRCE(candidate semanticCandidate) (Hit, bool) {
 	if strings.Contains(shellControlText, "$((") {
 		shellControlText = rcePureArithmeticExpansion.ReplaceAllString(shellControlText, "")
 	}
-	shellControlEvidence := rceShellControlEvidenceForContext(lower, candidate.input.Source, candidate.input.Name, sink)
+	shellControlEvidence := rceShellControlEvidenceForContext(lower, valueSource, candidate.input.Name, sink)
 	if sink && rceShellControlMayMatch(lower) && matchRCEValue(rceShellControl, shellControlText) {
 		reasons["syntax: shell control operator or command substitution"] = true
 	} else if !sink && !tableMarkup && shellControlEvidence {
@@ -5990,20 +6007,20 @@ func analyzeRCE(candidate semanticCandidate) (Hit, bool) {
 	if !newlineChain && controlCommandView != "" {
 		newlineChain = rceNewlineCommandChain(controlCommandView)
 	}
-	if newlineChain && rceNewlineCommandChainAllowed(text, candidate.input.Source, candidate.input.Name) {
+	if newlineChain && rceNewlineCommandChainAllowed(text, valueSource, candidate.input.Name) {
 		reasons["syntax: newline-separated command chain"] = true
 		reasons["semantics: command execution intent"] = true
 	}
 	if sink {
 		reasons["context: command execution parameter"] = true
 	}
-	if rceBareCommandSinkValueForSource(candidate.input.Source, candidate.input.Name, text) {
+	if rceBareCommandSinkValueForSource(valueSource, candidate.input.Name, text) {
 		reasons["semantics: bare command in execution sink"] = true
 	}
-	if rceCommandSinkShapeForSource(candidate.input.Source, candidate.input.Name, text) {
+	if rceCommandSinkShapeForSource(valueSource, candidate.input.Name, text) {
 		reasons["semantics: command execution intent"] = true
 	}
-	if rceSinkNULPatternIntentForSource(candidate.input.Source, candidate.input.Name, text) {
+	if rceSinkNULPatternIntentForSource(valueSource, candidate.input.Name, text) {
 		reasons["semantics: command execution intent"] = true
 	}
 	if powerShellSideFxEvidence || encodedPowerShellEvidence || netWebClientEvidence {
