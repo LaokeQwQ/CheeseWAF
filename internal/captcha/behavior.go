@@ -59,6 +59,7 @@ type BehaviorTrackPoint struct {
 }
 type BehaviorPresentation struct {
 	Kind         string         `json:"kind"`
+	ClickCount   int            `json:"click_count,omitempty"`
 	Image        string         `json:"image,omitempty"`
 	Piece        string         `json:"piece,omitempty"`
 	Prompt       string         `json:"prompt,omitempty"`
@@ -90,6 +91,7 @@ type BehaviorChallenge struct {
 type BehaviorResponse struct {
 	Token      string               `json:"token"`
 	Point      *BehaviorPoint       `json:"point,omitempty"`
+	Points     []BehaviorPoint      `json:"points,omitempty"`
 	Angle      int                  `json:"angle,omitempty"`
 	Offset     float64              `json:"offset,omitempty"`
 	Track      []BehaviorTrackPoint `json:"track,omitempty"`
@@ -105,11 +107,13 @@ type BehaviorOptions struct {
 	Secret, Purpose, ClientKey, Path, Site string
 	TTL                                    time.Duration
 	Type                                   BehaviorType
-	Version, Intensity, Tolerance          int
-	MinDuration, MaxDuration               time.Duration
-	MaxTrackPoints                         int
-	Now                                    func() time.Time
-	Rand                                   io.Reader
+	// OrderedText is a server-selected step-up for text_click, not a client preference.
+	OrderedText                   bool
+	Version, Intensity, Tolerance int
+	MinDuration, MaxDuration      time.Duration
+	MaxTrackPoints                int
+	Now                           func() time.Time
+	Rand                          io.Reader
 }
 type behaviorToken struct {
 	Type          BehaviorType    `json:"type"`
@@ -281,6 +285,10 @@ func populateBehavior(opts BehaviorOptions, tok *behaviorToken, p *BehaviorPrese
 }
 
 func verifyBehaviorAnswer(opts BehaviorOptions, tok behaviorToken, r BehaviorResponse) bool {
+	// Only a server-issued sequence accepts a multi-selection payload.
+	if len(r.Points) != 0 && tok.Mode != "ordered_text" {
+		return false
+	}
 	switch tok.Mode {
 	case "pow":
 		return verifyBehaviorPOW(tok, r.Proof)
@@ -288,6 +296,8 @@ func verifyBehaviorAnswer(opts BehaviorOptions, tok behaviorToken, r BehaviorRes
 		return verifyAngleTrack(tok, r, maxBehavior(2, tok.Tolerance/100))
 	case "point":
 		return r.Point != nil && behaviorDistance(*r.Point, tok.Point) <= float64(tok.Tolerance)
+	case "ordered_text":
+		return verifyOrderedText(tok, r)
 	case "slider":
 		return r.Point != nil && behaviorDistance(*r.Point, tok.Point) <= float64(tok.Tolerance) && verifyBehaviorTrack(tok, r.Track, r.DurationMS, r.Point) && verifySliderTrackAngle(tok, r.Track)
 	case "restore_offset":
@@ -354,8 +364,10 @@ func verifySliderTrackAngle(tok behaviorToken, track []BehaviorTrackPoint) bool 
 	if math.Abs(float64(tok.TrackAngle)) > 44.5 {
 		return false
 	}
-	// Human jitter band; scales with tolerance (default ~300).
-	band := maxBehavior(tok.Tolerance*2, 220)
+	// Users control only X. Both clients compute Y from the track, so
+	// endpoint tolerance must not widen it. Allow one bitmap pixel for
+	// rounding the starting row plus normalized coordinate rounding.
+	const band = (behaviorCoordinateMax+bitmapHeight-1)/bitmapHeight + 2
 	for _, sample := range track {
 		expected := expectedSliderTrackY(tok, sample.X)
 		if absBehavior(sample.Y-expected) > band {
@@ -364,6 +376,7 @@ func verifySliderTrackAngle(tok behaviorToken, track []BehaviorTrackPoint) bool 
 	}
 	return true
 }
+
 func verifyCurve(tok behaviorToken, track []BehaviorTrackPoint, duration int) bool {
 	if !validBehaviorTrack(tok, track, duration) || len(track) < len(tok.Curve) {
 		return false
@@ -500,7 +513,7 @@ func openBehaviorToken(opts BehaviorOptions, raw string) (behaviorToken, bool) {
 }
 
 func validBehaviorResponseShape(response BehaviorResponse) bool {
-	if len(response.Token) > behaviorMaxTokenEncodedBytes || len(response.Proof) > behaviorMaxProofBytes || len(response.Track) > behaviorMaxTrackPoints {
+	if len(response.Token) > behaviorMaxTokenEncodedBytes || len(response.Proof) > behaviorMaxProofBytes || len(response.Track) > behaviorMaxTrackPoints || len(response.Points) > orderedTextCount {
 		return false
 	}
 	for _, point := range response.Track {

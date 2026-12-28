@@ -1,7 +1,6 @@
 package captcha
 
 import (
-	"bytes"
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hmac"
@@ -12,8 +11,6 @@ import (
 	"fmt"
 	"image"
 	"image/color"
-	"image/png"
-	"math"
 	mrand "math/rand"
 	"strings"
 	"time"
@@ -71,7 +68,12 @@ type sliderTokenPayload struct {
 	Nonce     string `json:"nonce"`
 }
 
-const sliderCaptchaImageScale = 2
+const (
+	sliderCaptchaImageScale = 2
+	sliderEdgeMargin        = 18
+	sliderMaxWidth          = 640
+	sliderMaxHeight         = 360
+)
 
 const (
 	sliderMaxTokenEncodedBytes = 4096
@@ -79,14 +81,16 @@ const (
 	sliderMaxTrackBytes        = 4096
 )
 
+// Neighbours in this ring are visually distinct and may appear together.
+// Pairing in either direction gives each shape the same two possible partners.
 var sliderShapePool = [...]imageengine.ShapeKind{
-	imageengine.ShapePuzzle,
 	imageengine.ShapeCircle,
-	imageengine.ShapeTriangle,
 	imageengine.ShapeSquare,
-	imageengine.ShapeDiamond,
-	imageengine.ShapeTrapezoid,
+	imageengine.ShapeTriangle,
 	imageengine.ShapeShield,
+	imageengine.ShapePuzzle,
+	imageengine.ShapeTrapezoid,
+	imageengine.ShapeDiamond,
 }
 
 func NewSliderChallenge(opts SliderOptions) (SliderChallenge, error) {
@@ -94,14 +98,18 @@ func NewSliderChallenge(opts SliderOptions) (SliderChallenge, error) {
 	if strings.TrimSpace(opts.Secret) == "" {
 		return SliderChallenge{}, fmt.Errorf("captcha slider secret is required")
 	}
-	minX := opts.PieceSize + 18
-	maxX := opts.Width - opts.PieceSize - 18
+	minX := opts.PieceSize + sliderEdgeMargin
+	maxX := opts.Width - opts.PieceSize - sliderEdgeMargin
 	targetX, err := randomInt(minX, maxX)
 	if err != nil {
 		return SliderChallenge{}, err
 	}
-	minY := 18
-	maxY := opts.Height - opts.PieceSize - 18
+	if opts.Height <= opts.PieceSize {
+		return SliderChallenge{}, imageengine.ErrInvalidDimensions
+	}
+	// Short layouts can have 21–35px of total vertical clearance.
+	minY := minInt(sliderEdgeMargin, (opts.Height-opts.PieceSize)/2)
+	maxY := opts.Height - opts.PieceSize - minY
 	targetY, err := randomInt(minY, maxY)
 	if err != nil {
 		return SliderChallenge{}, err
@@ -147,6 +155,12 @@ func NewSliderChallenge(opts SliderOptions) (SliderChallenge, error) {
 	}, nil
 }
 
+// ValidSliderTiming compares the claimed gesture to time measured by the
+// server's single-use challenge store. It does not require mouse motion.
+func ValidSliderTiming(age, minimum time.Duration, dragMS int) bool {
+	return age >= minimum && dragMS > 0 && int64(dragMS) <= age.Milliseconds()+250
+}
+
 func VerifySlider(opts SliderOptions, payload SliderPayload) bool {
 	opts = normalizeSliderOptions(opts)
 	if strings.TrimSpace(opts.Secret) == "" {
@@ -168,14 +182,16 @@ func VerifySlider(opts SliderOptions, payload SliderPayload) bool {
 	if token.Width != opts.Width || token.Height != opts.Height || token.PieceSize != opts.PieceSize {
 		return false
 	}
-	if payload.DragMS < token.MinDragMS {
+	if token.Tolerance != opts.Tolerance || token.MinDragMS != int(opts.MinDrag/time.Millisecond) ||
+		payload.DragMS < token.MinDragMS || int64(payload.DragMS) > opts.TTL.Milliseconds() ||
+		payload.X > token.Width-token.PieceSize {
 		return false
 	}
 	delta := payload.X - token.TargetX
 	if delta < 0 {
 		delta = -delta
 	}
-	return delta <= token.Tolerance && verifySliderTrack(payload.Track, payload.X, payload.DragMS)
+	return delta <= token.Tolerance && verifySliderTrack(payload.Track, payload.X, payload.DragMS, token.Width-token.PieceSize)
 }
 
 func normalizeSliderOptions(opts SliderOptions) SliderOptions {
@@ -274,173 +290,126 @@ func sliderAAD(opts SliderOptions) string {
 }
 
 func renderSliderAssets(width, height, pieceSize, targetX, targetY int, nonce string) (string, string, error) {
-	scale := sliderCaptchaImageScale
-	if scale < 1 {
-		scale = 1
+	// Validate in logical pixels before allocating the 2x raster. These are
+	// the same upper bounds as the login and public slider configurations.
+	if width <= 0 || width > sliderMaxWidth || height <= 0 || height > sliderMaxHeight || pieceSize <= 0 || pieceSize > minInt(width, height) || pieceSize > 96 {
+		return "", "", imageengine.ErrInvalidDimensions
 	}
+	const scale = sliderCaptchaImageScale
 	physicalWidth := width * scale
 	physicalHeight := height * scale
-	physicalPieceSize := pieceSize * scale
-	physicalTargetX := targetX * scale
-	physicalTargetY := targetY * scale
 	seed := int64(0)
 	for _, b := range hmacHash("slider-image", nonce)[:8] {
 		seed = (seed << 8) | int64(b)
 	}
 	rng := mrand.New(mrand.NewSource(seed))
 	base := image.NewRGBA(image.Rect(0, 0, physicalWidth, physicalHeight))
-	theme := rng.Intn(4)
-	shape := sliderShapePool[rng.Intn(len(sliderShapePool))]
-	renderSliderBackground(base, rng, theme)
-	for i := 0; i < 10+rng.Intn(10); i++ {
-		x0 := rng.Intn(physicalWidth)
-		y0 := rng.Intn(physicalHeight)
-		x1 := rng.Intn(physicalWidth)
-		y1 := rng.Intn(physicalHeight)
-		drawLine(base, x0, y0, x1, y1, color.RGBA{255, 255, 255, uint8(20 + rng.Intn(34))})
-	}
-	for i := 0; i < 14+rng.Intn(18); i++ {
-		drawCircle(base, rng.Intn(physicalWidth), rng.Intn(physicalHeight), scale*(2+rng.Intn(8)), color.RGBA{255, 255, 255, uint8(12 + rng.Intn(22))})
-	}
-	for i := 0; i < 8+rng.Intn(8); i++ {
-		drawRect(base, rng.Intn(physicalWidth), rng.Intn(physicalHeight), scale*(18+rng.Intn(42)), scale*(6+rng.Intn(18)), color.RGBA{255, 255, 255, uint8(10 + rng.Intn(20))})
-	}
-	return renderSliderShapeAssets(base, physicalPieceSize, physicalTargetX, physicalTargetY, shape)
+	shapeIndex := rng.Intn(len(sliderShapePool))
+	paintScene(base, rng, rng.Intn(len(scenePainters)), 0)
+	return renderSliderShapeAssets(base, pieceSize, targetX, targetY, shapeIndex, rng)
 }
 
-func renderSliderShapeAssets(base *image.RGBA, pieceSize, targetX, targetY int, shape imageengine.ShapeKind) (string, string, error) {
-	padding := maxInt(6, pieceSize/9)
-	mask, err := imageengine.NewShapeMask(shape, pieceSize, padding, imageengine.Limits{})
+// sliderAlternateSlot places at most one distinct cutout on the same row.
+// Use the same logical-pixel grid and margins as the movable piece. A circular
+// offset keeps both positions equally distributed even next to a margin.
+func sliderAlternateSlot(width, pieceSize, targetX, shapeIndex int, rng *mrand.Rand) (x, index int, ok bool) {
+	first := pieceSize + sliderEdgeMargin
+	span := width - pieceSize - sliderEdgeMargin - first + 1
+	separation := pieceSize + max(12, pieceSize/3)
+	// Skip crowded layouts and pieces that become too small at a 320px display width.
+	if pieceSize < 32 || width > 10*pieceSize || span < 2*separation {
+		return 0, 0, false
+	}
+	offset := separation + rng.Intn(span-2*separation+1)
+	direction := 2*rng.Intn(2) - 1
+	x = first + (targetX-first+offset)%span
+	index = (shapeIndex + direction + len(sliderShapePool)) % len(sliderShapePool)
+	return x, index, true
+}
+
+// The freshly generated background is owned by this call. All input positions
+// are logical pixels; only the raster operations use the higher resolution.
+func renderSliderShapeAssets(base *image.RGBA, pieceSize, targetX, targetY, shapeIndex int, rng *mrand.Rand) (string, string, error) {
+	const scale = sliderCaptchaImageScale
+	side := pieceSize * scale
+	padding := maxInt(6, side/9)
+	strokeWidth := minInt(padding, maxInt(3, side/21))
+	limits := imageengine.Limits{MaxWidth: sliderMaxWidth * scale, MaxHeight: sliderMaxHeight * scale}
+	newMask := func(index int) (*imageengine.ShapeMask, error) {
+		return imageengine.NewTiltedShapeMask(sliderShapePool[index], side, padding, rng.Intn(25)-12, limits)
+	}
+	mask, err := newMask(shapeIndex)
 	if err != nil {
 		return "", "", err
 	}
-	piece, err := imageengine.ExtractPiece(base, image.Pt(targetX, targetY), mask)
+	at := image.Pt(targetX*scale, targetY*scale)
+	piece, err := imageengine.ExtractPiece(base, at, mask)
 	if err != nil {
 		return "", "", err
 	}
-	strokeWidth := minInt(padding, maxInt(3, pieceSize/21))
-	if err := imageengine.DrawSlot(piece, image.Point{}, mask, color.Transparent, color.RGBA{R: 255, G: 255, B: 255, A: 245}, strokeWidth); err != nil {
+
+	// Solid recesses keep the puzzle texture on the movable piece only.
+	// Share one high-contrast treatment across the entire challenge.
+	fill := color.RGBA{R: uint8(11 + rng.Intn(23)), G: uint8(21 + rng.Intn(19)), B: uint8(42 + rng.Intn(29)), A: 255}
+	stroke := color.RGBA{R: uint8(225 + rng.Intn(31)), G: uint8(238 + rng.Intn(18)), B: 255, A: 255}
+	if err := imageengine.DrawSlot(piece, image.Point{}, mask, color.Transparent, stroke, strokeWidth); err != nil {
 		return "", "", err
 	}
-	img := cloneRGBA(base)
-	if err := imageengine.DrawSlot(img, image.Pt(targetX, targetY), mask,
-		color.RGBA{R: 8, G: 18, B: 31, A: 142},
-		color.RGBA{R: 255, G: 255, B: 255, A: 238}, strokeWidth); err != nil {
+	if err := imageengine.DrawSlot(base, at, mask, fill, stroke, strokeWidth); err != nil {
 		return "", "", err
 	}
-	imageURL, err := imageengine.PNGDataURI(img, imageengine.Limits{})
+	if x, index, ok := sliderAlternateSlot(base.Bounds().Dx()/scale, pieceSize, targetX, shapeIndex, rng); ok {
+		other, err := newMask(index)
+		if err != nil {
+			return "", "", err
+		}
+		if err := imageengine.DrawSlot(base, image.Pt(x*scale, at.Y), other, fill, stroke, strokeWidth); err != nil {
+			return "", "", err
+		}
+	}
+	imageURL, err := imageengine.FastPNGDataURI(base, limits)
 	if err != nil {
 		return "", "", err
 	}
-	pieceURL, err := imageengine.PNGDataURI(piece, imageengine.Limits{})
+	pieceURL, err := imageengine.PNGDataURI(piece, limits)
 	if err != nil {
 		return "", "", err
 	}
 	return imageURL, pieceURL, nil
 }
 
-func renderSliderBackground(img *image.RGBA, rng *mrand.Rand, theme int) {
-	bounds := img.Bounds()
-	width := bounds.Dx()
-	height := bounds.Dy()
-	palettes := [][3]color.RGBA{
-		{{R: 28, G: 99, B: 137, A: 255}, {R: 119, G: 171, B: 124, A: 255}, {R: 232, G: 202, B: 120, A: 255}},
-		{{R: 50, G: 72, B: 135, A: 255}, {R: 101, G: 168, B: 188, A: 255}, {R: 238, G: 154, B: 111, A: 255}},
-		{{R: 69, G: 96, B: 76, A: 255}, {R: 167, G: 155, B: 97, A: 255}, {R: 80, G: 154, B: 143, A: 255}},
-		{{R: 86, G: 71, B: 129, A: 255}, {R: 51, G: 139, B: 156, A: 255}, {R: 213, G: 132, B: 117, A: 255}},
-	}
-	palette := palettes[theme%len(palettes)]
-	phase := rng.Float64() * math.Pi * 2
-	for y := 0; y < height; y++ {
-		for x := 0; x < width; x++ {
-			nx := float64(x) / float64(maxInt(1, width-1))
-			ny := float64(y) / float64(maxInt(1, height-1))
-			var t float64
-			switch theme % 4 {
-			case 0:
-				t = (nx + ny) / 2
-			case 1:
-				t = 0.5 + 0.32*math.Sin((nx*2.8+ny*1.6)*math.Pi+phase)
-			case 2:
-				dx := nx - 0.5
-				dy := ny - 0.45
-				t = math.Sqrt(dx*dx+dy*dy) * 1.45
-			default:
-				t = 0.58*nx + 0.28*math.Sin((ny*4.2+nx)*math.Pi+phase)
-			}
-			if t < 0 {
-				t = 0
-			}
-			if t > 1 {
-				t = 1
-			}
-			noise := rng.Intn(14) - 7
-			c := blend(palette[0], palette[1], t, noise)
-			if math.Sin((nx*7+ny*5)*math.Pi+phase) > 0.82 {
-				c = blend(c, palette[2], 0.18, noise/2)
-			}
-			img.SetRGBA(x, y, c)
-		}
-	}
-}
-
-func verifySliderTrack(raw string, finalX, dragMS int) bool {
-	raw = strings.TrimSpace(raw)
-	// Empty track is never a successful human interaction signal.
-	if raw == "" {
-		return false
-	}
-	if len(raw) > 4096 {
+func verifySliderTrack(raw string, finalX, dragMS, travel int) bool {
+	if len(raw) == 0 || len(raw) > sliderMaxTrackBytes || dragMS <= 0 || travel <= 0 {
 		return false
 	}
 	var points []sliderTrackPoint
-	if err := json.Unmarshal([]byte(raw), &points); err != nil {
+	if err := json.Unmarshal([]byte(raw), &points); err != nil || len(points) < 3 || len(points) > 128 {
 		return false
 	}
-	if len(points) < 3 || len(points) > 128 {
+	// Validate ranges before any coordinate subtraction. Keyboard input may
+	// start away from zero and need not carry a pointer Y coordinate.
+	first, last := points[0], points[len(points)-1]
+	if first.Type != "down" || first.T != 0 || last.Type != "up" || last.T <= 0 ||
+		int64(last.T) > int64(dragMS)+250 || last.T < dragMS-250 {
 		return false
 	}
-	first := points[0]
-	last := points[len(points)-1]
-	if first.Type != "down" || last.Type != "up" {
-		return false
-	}
-	if first.T != 0 || last.T < 0 || last.T > dragMS+250 {
-		return false
-	}
-	if dragMS > 0 && last.T < maxInt(0, dragMS-250) {
-		return false
-	}
-	if abs(last.X-finalX) > 3 {
-		return false
-	}
-	prev := first
-	distinctX := map[int]struct{}{first.X: {}}
-	moveCount := 0
-	for i := 1; i < len(points); i++ {
-		point := points[i]
-		if point.Type != "move" && point.Type != "up" {
+	distinctX := make(map[int]struct{}, len(points))
+	for i, point := range points {
+		if point.X < 0 || point.X > travel || point.Y < -2048 || point.Y > 4096 {
 			return false
 		}
-		if point.T < prev.T || point.T-prev.T > maxInt(800, dragMS+250) {
-			return false
-		}
-		if point.X < 0 || point.X > 4096 || point.Y < -2048 || point.Y > 4096 {
-			return false
-		}
-		if abs(point.X-prev.X) > 220 || abs(point.Y-prev.Y) > 180 {
-			return false
-		}
-		if point.Type == "move" {
-			moveCount++
+		if i > 0 {
+			prev := points[i-1]
+			if i < len(points)-1 && point.Type != "move" {
+				return false
+			}
+			if point.T < prev.T || abs(point.X-prev.X) > 220 || abs(point.Y-prev.Y) > 180 {
+				return false
+			}
 		}
 		distinctX[point.X] = struct{}{}
-		prev = point
 	}
-	if moveCount == 0 || len(distinctX) < 3 {
-		return false
-	}
-	return true
+	return len(distinctX) >= 3 && abs(last.X-finalX) <= 3
 }
 
 type sliderTrackPoint struct {
@@ -448,17 +417,6 @@ type sliderTrackPoint struct {
 	Y    int    `json:"y"`
 	T    int    `json:"t"`
 	Type string `json:"type"`
-}
-
-func cloneRGBA(src *image.RGBA) *image.RGBA {
-	bounds := src.Bounds()
-	dst := image.NewRGBA(bounds)
-	for y := bounds.Min.Y; y < bounds.Max.Y; y++ {
-		for x := bounds.Min.X; x < bounds.Max.X; x++ {
-			dst.SetRGBA(x, y, src.RGBAAt(x, y))
-		}
-	}
-	return dst
 }
 
 func drawLine(img *image.RGBA, x0, y0, x1, y1 int, c color.RGBA) {
@@ -503,16 +461,6 @@ func drawCircle(img *image.RGBA, cx, cy, radius int, c color.RGBA) {
 	}
 }
 
-func drawRect(img *image.RGBA, x, y, width, height int, c color.RGBA) {
-	for py := y; py < y+height; py++ {
-		for px := x; px < x+width; px++ {
-			if inside(img, px, py) {
-				over(img, px, py, c)
-			}
-		}
-	}
-}
-
 func blend(a, b color.RGBA, t float64, noise int) color.RGBA {
 	mix := func(x, y uint8) uint8 {
 		v := int(float64(x)*(1-t)+float64(y)*t) + noise
@@ -541,14 +489,6 @@ func over(img *image.RGBA, x, y int, fg color.RGBA) {
 	})
 }
 
-func encodePNGDataURL(img image.Image) (string, error) {
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
-		return "", err
-	}
-	return "data:image/png;base64," + base64.StdEncoding.EncodeToString(buf.Bytes()), nil
-}
-
 func inside(img *image.RGBA, x, y int) bool {
 	bounds := img.Bounds()
 	return x >= bounds.Min.X && x < bounds.Max.X && y >= bounds.Min.Y && y < bounds.Max.Y
@@ -563,6 +503,11 @@ func hmacHash(key, value string) []byte {
 func randomInt(min, max int) (int, error) {
 	if max < min {
 		return 0, fmt.Errorf("invalid random range")
+	}
+	// A centered piece can have exactly one legal row. randomNumber(0)
+	// selects its own default range instead of returning zero.
+	if min == max {
+		return min, nil
 	}
 	n, err := randomNumber(max - min)
 	if err != nil {

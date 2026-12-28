@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useEffectEvent, useId, useMemo, useRef, useState, type CSSProperties, type FormEvent, type KeyboardEvent, type PointerEvent, type ReactNode } from 'react';
 import type { TFunction } from 'i18next';
 import { useTranslation } from 'react-i18next';
 import { Navigate, useLocation, useNavigate } from 'react-router';
@@ -20,12 +20,13 @@ import { LoginField, type LoginFieldName } from './LoginField';
 import { LoginOptionsNotice } from './LoginOptionsNotice';
 import { LoginShell } from './LoginShell';
 import { useLoginOptions } from './useLoginOptions';
+import { useCaptchaCooldown } from './useCaptchaCooldown';
+import { SliderTrace } from './sliderTrace';
 import { useAppStore } from '../../stores';
 import { isCanonicalUsername, usernameValidationError } from '../../utils/username';
 import type {
   LoginCAPTCHAChallenge,
   LoginCAPTCHAPayload,
-  LoginCAPTCHAResponse,
   LoginCapCAPTCHAChallenge,
   LoginOptions,
   LoginSliderCAPTCHAChallenge,
@@ -36,18 +37,15 @@ type SliderDrag = {
   pointerId: number;
   originX: number;
   startX: number;
-  startedAt: number;
   bounds: DOMRect;
   scale: number;
-  points: ReturnType<typeof sliderTrackPoint>[];
+  trace: SliderTrace;
 };
-type CAPTCHAState = 'loading' | 'ready' | 'solving' | 'checking' | 'verified' | 'invalid' | 'disabled' | 'error';
+type CAPTCHAState = 'loading' | 'ready' | 'solving' | 'checking' | 'verified' | 'invalid' | 'disabled' | 'error' | 'retry' | 'expired';
 type LoginCAPTCHAMode = 'slider' | 'pow';
 type LoginCAPTCHAProvider = 'builtin' | 'cap';
 const CAPTCHA_USERNAME_DEBOUNCE_MS = 300;
-const CAPTCHA_RETRY_DELAY_MS = 1000;
-const CAPTCHA_RETRY_MAX_FAILURES = 4;
-const CAPTCHA_RETRY_MAX_DELAY_MS = 4000;
+const CAPTCHA_RETRY_DELAYS_MS = [1000, 2000, 4000, 4000];
 
 // Keep the real controls mounted and focusable throughout their reveal.
 function LoginStep({ children }: { children: ReactNode }) {
@@ -87,12 +85,17 @@ export default function LoginPage() {
   const [sliderPayload, setSliderPayload] = useState<LoginCAPTCHAPayload['slider'] | null>(null);
   const [captchaReceipt, setCaptchaReceipt] = useState<string | null>(null);
   const [sliderDragging, setSliderDragging] = useState(false);
-  const [lastSliderDragMs, setLastSliderDragMs] = useState<number | null>(null);
+  const [captchaOptionsStale, setCaptchaOptionsStale] = useState(false);
+  const sliderKeyboardHintId = useId();
   const [captchaState, setCaptchaState] = useState<CAPTCHAState>('loading');
   const [captchaSuccessHeight, setCaptchaSuccessHeight] = useState(0);
   const [captchaModalOpen, setCaptchaModalOpen] = useState(false);
   const mobileCaptcha = useMobileCaptchaMode();
   const dragRef = useRef<SliderDrag | null>(null);
+  const keyboardTraceRef = useRef<SliderTrace | null>(null);
+  const [adjustSlider, setAdjustSlider] = useState(false);
+  const receiptDeadlineRef = useRef(0);
+  const receiptTimerRef = useRef<number | null>(null);
   const captchaContentRef = useRef<HTMLDivElement | null>(null);
   const captchaGateRef = useRef<HTMLButtonElement | null>(null);
   const submitRef = useRef<HTMLButtonElement | null>(null);
@@ -126,8 +129,16 @@ export default function LoginPage() {
     return () => { cancelled = true; };
   }, []);
 
+  const clearReceiptDeadline = useCallback(() => {
+    if (receiptTimerRef.current != null) window.clearTimeout(receiptTimerRef.current);
+    receiptTimerRef.current = null;
+    receiptDeadlineRef.current = 0;
+  }, []);
+
   const resetSliderMotion = useCallback(() => {
     dragRef.current = null;
+    keyboardTraceRef.current = null;
+    setAdjustSlider(false);
     setSliderX(0);
     setSliderDragging(false);
   }, []);
@@ -137,10 +148,10 @@ export default function LoginPage() {
     setSliderDone(false);
     setSliderPayload(null);
     setCaptchaReceipt(null);
-    setLastSliderDragMs(null);
   }, [resetSliderMotion]);
 
   const cancelCaptchaWork = useCallback((clearChallenge = false) => {
+    clearReceiptDeadline();
     if (captchaUsernameTimerRef.current != null) {
       window.clearTimeout(captchaUsernameTimerRef.current);
       captchaUsernameTimerRef.current = null;
@@ -170,12 +181,42 @@ export default function LoginPage() {
       setSlider(null);
       resetSlider();
     }
-  }, [resetSlider]);
+  }, [clearReceiptDeadline, resetSlider]);
+
+  const expireReceipt = useCallback(() => {
+    cancelCaptchaWork(true);
+    setCaptchaModalOpen(false);
+    setCaptchaState('expired');
+  }, [cancelCaptchaWork]);
+
+  const rememberReceipt = useCallback((result: Awaited<ReturnType<typeof verifyLoginCaptcha>>) => {
+    captchaRetryFailuresRef.current = 0;
+    setCaptchaSuccessHeight(captchaContentRef.current?.getBoundingClientRect().height ?? 0);
+    setCaptchaReceipt(result.receipt);
+    setCaptchaState('verified');
+    setError('');
+    if (captchaCloseTimerRef.current != null) window.clearTimeout(captchaCloseTimerRef.current);
+    captchaCloseTimerRef.current = window.setTimeout(() => setCaptchaModalOpen(false), 1100);
+    clearReceiptDeadline();
+    if (typeof result.expires_in_ms === 'number' && Number.isFinite(result.expires_in_ms)) {
+      const ttl = Math.max(0, Math.min(60_000, result.expires_in_ms));
+      receiptDeadlineRef.current = Date.now() + ttl;
+      receiptTimerRef.current = window.setTimeout(expireReceipt, ttl);
+    }
+  }, [clearReceiptDeadline, expireReceipt]);
+
+  const pauseCaptcha = useCallback(() => {
+    cancelCaptchaWork(true);
+    setCaptchaState('retry');
+    setError('');
+  }, [cancelCaptchaWork]);
+  const { cooling, isCooling, pauseIfLimited } = useCaptchaCooldown(Boolean(options?.captcha.enabled), pauseCaptcha);
 
   const handleFieldChange = useCallback((name: LoginFieldName, value: string) => {
     if (name === 'username') {
       if (value === usernameRef.current) return;
       usernameRef.current = value;
+      captchaRetryFailuresRef.current = 0;
       cancelCaptchaWork(true);
       setCaptchaModalOpen(false);
       setCaptchaState(options?.captcha.enabled && isLoginUsernameReady(value) ? 'loading' : options?.captcha.enabled ? 'ready' : 'disabled');
@@ -194,15 +235,11 @@ export default function LoginPage() {
   }, [cancelCaptchaWork, invalidField, options?.captcha.enabled]);
 
   const applyCaptchaResponse = useCallback(async (response: Awaited<ReturnType<typeof fetchLoginCaptcha>>, activeOptions: LoginOptions | null, signal?: AbortSignal) => {
-    if (!response.enabled) {
-      setChallenge(null);
-      setCapChallenge(null);
-      setActiveCaptchaProvider('builtin');
-      setPowPayload(null);
-      setActiveCaptchaMode('slider');
-      setSlider(null);
-      resetSlider();
-      setCaptchaState('disabled');
+    if (response.enabled === false) {
+      // A policy change needs fresh login options, not a client-side opt-out.
+      cancelCaptchaWork(true);
+      setCaptchaModalOpen(false);
+      setCaptchaOptionsStale(true);
       return;
     }
     if (response.provider === 'cap') {
@@ -216,7 +253,6 @@ export default function LoginPage() {
       setPowPayload(null);
       setSlider(null);
       resetSlider();
-      captchaRetryFailuresRef.current = 0;
       setCaptchaState('ready');
       return;
     }
@@ -226,13 +262,11 @@ export default function LoginPage() {
     setActiveCaptchaProvider('builtin');
     setCapChallenge(null);
     capVerifyChallengeRef.current = '';
-    const nextMode = resolveCAPTCHAMode(activeOptions, response.mode);
-    const sliderMode = nextMode === 'slider';
-    const needsPow = loginCAPTCHARequiresPow(activeOptions, nextMode, response);
-    if (needsPow && !response.challenge) {
+    const nextMode = response.slider ? 'slider' : resolveCAPTCHAMode(activeOptions, response.mode);
+    if (nextMode === 'pow' && !response.challenge) {
       throw new Error(t('login.captchaUnavailable'));
     }
-    if (sliderMode && !response.slider) {
+    if (nextMode === 'slider' && !response.slider) {
       throw new Error(t('login.captchaUnavailable'));
     }
     if (response.slider) {
@@ -246,11 +280,13 @@ export default function LoginPage() {
     setPowPayload(null);
     setSlider(response.slider ?? null);
     resetSlider();
-    captchaRetryFailuresRef.current = 0;
-    setCaptchaState('ready');
-  }, [resetSlider, t]);
+    setCaptchaState(response.challenge ? 'solving' : 'ready');
+  }, [cancelCaptchaWork, resetSlider, t]);
 
-  const refreshCaptcha = useCallback(async (clearFeedback = true, requestedUsername = normalizeLoginUsername(usernameRef.current)) => {
+  const refreshCaptcha = useCallback(async ({
+    clearFeedback = true, requestedUsername = normalizeLoginUsername(usernameRef.current), openDialog = false,
+  }: { clearFeedback?: boolean; requestedUsername?: string; openDialog?: boolean } = {}) => {
+    if (isCooling() || captchaOptionsStale) return;
     if (captchaRefreshTimerRef.current != null) {
       window.clearTimeout(captchaRefreshTimerRef.current);
       captchaRefreshTimerRef.current = null;
@@ -301,23 +337,23 @@ export default function LoginPage() {
       if (controller.signal.aborted || sequence !== captchaIssueSequenceRef.current || normalizeLoginUsername(usernameRef.current) !== requestedUsername) {
         return;
       }
+      // Mobile requests can receive a slider instead of a background check.
+      if (!response.slider && !response.cap) setCaptchaModalOpen(false);
+      else if (openDialog) setCaptchaModalOpen(true);
     } catch (err) {
       if (isRequestAbort(err) || sequence !== captchaIssueSequenceRef.current) {
         return;
       }
-      if (captchaUsernameRef.current === requestedUsername) {
-        captchaUsernameRef.current = '';
-      }
-      // Do not mount the previous puzzle again while a manual retry is pending.
-      setSlider(null);
+      if (pauseIfLimited(err)) return;
+      cancelCaptchaWork(true);
       setCaptchaState('error');
-      setError(err instanceof Error ? err.message : t('login.captchaUnavailable'));
+      setError(t('login.captchaUnavailable'));
     } finally {
       if (captchaIssueControllerRef.current === controller) {
         captchaIssueControllerRef.current = null;
       }
     }
-  }, [applyCaptchaResponse, mobileCaptcha, options, resetSlider, resetSliderMotion, t]);
+  }, [applyCaptchaResponse, cancelCaptchaWork, captchaOptionsStale, isCooling, mobileCaptcha, options, pauseIfLimited, resetSlider, resetSliderMotion, t]);
 
   useEffect(() => {
     if (load.status === 'offline') setCaptchaState('error');
@@ -352,29 +388,33 @@ export default function LoginPage() {
     };
   }, []);
 
-  useEffect(() => {
-    if (!options?.captcha.enabled) {
-      return undefined;
-    }
+  // New input or a breakpoint change can replace pending work, never a valid receipt.
+  // A locale change only updates the copy, not the challenge or its expiry timer.
+  const prepareCaptcha = useEffectEvent(() => {
+    if (captchaReceipt || captchaState === 'verified' || captchaState === 'expired' || captchaState === 'retry') return;
     const requestedUsername = normalizeLoginUsername(username);
     cancelCaptchaWork(true);
-    if (!isLoginUsernameReady(requestedUsername)) {
-      setCaptchaState('ready');
+    if (!isLoginUsernameReady(requestedUsername) || isCooling()) {
+      setCaptchaState(isCooling() ? 'retry' : 'ready');
       return undefined;
     }
     setCaptchaState('loading');
     captchaUsernameTimerRef.current = window.setTimeout(() => {
       captchaUsernameTimerRef.current = null;
-      void refreshCaptcha(true, requestedUsername);
+      void refreshCaptcha({ requestedUsername });
     }, CAPTCHA_USERNAME_DEBOUNCE_MS);
-    return () => cancelCaptchaWork(true);
-  }, [cancelCaptchaWork, mobileCaptcha, options?.captcha.enabled, refreshCaptcha, username]);
+  });
+
+  useEffect(() => {
+    if (options?.captcha.enabled && !captchaOptionsStale) prepareCaptcha();
+  }, [captchaOptionsStale, mobileCaptcha, options?.captcha.enabled, username]);
 
   useEffect(() => () => cancelCaptchaWork(true), [cancelCaptchaWork]);
 
   useEffect(() => {
     const currentUsername = normalizeLoginUsername(username);
-    if (activeCaptchaProvider === 'cap' || !options?.captcha.enabled || !challenge || !isLoginUsernameReady(currentUsername) || captchaUsernameRef.current !== currentUsername || !loginCAPTCHARequiresPow(options, activeCaptchaMode)) {
+    if (activeCaptchaProvider === 'cap' || !options?.captcha.enabled || !challenge || powPayload || captchaReceipt
+      || !isLoginUsernameReady(currentUsername) || captchaUsernameRef.current !== currentUsername) {
       return undefined;
     }
     const currentChallenge = challenge;
@@ -412,30 +452,61 @@ export default function LoginPage() {
         captchaPowControllerRef.current = null;
       }
     };
-  }, [activeCaptchaMode, activeCaptchaProvider, challenge, options, t, username]);
+  }, [activeCaptchaMode, activeCaptchaProvider, captchaReceipt, challenge, options, powPayload, t, username]);
 
   useEffect(() => {
-    if (!options?.captcha.enabled || captchaState === 'loading' || captchaState === 'checking' || captchaState === 'invalid' || captchaState === 'error' || captchaState === 'disabled') {
+    if (!options?.captcha.enabled || (captchaState !== 'ready' && captchaState !== 'solving' && captchaState !== 'verified')) {
       return;
     }
     if (activeCaptchaProvider === 'cap') {
       if (captchaState !== 'verified') setCaptchaState('ready');
       return;
     }
-    if ((!loginCAPTCHARequiresPow(options, activeCaptchaMode) || powPayload) && (activeCaptchaMode !== 'slider' || sliderDone)) {
+    if ((!loginCAPTCHARequiresPow(activeCaptchaMode, challenge) || powPayload) && (activeCaptchaMode !== 'slider' || sliderDone)) {
+      captchaRetryFailuresRef.current = 0;
       setCaptchaState('verified');
     } else if (captchaState !== 'solving') {
       setCaptchaState('ready');
     }
-  }, [activeCaptchaMode, activeCaptchaProvider, captchaState, options, powPayload, sliderDone]);
+  }, [activeCaptchaMode, activeCaptchaProvider, captchaState, challenge, options, powPayload, sliderDone]);
 
   const background = options?.background;
   const rawBackgroundURL = background?.enabled ? background.url.trim() : '';
   const safeBackgroundURL = useMemo(() => cssURL(rawBackgroundURL), [rawBackgroundURL]);
   const backgroundKind = useMemo(() => resolveBackgroundKind(background?.type, safeBackgroundURL), [background?.type, safeBackgroundURL]);
   const prefersReducedMotion = usePrefersReducedMotion();
+  const scheduleCaptchaRefresh = useCallback(() => {
+    if (isCooling()) return;
+    if (captchaRefreshTimerRef.current != null) window.clearTimeout(captchaRefreshTimerRef.current);
+    const delay = CAPTCHA_RETRY_DELAYS_MS[captchaRetryFailuresRef.current];
+    if (delay === undefined) {
+      cancelCaptchaWork(true);
+      setCaptchaState('retry');
+      return;
+    }
+    captchaRetryFailuresRef.current += 1;
+    setCaptchaState('invalid');
+    setError('');
+    captchaRefreshTimerRef.current = window.setTimeout(() => {
+      captchaRefreshTimerRef.current = null;
+      void refreshCaptcha();
+    }, delay);
+  }, [cancelCaptchaWork, isCooling, refreshCaptcha]);
+
+  const handleVerificationError = useCallback((err: unknown) => {
+    if (pauseIfLimited(err)) return;
+    if (err instanceof APIRequestError && err.code === 'INVALID_CAPTCHA') {
+      scheduleCaptchaRefresh();
+      return;
+    }
+    // A network or provider outage is not an incorrect answer. Retry only on request.
+    cancelCaptchaWork(true);
+    setCaptchaState('error');
+    setError(t('login.captchaUnavailable'));
+  }, [cancelCaptchaWork, pauseIfLimited, scheduleCaptchaRefresh, t]);
+
   const handleCapSolve = useCallback(async (capToken: string) => {
-    if (!capChallenge || activeCaptchaProvider !== 'cap') return;
+    if (isCooling() || !capChallenge || activeCaptchaProvider !== 'cap') return;
     if (capVerifyChallengeRef.current === capChallenge.challenge_id) return;
     const requestUsername = normalizeLoginUsername(usernameRef.current);
     if (!isLoginUsernameReady(requestUsername) || captchaUsernameRef.current !== requestUsername) return;
@@ -459,23 +530,19 @@ export default function LoginPage() {
         || capChallenge.challenge_id !== challengeID
         || requestUsername !== normalizeLoginUsername(usernameRef.current)
         || requestUsername !== captchaUsernameRef.current) return;
-      if (!result.valid || !result.receipt) throw new Error('Cap verification rejected');
-      setCaptchaSuccessHeight(captchaContentRef.current?.getBoundingClientRect().height ?? 0);
-      setCaptchaReceipt(result.receipt);
-      setCaptchaState('verified');
-      setError('');
-      if (captchaCloseTimerRef.current != null) window.clearTimeout(captchaCloseTimerRef.current);
-      captchaCloseTimerRef.current = window.setTimeout(() => setCaptchaModalOpen(false), 1100);
+      if (!result.valid || !result.receipt) {
+        scheduleCaptchaRefresh();
+        return;
+      }
+      rememberReceipt(result);
     } catch (err) {
       if (isRequestAbort(err) || sequence !== captchaVerifySequenceRef.current || controller.signal.aborted) return;
       setCaptchaReceipt(null);
-      setCaptchaState('invalid');
-      setError('');
-      scheduleCaptchaRefresh();
+      handleVerificationError(err);
     } finally {
       if (captchaVerifyControllerRef.current === controller) captchaVerifyControllerRef.current = null;
     }
-  }, [activeCaptchaProvider, capChallenge]);
+  }, [activeCaptchaProvider, capChallenge, handleVerificationError, isCooling, rememberReceipt, scheduleCaptchaRefresh]);
   const handleCapError = useCallback(() => {
     setCaptchaState('error');
     setError(t('login.captchaUnavailable'));
@@ -528,7 +595,7 @@ export default function LoginPage() {
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!options || loading) return;
+    if (!options || loading || isCooling() || captchaOptionsStale) return;
     setError('');
     setInvalidField(null);
     try {
@@ -553,12 +620,19 @@ export default function LoginPage() {
         return;
       }
       if (options.captcha.enabled && (captchaState !== 'verified' || captchaUsernameRef.current !== submittedUsername)) {
-        if (!captchaBusy && (activeCaptchaProvider === 'cap' || activeCaptchaMode === 'slider')) {
+        if (!captchaBusy && (activeCaptchaProvider === 'cap' || activeCaptchaMode === 'slider' || captchaState === 'retry' || captchaState === 'error')) {
           void openCaptchaModal();
         }
         setError(localizedLoginText(t, 'login.captchaRequired', 'Complete browser verification first.'));
         return;
       }
+      if (receiptDeadlineRef.current && Date.now() >= receiptDeadlineRef.current) {
+        expireReceipt();
+        return;
+      }
+      // This deliberate submit consumes the proof. The expiry timer must not
+      // interrupt the result or start another challenge during sign-in.
+      clearReceiptDeadline();
       setPending('password');
       const captcha = await buildLoginCaptchaIfNeeded({
         options,
@@ -580,18 +654,17 @@ export default function LoginPage() {
       completeLogin('password');
     } catch (err) {
       // A late response must not reopen the previous account's verification step.
-      if (usernameRef.current !== username) return;
+      if (usernameRef.current !== username || pauseIfLimited(err)) return;
       if (err instanceof APIRequestError && err.code === 'TWO_FA_REQUIRED') {
         setCaptchaModalOpen(false);
         setRequires2FA(true);
-        await refreshCaptcha(false);
+        await refreshCaptcha({ clearFeedback: false });
         return;
       }
       if (err instanceof APIRequestError && err.code === 'INVALID_CAPTCHA') {
         const message = t('login.captchaInvalid');
         setError(message);
-        await refreshCaptcha(false);
-        if (usernameRef.current === username) setCaptchaModalOpen(true);
+        await refreshCaptcha({ clearFeedback: false, openDialog: true });
         return;
       }
       const message = loginErrorMessage(err, t);
@@ -601,7 +674,7 @@ export default function LoginPage() {
         setError(message);
       }
       if (options?.captcha.enabled) {
-        await refreshCaptcha(false);
+        await refreshCaptcha({ clearFeedback: false });
       }
     } finally {
       setPending(null);
@@ -667,10 +740,11 @@ export default function LoginPage() {
     event.currentTarget.setPointerCapture(event.pointerId);
     setError('');
     setSliderDragging(true);
+    keyboardTraceRef.current = null;
+    setAdjustSlider(false);
     setSliderDone(false);
     setSliderPayload(null);
     setCaptchaReceipt(null);
-    setLastSliderDragMs(null);
     setCaptchaState('ready');
     // The fixed track does not move during a drag. Measure before any animation
     // updates, and keep the non-visual trace out of React's render cycle.
@@ -678,9 +752,9 @@ export default function LoginPage() {
     const renderedTravel = bounds.width - thumb.getBoundingClientRect().width;
     const travel = getSliderLayoutTravel(slider);
     dragRef.current = {
-      pointerId: event.pointerId, originX: event.clientX, startX: sliderX, startedAt: performance.now(),
+      pointerId: event.pointerId, originX: event.clientX, startX: sliderX,
       bounds, scale: renderedTravel > 0 && travel > 0 ? travel / renderedTravel : 1,
-      points: [sliderTrackPoint(event, bounds, sliderX, 'down', 0)],
+      trace: new SliderTrace(sliderX, Math.round(event.clientY - bounds.top)),
     };
   }
 
@@ -691,23 +765,21 @@ export default function LoginPage() {
     }
     const nextX = sliderDragPosition(event.clientX, drag, slider);
     setSliderX(nextX);
-    const elapsed = performance.now() - drag.startedAt;
-    if (drag.points.length >= 90) drag.points.shift();
-    drag.points.push(sliderTrackPoint(event, drag.bounds, nextX, 'move', elapsed));
+    drag.trace.move(nextX, Math.round(event.clientY - drag.bounds.top));
   }
 
   function cancelSliderDrag(event: PointerEvent<HTMLElement>) {
     if (dragRef.current?.pointerId === event.pointerId) resetSliderMotion();
   }
 
-  async function verifySliderPosition(visualX: number, dragMs: number, currentSlider: LoginSliderCAPTCHAChallenge, track: SliderDrag['points'] = []) {
-    if (visualX <= 0) {
-      setCaptchaState('invalid');
-      setError('');
-      scheduleCaptchaRefresh();
+  async function verifySliderPosition(currentSlider: LoginSliderCAPTCHAChallenge, movement: ReturnType<SliderTrace['confirm']>) {
+    if (isCooling() || captchaVerifyControllerRef.current || (challenge && !powPayload)) return;
+    if (!movement) {
+      setAdjustSlider(true);
       return;
     }
-    const serverX = toServerSliderX(visualX, currentSlider);
+    keyboardTraceRef.current = null;
+    setAdjustSlider(false);
     const sequence = ++captchaVerifySequenceRef.current;
     const requestUsername = normalizeLoginUsername(username);
     if (!isLoginUsernameReady(requestUsername) || captchaUsernameRef.current !== requestUsername) {
@@ -716,29 +788,25 @@ export default function LoginPage() {
       return;
     }
     const controller = new AbortController();
-    captchaVerifyControllerRef.current?.abort();
     captchaVerifyControllerRef.current = controller;
     setCaptchaState('checking');
     try {
-      const nextSliderPayload = { token: currentSlider.token, x: serverX, drag_ms: dragMs, track: serializeSliderTrack(track, currentSlider, visualX, dragMs) };
+      const nextSliderPayload = { token: currentSlider.token, ...movement };
       const verifyPayload: LoginCAPTCHAPayload = { mode: 'slider', username: requestUsername, slider: nextSliderPayload };
-      if (loginCAPTCHARequiresPow(options, 'slider') && powPayload) {
+      if (challenge && powPayload) {
         Object.assign(verifyPayload, powPayload, { mode: 'slider' });
       }
       const verification = await verifyLoginCaptcha(verifyPayload, controller.signal);
       if (controller.signal.aborted || sequence !== captchaVerifySequenceRef.current || slider?.token !== currentSlider.token || requestUsername !== normalizeLoginUsername(usernameRef.current) || requestUsername !== captchaUsernameRef.current) {
         return;
       }
-      setCaptchaSuccessHeight(captchaContentRef.current?.getBoundingClientRect().height ?? 0);
-      setSliderPayload(nextSliderPayload);
-      setCaptchaReceipt(verification.receipt);
-      setSliderDone(true);
-      setCaptchaState('verified');
-      setError('');
-      if (captchaCloseTimerRef.current != null) {
-        window.clearTimeout(captchaCloseTimerRef.current);
+      if (!verification.valid || !verification.receipt) {
+        scheduleCaptchaRefresh();
+        return;
       }
-      captchaCloseTimerRef.current = window.setTimeout(() => setCaptchaModalOpen(false), 1100);
+      setSliderPayload(nextSliderPayload);
+      setSliderDone(true);
+      rememberReceipt(verification);
     } catch (err) {
       if (isRequestAbort(err) || sequence !== captchaVerifySequenceRef.current || slider?.token !== currentSlider.token) {
         return;
@@ -746,9 +814,7 @@ export default function LoginPage() {
       setSliderPayload(null);
       setCaptchaReceipt(null);
       setSliderDone(false);
-      setCaptchaState('invalid');
-      setError('');
-      scheduleCaptchaRefresh();
+      handleVerificationError(err);
     } finally {
       if (captchaVerifyControllerRef.current === controller) {
         captchaVerifyControllerRef.current = null;
@@ -764,93 +830,77 @@ export default function LoginPage() {
     if (event.currentTarget.hasPointerCapture(event.pointerId)) {
       event.currentTarget.releasePointerCapture(event.pointerId);
     }
-    const currentSlider = slider;
-    const finalVisualX = sliderDragPosition(event.clientX, drag, currentSlider);
-    const elapsed = Math.max(0, Math.round(performance.now() - drag.startedAt));
-    setLastSliderDragMs(elapsed);
-    drag.points.push(sliderTrackPoint(event, drag.bounds, finalVisualX, 'up', elapsed));
+    const x = sliderDragPosition(event.clientX, drag, slider);
+    const movement = drag.trace.confirm(x, slider.min_drag_ms, Math.round(event.clientY - drag.bounds.top));
     dragRef.current = null;
     setSliderDragging(false);
     setSliderX(0);
-    setSliderDone(false);
-    setSliderPayload(null);
-    setCaptchaReceipt(null);
-    await verifySliderPosition(finalVisualX, elapsed, currentSlider, drag.points);
+    await verifySliderPosition(slider, movement);
   }
 
   function handleSliderKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
-    if (!slider || !sliderInteractive || dragRef.current) {
-      return;
-    }
-    const trackWidth = getSliderLayoutTravel(slider);
-    const coarseStep = Math.max(10, Math.round(trackWidth / 10));
+    if (!slider || !sliderInteractive || dragRef.current) return;
+    const width = getSliderLayoutTravel(slider);
+    const step = Math.max(10, Math.round(width / 10));
+    let x: number;
     switch (event.key) {
       case 'ArrowLeft':
-      case 'ArrowDown':
-        event.preventDefault();
-        setSliderX((x) => Math.max(0, x - 1));
-        break;
+      case 'ArrowDown': x = sliderX - 1; break;
       case 'ArrowRight':
-      case 'ArrowUp':
-        event.preventDefault();
-        setSliderX((x) => Math.min(trackWidth, x + 1));
-        break;
-      case 'Home':
-        event.preventDefault();
-        setSliderX(0);
-        break;
-      case 'End':
-        event.preventDefault();
-        setSliderX(trackWidth);
-        break;
-      case 'PageUp':
-        event.preventDefault();
-        setSliderX((x) => Math.min(trackWidth, x + coarseStep));
-        break;
-      case 'PageDown':
-        event.preventDefault();
-        setSliderX((x) => Math.max(0, x - coarseStep));
-        break;
+      case 'ArrowUp': x = sliderX + 1; break;
+      case 'PageUp': x = sliderX + step; break;
+      case 'PageDown': x = sliderX - step; break;
+      case 'Home': x = 0; break;
+      case 'End': x = width; break;
       case 'Enter':
       case ' ':
         event.preventDefault();
-        void verifySliderPosition(sliderX, slider.min_drag_ms, slider);
-        break;
+        if (!event.repeat) {
+          const movement = keyboardTraceRef.current?.confirm(sliderX, slider.min_drag_ms);
+          void verifySliderPosition(slider, movement ?? null);
+        }
+        return;
+      default: return;
     }
-  }
-
-  function scheduleCaptchaRefresh() {
-    if (captchaRefreshTimerRef.current != null) {
-      window.clearTimeout(captchaRefreshTimerRef.current);
-      captchaRefreshTimerRef.current = null;
+    event.preventDefault();
+    x = clamp(x, 0, width);
+    if (x === sliderX) return;
+    // One sample per real adjustment. Home and End reposition rather than drag.
+    if (!keyboardTraceRef.current || event.key === 'Home' || event.key === 'End') {
+      keyboardTraceRef.current = new SliderTrace(x);
+    } else {
+      keyboardTraceRef.current.move(x);
     }
-    if (captchaRetryFailuresRef.current >= CAPTCHA_RETRY_MAX_FAILURES) {
-      setCaptchaState('error');
-      setError(localizedLoginText(t, 'login.captchaUnavailable', 'Verification is unavailable. Please try again.'));
-      return;
-    }
-    const delay = Math.min(CAPTCHA_RETRY_DELAY_MS * (1 << captchaRetryFailuresRef.current), CAPTCHA_RETRY_MAX_DELAY_MS);
-    captchaRetryFailuresRef.current += 1;
-    captchaRefreshTimerRef.current = window.setTimeout(() => {
-      captchaRefreshTimerRef.current = null;
-      void refreshCaptcha();
-    }, delay);
+    setAdjustSlider(false);
+    setSliderX(x);
   }
 
   const closeCaptchaModal = useCallback(() => {
-    cancelCaptchaWork(true);
     setCaptchaModalOpen(false);
-    setCaptchaState(options?.captcha.enabled ? 'ready' : 'disabled');
-  }, [cancelCaptchaWork, options?.captcha.enabled]);
+    if (captchaState === 'verified' && captchaReceipt) {
+      if (captchaCloseTimerRef.current != null) window.clearTimeout(captchaCloseTimerRef.current);
+      captchaCloseTimerRef.current = null;
+      return;
+    }
+    cancelCaptchaWork(true);
+    setCaptchaState(isCooling() ? 'retry' : options?.captcha.enabled ? 'ready' : 'disabled');
+  }, [cancelCaptchaWork, captchaReceipt, captchaState, isCooling, options?.captcha.enabled]);
 
   if (sessionRedirect) {
     return <Navigate to={from} replace />;
   }
 
-  async function openCaptchaModal() {
-    if (captchaState === 'verified') {
-      return;
-    }
+  const hasChallenge = activeCaptchaProvider === 'cap' ? capChallenge : activeCaptchaMode === 'slider' && slider;
+  const requiresDialog = Boolean(hasChallenge) || options?.captcha.provider === 'cap' || (!mobileCaptcha && options?.captcha.mode !== 'pow');
+
+  function restartCaptcha() {
+    if (isCooling() || captchaIssueControllerRef.current || captchaVerifyControllerRef.current) return;
+    captchaRetryFailuresRef.current = 0;
+    void refreshCaptcha({ openDialog: true });
+  }
+
+  function openCaptchaModal() {
+    if (isCooling() || captchaState === 'verified') return;
     if (!options?.captcha.enabled) {
       return;
     }
@@ -858,11 +908,8 @@ export default function LoginPage() {
     if (!isLoginUsernameReady(requestedUsername)) {
       return;
     }
-    setCaptchaModalOpen(true);
-    const hasChallenge = activeCaptchaProvider === 'cap' ? capChallenge : activeCaptchaMode === 'slider' && slider;
-    if (captchaState === 'error' || !hasChallenge) {
-      await refreshCaptcha(true, requestedUsername);
-    }
+    setCaptchaModalOpen(requiresDialog);
+    if (captchaState === 'error' || !hasChallenge) restartCaptcha();
   }
 
   const sliderMode = activeCaptchaMode === 'slider';
@@ -872,19 +919,20 @@ export default function LoginPage() {
     ? t('login.sliderChecking')
     : captchaState === 'invalid'
       ? t('login.sliderInvalid')
-      : sliderDone
-        ? t('login.sliderReleasedWithTime', { seconds: formatSeconds(lastSliderDragMs) })
-        : t('login.sliderHint');
-  const sliderInteractive = captchaState === 'ready' && !loading;
+      : captchaState === 'solving' ? t('login.captchaState.checking') : t('login.sliderHint');
+  const sliderInteractive = captchaState === 'ready' && (!challenge || Boolean(powPayload)) && !loading && !cooling;
   const captchaBusy = captchaState === 'loading' || captchaState === 'solving' || captchaState === 'checking';
-  const captchaGateDisabled = loading || captchaBusy || captchaState === 'verified';
-  const showChallenge = captchaState !== 'error';
+  const captchaGateDisabled = loading || cooling || captchaBusy || captchaState === 'verified';
+  const showChallenge = !cooling && captchaState !== 'error' && captchaState !== 'retry';
+  const captchaLabel = t(`login.captchaState.${cooling ? 'cooldown' : captchaState}`);
 
   function captchaDescription() {
+    if (cooling || captchaState === 'retry' || captchaState === 'checking' || captchaState === 'solving') return captchaLabel;
     if (captchaState === 'verified') return t('login.captchaWidgetVerified');
     if (captchaState === 'error') return t('login.captchaUnavailable');
     if (captchaState === 'loading') return t('login.captchaState.loading');
     if (activeCaptchaProvider === 'cap') return t('login.capVerifyAriaLabel');
+    if (sliderMode && adjustSlider) return t('login.sliderAdjust');
     return sliderMode ? t('login.captchaWidgetHint') : t('login.powHint');
   }
 
@@ -894,15 +942,15 @@ export default function LoginPage() {
       <div>
         <button
           type="button"
-          onClick={() => void refreshCaptcha()}
+          onClick={restartCaptcha}
           aria-label={t('login.captchaRefresh')}
           autoFocus={captchaState === 'error'}
           aria-busy={captchaState === 'loading'}
-          disabled={captchaState === 'checking' || captchaState === 'loading'}
+          disabled={cooling || captchaState === 'checking' || captchaState === 'loading'}
         >
           <RefreshCcw size={15} />
         </button>
-        <button type="button" onClick={closeCaptchaModal} aria-label={t('login.captchaModalClose')}>
+        <button type="button" onClick={closeCaptchaModal} autoFocus={cooling} aria-label={t('login.captchaModalClose')}>
           <X size={16} />
         </button>
       </div>
@@ -943,15 +991,16 @@ export default function LoginPage() {
           </LoginStep>
         )}
         {load.status === 'offline' && <LoginOptionsNotice failure={load} onRetry={retry} />}
-        {options?.captcha.enabled && isLoginUsernameReady(username) && (
+        {captchaOptionsStale && <p className="form-error" role="alert">{t('login.captchaOptionsChanged')}</p>}
+        {options?.captcha.enabled && !captchaOptionsStale && isLoginUsernameReady(username) && (
           <LoginStep>
             <button
               type="button"
               className={`auth-captcha-gate auth-captcha-state-${captchaState}`}
               ref={captchaGateRef}
               onClick={openCaptchaModal}
-              aria-haspopup="dialog"
-              aria-expanded={captchaModalOpen}
+              aria-haspopup={requiresDialog ? 'dialog' : undefined}
+              aria-expanded={requiresDialog ? captchaModalOpen : undefined}
               aria-busy={captchaBusy}
               disabled={captchaGateDisabled}
             >
@@ -959,7 +1008,7 @@ export default function LoginPage() {
                 <span className="auth-captcha-gate-icon" aria-hidden="true">
                   <ShieldCheck size={16} />
                 </span>
-                <span className="auth-captcha-gate-label" aria-live="polite">{t(`login.captchaState.${captchaState}`)}</span>
+                <span className="auth-captcha-gate-label" aria-live={captchaModalOpen ? 'off' : 'polite'}>{captchaLabel}</span>
               </span>
             </button>
           </LoginStep>
@@ -972,7 +1021,7 @@ export default function LoginPage() {
             ref={submitRef}
             aria-busy={pending === 'password'}
             loading={pending === 'password'}
-            disabled={!options || loading}
+            disabled={!options || loading || cooling || captchaOptionsStale}
             data-success={success === 'password'}
           >
             {success === 'password' ? (
@@ -1015,14 +1064,15 @@ export default function LoginPage() {
         }}
       >
         <DialogContent
-          className="auth-captcha-modal w-[min(94vw,368px)] max-w-[min(94vw,368px)] gap-0 overflow-hidden border p-0 sm:rounded-xl"
+          className="auth-captcha-modal w-[min(94vw,368px)] max-w-[min(94vw,368px)] gap-0 overflow-hidden rounded-2xl border p-0"
           showCloseButton={false}
           onCloseAutoFocus={(event) => {
             // This dialog can also open on submit. Respect focus moved by an outside click.
             if (document.activeElement !== document.body) return;
             event.preventDefault();
             const gate = captchaGateRef.current;
-            (gate?.disabled ? submitRef.current : gate)?.focus();
+            if (gate?.disabled && submitRef.current?.disabled) document.getElementById('login-password')?.focus();
+            else (gate?.disabled ? submitRef.current : gate)?.focus();
           }}
         >
           <div className={`auth-captcha-widget auth-captcha-state-${captchaState}`}>
@@ -1031,9 +1081,12 @@ export default function LoginPage() {
                 <DialogTitle className="text-base font-semibold leading-none tracking-tight">
                   {t('login.captchaWidgetTitle')}
                 </DialogTitle>
-                <DialogDescription className="text-sm text-muted-foreground" aria-live="polite">
+                <DialogDescription className="text-sm text-muted-foreground" aria-live="polite" aria-atomic="true">
                   {captchaDescription()}
                 </DialogDescription>
+                {showChallenge && slider && captchaState !== 'verified' && (
+                  <span className="auth-slider-key-hint" id={sliderKeyboardHintId}>{t('login.sliderKeyboardHint')}</span>
+                )}
               </div>
             </div>
             {captchaState === 'verified' ? (
@@ -1043,7 +1096,7 @@ export default function LoginPage() {
               >
                 <div className="auth-slider-success" role="status">
                   <ShieldCheck size={18} />
-                  <span>{activeCaptchaProvider === 'cap' ? t('login.captchaWidgetVerified') : t('login.sliderReleasedWithTime', { seconds: formatSeconds(lastSliderDragMs) })}</span>
+                  <span>{activeCaptchaProvider === 'cap' ? t('login.captchaWidgetVerified') : t('login.captchaState.verified')}</span>
                 </div>
               </div>
             ) : showChallenge && activeCaptchaProvider === 'cap' && capChallenge ? (
@@ -1077,7 +1130,7 @@ export default function LoginPage() {
                     />
                   )}
                   {(captchaState === 'invalid' || captchaState === 'checking') && (
-                    <div className="auth-slider-stage-tip" role={captchaState === 'checking' ? 'status' : undefined}>
+                    <div className="auth-slider-stage-tip" aria-hidden="true">
                       {captchaState === 'invalid'
                         ? t('login.sliderInvalidRefreshing')
                         : t('login.sliderChecking')}
@@ -1109,8 +1162,9 @@ export default function LoginPage() {
                       role="slider"
                       aria-valuemin={0}
                       aria-valuemax={getSliderLayoutTravel(slider)}
-                      aria-valuenow={toServerSliderX(sliderX, slider)}
+                      aria-valuenow={sliderX}
                       aria-label={t('login.sliderLabel')}
+                      aria-describedby={sliderKeyboardHintId}
                       aria-disabled={!sliderInteractive}
                       onKeyDown={handleSliderKeyDown}
                     >
@@ -1162,7 +1216,7 @@ async function buildLoginCaptchaIfNeeded({
     return { provider: 'cap', mode: 'cap', receipt: captchaReceipt };
   }
   const sliderMode = activeCaptchaMode === 'slider';
-  const needsPow = loginCAPTCHARequiresPow(options, activeCaptchaMode);
+  const needsPow = loginCAPTCHARequiresPow(activeCaptchaMode, challenge);
   const payload: LoginCAPTCHAPayload = { mode: activeCaptchaMode };
   if (needsPow) {
     if (!challenge) {
@@ -1279,12 +1333,9 @@ function resolveCAPTCHAMode(options: LoginOptions | null, responseMode?: string)
   return String(responseMode || options?.captcha.mode || 'slider').toLowerCase() === 'pow' ? 'pow' : 'slider';
 }
 
-function loginCAPTCHARequiresPow(options: LoginOptions | null, mode?: LoginCAPTCHAMode, response?: LoginCAPTCHAResponse) {
-  const resolvedMode = mode ?? resolveCAPTCHAMode(options, response?.mode);
-  if (resolvedMode !== 'slider') {
-    return true;
-  }
-  return Boolean(options?.captcha.slider?.pow_enabled || response?.challenge);
+function loginCAPTCHARequiresPow(mode: LoginCAPTCHAMode, challenge: LoginCAPTCHAChallenge | null) {
+  // The issued challenge, not the original configuration snapshot, selects combined mode.
+  return mode === 'pow' || Boolean(challenge);
 }
 
 function useMobileCaptchaMode() {
@@ -1323,12 +1374,9 @@ function clamp(value: number, min: number, max: number) {
   return Math.max(min, Math.min(max, value));
 }
 
-function formatSeconds(milliseconds: number | null) {
-  return ((milliseconds ?? 0) / 1000).toFixed(2);
-}
-
 function getSliderLayoutTravel(slider: LoginSliderCAPTCHAChallenge) {
-  return slider.track_width || Math.max(0, slider.width - slider.piece_size);
+  const travel = Math.max(0, slider.width - slider.piece_size);
+  return clamp(slider.track_width || travel, 0, travel);
 }
 
 function sliderDragPosition(clientX: number, drag: SliderDrag, slider: LoginSliderCAPTCHAChallenge) {
@@ -1339,58 +1387,6 @@ function sliderDragPosition(clientX: number, drag: SliderDrag, slider: LoginSlid
 function sliderProgress(value: number, slider: LoginSliderCAPTCHAChallenge) {
   const travel = getSliderLayoutTravel(slider);
   return travel > 0 ? clamp(value / travel, 0, 1) : 0;
-}
-
-function toServerSliderX(visualX: number, slider: LoginSliderCAPTCHAChallenge) {
-  const serverTravel = getSliderLayoutTravel(slider);
-  if (serverTravel <= 0) {
-    return Math.round(clamp(visualX, 0, serverTravel));
-  }
-  return Math.round(clamp(visualX, 0, serverTravel));
-}
-
-function sliderTrackPoint(
-  event: PointerEvent<HTMLElement>,
-  rect: DOMRect,
-  sliderX: number,
-  type: 'down' | 'move' | 'up',
-  elapsedMs: number,
-) {
-  return {
-    x: Math.round(sliderX),
-    y: Math.round(Number.isFinite(rect.height) && rect.height > 0 ? event.clientY - rect.top : 0),
-    t: Math.max(0, Math.round(elapsedMs)),
-    type,
-  };
-}
-
-function serializeSliderTrack(
-  points: SliderDrag['points'],
-  slider: LoginSliderCAPTCHAChallenge,
-  finalVisualX: number,
-  dragMs: number,
-) {
-  const normalized = points.slice(-96).map((point) => ({
-    ...point,
-    x: toServerSliderX(point.x, slider),
-    y: Math.round(point.y),
-    t: Math.max(0, Math.round(point.t)),
-  }));
-  if (normalized.length === 0) {
-    normalized.push({ x: 0, y: 0, t: 0, type: 'down' });
-  }
-  const first = normalized[0];
-  if (first.type !== 'down') {
-    normalized.unshift({ x: 0, y: first.y || 0, t: 0, type: 'down' });
-  }
-  const last = normalized[normalized.length - 1];
-  const finalX = toServerSliderX(finalVisualX, slider);
-  if (last.type !== 'up') {
-    normalized.push({ x: finalX, y: last.y || 0, t: Math.max(0, Math.round(dragMs)), type: 'up' });
-  } else {
-    normalized[normalized.length - 1] = { ...last, x: finalX, t: Math.max(0, Math.round(dragMs)), type: 'up' };
-  }
-  return JSON.stringify(normalized);
 }
 
 function loginErrorMessage(error: unknown, t: TFunction) {

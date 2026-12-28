@@ -45,6 +45,12 @@ func (p *Policy) serveCapChallenge(w http.ResponseWriter, r *http.Request, clien
 		http.Error(w, "bot challenge unavailable", http.StatusServiceUnavailable)
 		return
 	}
+	delivered := false
+	defer func() {
+		if !delivered {
+			p.challengeStore.Remove(captchaChallengeJTI("cap", challengeID))
+		}
+	}()
 	nonce, err := randomToken(18)
 	if err != nil {
 		http.Error(w, "bot challenge unavailable", http.StatusInternalServerError)
@@ -64,12 +70,19 @@ func (p *Policy) serveCapChallenge(w http.ResponseWriter, r *http.Request, clien
 		CapMethod:      method,
 		Failed:         failed,
 	}
-	p.recordChallengeMetric(ChallengeMetricIssued, site, "cap", clientIP)
+	if r.Context().Err() != nil {
+		http.Error(w, "bot challenge unavailable", http.StatusServiceUnavailable)
+		return
+	}
 	setCapChallengeDocumentSecurityHeaders(w, nonce, p.capWidgetURL, p.capAPIEndpoint, p.capWASMURL, p.capHashWXURL)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusForbidden)
-	_ = challengeTemplate.Execute(w, data)
+	if err := challengeTemplate.Execute(w, data); err != nil || r.Context().Err() != nil {
+		return
+	}
+	delivered = true
+	p.recordChallengeMetric(ChallengeMetricIssued, site, "cap", clientIP)
 }
 
 func (p *Policy) newCapChallengeForSite(r *http.Request, clientIP, site, method string) (string, string, error) {

@@ -6,6 +6,27 @@ import (
 	"testing"
 )
 
+func TestBilinearPremultipliedSubimage(t *testing.T) {
+	rect := image.Rect(4, 5, 6, 7)
+	a := image.NewRGBA(image.Rect(0, 0, 10, 10)).SubImage(rect).(*image.RGBA)
+	b := image.NewNRGBA(rect)
+	for i, c := range []color.NRGBA{
+		{R: 255, A: 255}, {G: 255, A: 128}, {B: 255, A: 64}, {R: 255, G: 255, A: 0},
+	} {
+		x, y := rect.Min.X+i%2, rect.Min.Y+i/2
+		a.Set(x, y, c)
+		b.SetNRGBA(x, y, c)
+	}
+	for _, src := range []image.Image{a, b} {
+		if got := bilinearRGBA(src, 4.5, 5.5); got != (color.RGBA{R: 64, G: 32, B: 16, A: 112}) {
+			t.Fatalf("unexpected center sample for %T: %+v", src, got)
+		}
+		if got := bilinearRGBA(src, 3.9, 5); got != (color.RGBA{}) {
+			t.Fatal("read outside subimage")
+		}
+	}
+}
+
 func TestRotateScaleTransparentEdgesKeepSourceHue(t *testing.T) {
 	src := image.NewRGBA(image.Rect(0, 0, 24, 24))
 	fill := color.RGBA{R: 225, G: 38, B: 62, A: 255}

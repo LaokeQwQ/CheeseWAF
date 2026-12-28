@@ -223,14 +223,14 @@ func Default() Config {
 				CAPTCHAChallengeTTL:    2 * time.Minute,
 				CAPTCHAFailureWindow:   10 * time.Minute,
 				CAPTCHABlockDuration:   15 * time.Minute,
-				CAPTCHAEscalationTypes: []string{"pow", "shape_slider", "text_click"},
+				CAPTCHAEscalationTypes: []string{"shape_slider", "rotate", "text_click"},
 				// Prefer strict IP+UA binding by default so clearance cookies cannot
 				// be shared across a /24 (campus/VPC NAT). Operators may still set
 				// captcha_binding_mode: ip_prefix_ua when needed.
 				CAPTCHABindingMode:         "strict_ip_ua",
 				CAPTCHAPolicyVersion:       "1",
 				CAPTCHAMaxAttempts:         5,
-				ImageCAPTCHALength:         6,
+				ImageCAPTCHALength:         4,
 				ImageCAPTCHAWidth:          220,
 				ImageCAPTCHAHeight:         86,
 				ImageCAPTCHAAudioLimit:     6,
