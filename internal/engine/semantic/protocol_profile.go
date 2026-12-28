@@ -3,6 +3,7 @@ package semantic
 import (
 	"bytes"
 	"encoding/binary"
+	"encoding/json"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -171,57 +172,113 @@ func protocolBodyInputsForProfile(r *http.Request, body []byte, profile semantic
 	case "grpc":
 		return grpcInputs(body)
 	case "graphql":
-		return []InputPoint{{Source: "body.graphql", Name: "document", Raw: clipRawBytes(body), Layers: rawLayersOnly}}, status
+		// A GraphQL path can carry either a document or a JSON request. Keep
+		// variable names and their JSON source, not just the opaque document.
+		inputs := []InputPoint{{Source: "body.graphql", Name: "document", Raw: clipRawBytes(body), Layers: rawLayersOnly}}
+		if json.Valid(body) {
+			inputs, status = appendJSONBodyInputs(body, inputs)
+		}
+		// If JSON fields cover the document, the walker accounts for any
+		// individual clips. Otherwise the raw view is the only coverage.
+		if len(inputs) == 1 && len(body) > maxInputRawBytes {
+			status.mark(jsonRawClippedReason)
+		}
+		return inputs, status
 	case "soap":
 		return soapInputs(body)
 	}
 	return nil, status
 }
 
+const (
+	maxSOAPDepth     = 64
+	maxSOAPNodes     = 4096
+	maxSOAPNameBytes = 1024
+)
+
 func soapInputs(body []byte) ([]InputPoint, traversalStatus) {
 	var status traversalStatus
 	inputs := make([]InputPoint, 0, 8)
 	inputs = append(inputs, InputPoint{Source: "body.soap.raw", Name: "envelope", Raw: clipRawBytes(body), Layers: rawLayersOnly})
+	emit := func(name, text string) bool {
+		// Reaching the cap is not loss until another value is encountered.
+		if len(inputs) >= maxCandidates {
+			status.mark(bodyInputLimitReason)
+			return false
+		}
+		if len(text) > maxInputRawBytes {
+			status.mark(jsonRawClippedReason)
+		}
+		inputs = append(inputs, InputPoint{Source: "body.soap", Name: name, Raw: clipRaw(text), Layers: rawLayersOnly})
+		return true
+	}
+
 	decoder := xml.NewDecoder(bytes.NewReader(body))
-	path := make([]string, 0, 8)
-	for len(inputs) < maxCandidates {
+	// Maintain a single bounded path. Only emitted fields copy its bytes.
+	var path []byte
+	var offsets []int
+	nodes := 0
+	for {
 		token, err := decoder.Token()
-		if err == io.EOF {
+		if err != nil {
+			// Opaque XML fragments rely on the raw fallback. A large envelope
+			// alone need not be incomplete if its fields were covered in full.
+			if len(body) > maxInputRawBytes && (err != io.EOF || len(inputs) == 1) {
+				status.mark(jsonRawClippedReason)
+			}
 			return inputs, status
 		}
-		if err != nil {
-			// The raw envelope candidate remains complete even when XML tokenization
-			// cannot proceed. XML is application-defined and may legally contain
-			// fragments that are useful to detectors but not to this normalizer.
+		// Closing tags do not represent additional nodes. Count all other
+		// tokens (including comments and whitespace) and attribute nodes.
+		if _, closing := token.(xml.EndElement); !closing {
+			nodes++
+		}
+		if start, ok := token.(xml.StartElement); ok {
+			nodes += len(start.Attr)
+		}
+		if nodes > maxSOAPNodes {
+			status.mark("soap_node_limit")
 			return inputs, status
 		}
 		switch value := token.(type) {
 		case xml.StartElement:
-			path = append(path, value.Name.Local)
+			if len(offsets) >= maxSOAPDepth {
+				status.mark("soap_depth_limit")
+				return inputs, status
+			}
+			offsets = append(offsets, len(path))
+			if len(path) != 0 {
+				path = append(path, '.')
+			}
+			if len(path)+len(value.Name.Local) > maxSOAPNameBytes {
+				status.mark("soap_name_limit")
+				return inputs, status
+			}
+			path = append(path, value.Name.Local...)
 			for _, attr := range value.Attr {
 				if strings.TrimSpace(attr.Value) == "" {
 					continue
 				}
-				name := strings.Join(append(append([]string(nil), path...), "@"+attr.Name.Local), ".")
-				inputs = append(inputs, InputPoint{Source: "body.soap", Name: name, Raw: clipRaw(attr.Value), Layers: rawLayersOnly})
-				if len(inputs) >= maxCandidates {
-					status.mark(bodyInputLimitReason)
+				if len(path)+2+len(attr.Name.Local) > maxSOAPNameBytes {
+					status.mark("soap_name_limit")
+					return inputs, status
+				}
+				if !emit(string(path)+".@"+attr.Name.Local, attr.Value) {
 					return inputs, status
 				}
 			}
 		case xml.CharData:
 			text := strings.TrimSpace(string(value))
-			if text != "" && len(path) > 0 {
-				inputs = append(inputs, InputPoint{Source: "body.soap", Name: strings.Join(path, "."), Raw: clipRaw(text), Layers: rawLayersOnly})
+			if text != "" && len(path) > 0 && !emit(string(path), text) {
+				return inputs, status
 			}
 		case xml.EndElement:
-			if len(path) > 0 {
-				path = path[:len(path)-1]
+			if n := len(offsets); n > 0 {
+				path = path[:offsets[n-1]]
+				offsets = offsets[:n-1]
 			}
 		}
 	}
-	status.mark(bodyInputLimitReason)
-	return inputs, status
 }
 
 // A single protobuf message can contain many more fields than the final
@@ -234,6 +291,8 @@ type grpcFieldBuffer struct {
 	priority, distinct []rankedInput
 	scores             map[grpcFieldKey]int
 	displaced          int
+	needsRaw           bool
+	overflow           bool
 }
 
 type grpcFieldKey struct{ name, raw string }
@@ -243,6 +302,7 @@ func (b *grpcFieldBuffer) add(input InputPoint) {
 		b.head = append(b.head, input)
 		return
 	}
+	b.overflow = true
 	if len(b.tail) < maxCandidates {
 		b.tail = append(b.tail, input)
 		return
@@ -291,6 +351,7 @@ func (b *grpcFieldBuffer) points() []InputPoint {
 func grpcInputs(body []byte) ([]InputPoint, traversalStatus) {
 	var status, parseStatus traversalStatus
 	var inputs grpcFieldBuffer
+	rawClipped := len(body) > maxInputRawBytes
 	inputs.add(InputPoint{Source: "body.grpc.raw", Name: "message", Raw: clipRawBytes(body), Layers: rawLayersOnly})
 	// Protobuf schemas are application-specific. A frame that cannot be walked
 	// remains opaque, not an incomplete HTTP body read. Validate the entire
@@ -299,16 +360,23 @@ func grpcInputs(body []byte) ([]InputPoint, traversalStatus) {
 	if !validGRPCFrames(body) {
 		protobufStringInputs(body, "frame_0", 0, &inputs, &parseStatus)
 	} else {
-		for i := 0; len(body) > 0 && len(inputs.head) < maxCandidates; i++ {
+		for i := 0; len(body) > 0 && !inputs.overflow; i++ {
 			n := int(binary.BigEndian.Uint32(body[1:5])) // bounded by validGRPCFrames
 			if n != 0 {
-				protobufStringInputs(body[5:5+n], fmt.Sprintf("frame_%d", i), 0, &inputs, &parseStatus)
+				var prefix string
+				if len(inputs.head) < maxCandidates {
+					prefix = fmt.Sprintf("frame_%d", i)
+				}
+				protobufStringInputs(body[5:5+n], prefix, 0, &inputs, &parseStatus)
 			}
 			body = body[5+n:]
 		}
 	}
-	if len(inputs.head) >= maxCandidates {
+	if inputs.overflow {
 		status.mark(bodyInputLimitReason)
+	}
+	if rawClipped && (len(inputs.head) == 1 || inputs.needsRaw || parseStatus.omitted) {
+		status.mark(jsonRawClippedReason)
 	}
 	return inputs.points(), status
 }
@@ -331,9 +399,13 @@ func validGRPCFrames(body []byte) bool {
 }
 
 func protobufStringInputs(raw []byte, prefix string, depth int, inputs *grpcFieldBuffer, status *traversalStatus) {
-	if depth > 2 || len(inputs.head) >= maxCandidates {
+	if depth > 2 {
 		return
 	}
+	// A frame that starts at capacity may contain only scalars or blanks.
+	// Check for an actual extra string, but do not buffer another frame.
+	// Within the last admitted frame keep sampling the tail as before.
+	atCapacity := len(inputs.head) >= maxCandidates
 	var lastField uint64
 	var name, text string
 	for offset := 0; offset < len(raw); {
@@ -365,21 +437,37 @@ func protobufStringInputs(raw []byte, prefix string, depth int, inputs *grpcFiel
 			offset += n
 			value := raw[offset : offset+int(length)] // #nosec G115 -- bounded above
 			offset += int(length)                     // #nosec G115 -- bounded above
-			if !utf8.Valid(value) || printableRatio(string(value)) < 0.7 {
+			if len(value) == 0 {
 				continue
+			}
+			if !utf8.Valid(value) || printableRatio(string(value)) < 0.7 {
+				if depth == 0 {
+					inputs.needsRaw = true
+				}
+				continue
+			}
+			if len(bytes.TrimSpace(value)) == 0 {
+				continue
+			}
+			if atCapacity {
+				inputs.overflow = true
+				return
 			}
 			if field != lastField {
 				lastField = field
 				name = prefix + "." + strconv.FormatUint(field, 10)
 			}
-			if len(bytes.TrimSpace(value)) > 0 {
-				if string(value) != text {
-					text = clipRawBytes(value)
-				}
-				inputs.add(InputPoint{Source: "body.grpc", Name: name, Raw: text, Layers: rawLayersOnly})
+			if len(value) > maxInputRawBytes {
+				inputs.needsRaw = true
 			}
+			if string(value) != text {
+				text = clipRawBytes(value)
+			}
+			inputs.add(InputPoint{Source: "body.grpc", Name: name, Raw: text, Layers: rawLayersOnly})
 			if len(inputs.head) < maxCandidates && depth < 2 && looksLikeProtoMessage(value) {
-				protobufStringInputs(value, name, depth+1, inputs, status)
+				// Nested interpretation is speculative: a plain string need not
+				// itself parse as protobuf to be fully covered.
+				protobufStringInputs(value, name, depth+1, inputs, nil)
 			}
 		case 5:
 			offset += 4
