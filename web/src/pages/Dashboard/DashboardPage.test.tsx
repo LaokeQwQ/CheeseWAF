@@ -287,13 +287,14 @@ describe('DashboardPage', () => {
         log({ action: 'block', category: 'api-security' }),
         log({ action: 'block', category: 'api_security' }),
         log({ action: 'block', category: 'apisec' }),
+        log({ action: 'error', category: 'origin_capacity' }),
         log({ action: 'error', category: 'proxy_error' }),
         log({ action: 'error', category: 'ui_error' }),
         log({ action: 'error', category: 'adapter_telemetry' }),
         log({ action: 'challenge', category: 'detection_budget' }),
         log({ action: 'pass', category: 'normal' }),
       ],
-      total: 8,
+      total: 9,
     }));
     renderPage();
     await waitFor(() => expect(document.querySelectorAll('.overview-ranks li')).toHaveLength(1));

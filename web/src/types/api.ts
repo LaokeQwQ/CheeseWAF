@@ -176,6 +176,7 @@ export type SiteOriginConfig = {
   proxy_timeout: number | string;
   max_body_bytes: number;
   max_header_size: number;
+  max_origin_inflight?: number;
 };
 
 export type SiteHealthCheckConfig = {
@@ -188,6 +189,7 @@ export type SiteHealthCheckConfig = {
 };
 
 export type SiteProtectionConfig = {
+  attack_guard?: '' | 'inherit' | 'monitor' | 'off';
   semantic_sql: boolean;
   semantic_xss: boolean;
   semantic_rce: boolean;
