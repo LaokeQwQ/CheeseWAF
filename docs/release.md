@@ -48,8 +48,9 @@ sudo cp -a /var/lib/cheesewaf/cheesewaf.db /var/backups/cheesewaf/cheesewaf-$(da
 
 同步更新后端和管理端的 `web/dist`，再检查登录与访客验证。使用自定义客户端时请注意：
 
-- 管理端登录按接口返回的 `mode` 展示验证方式。验证成功后，`expires_in_ms` 表示凭据的剩余有效毫秒数；收到 `429` 或 `503` 且包含 `Retry-After` 时，等待对应秒数后再试。
+- 管理端登录按接口返回的 `mode` 展示验证方式。验证成功后，`expires_in_ms` 表示凭据的剩余有效毫秒数；收到 `429` 或 `503` 且包含 `Retry-After` 时，等待对应秒数后再试。同一浏览器的多个标签页可以分别保留一次性登录回执，仍受原有配额限制。
 - 访客端 Bot 验证码仍默认关闭。启用后，如果升级列表包含不同类型的交互，高风险访问可能需要连续完成两次验证。第一步返回 `202` 和 `data.next` 时表示还需继续验证，不代表已放行。内置页面会自动切换。
+- 访客验证接口返回 `503` 且 `data.retryable` 为 `true` 时，可按 `Retry-After` 等待后手动重试同一份验证答案。重试不会延长有效期。其他失败请按提示重新获取验证题，不要自动重放原始业务请求。
 - 未设置 `protection.bot.image_captcha_length` 时，图形码默认长度由 6 位改为 4 位。`captcha_escalation_types` 的新默认值是 `[shape_slider, rotate, text_click]`。已明确配置的有效长度与非空升级列表会保留。
 
 从 0.4.7 开始，Linux 服务器归档内附 `experimental/cheesewaf-edr-sidecar`，安装脚本和 systemd 服务都不会自动启动它。可在解压目录执行 `./experimental/cheesewaf-edr-sidecar --describe`，核对插件标识 `edr-waf-correlation`、版本 `1.1.0` 及六条规则。这只验证二进制和协议描述，不能证明已有宿主接入事件。

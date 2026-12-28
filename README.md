@@ -656,11 +656,11 @@ waf-cli --config ./data/config/cheesewaf.yaml rules example --format yaml
 # Import custom rules (validates and deduplicates automatically)
 waf-cli --config ./data/config/cheesewaf.yaml rules import --site default --file custom_rules.yaml
 
-# Export active rules
+# Export the saved rules for this site
 waf-cli --config ./data/config/cheesewaf.yaml rules export --site default --format json
 ```
 
-Live policy files hot-reload automatically upon file changes or when receiving a `SIGHUP` signal. Listener, TLS, storage, logging, scheduler, and ACME runtime changes still require a service restart. If an imported rule contains syntax errors, the service continues running with its existing active rules.
+After a CLI import or a direct edit to the main configuration file, restart the service and verify the active rules. The service does not watch that file or reload it on `SIGHUP`. To update site rules without restarting, save them in the console. For system settings, check the `restart_required` field in the API response.
 
 ---
 
