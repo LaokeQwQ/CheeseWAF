@@ -8,23 +8,21 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sort"
-	"strings"
 	"sync"
 	"time"
 )
 
 const (
 	PluginID      = "edr-waf-correlation"
-	PluginVersion = "1.0.1"
+	PluginVersion = "1.1.0"
 
 	maxTrackedKeys  = 4096
 	maxEventsPerKey = 256
 	suppressionTTL  = 15 * time.Minute
 )
 
-// Event is the subset of cheesewaf/waf-security-event/v1 used by the
-// correlator. Unknown JSON fields are ignored by the sidecar decoder only
-// after the host has already validated the event schema.
+// Event is the reduced metadata projection of cheesewaf/waf-security-event/v1.
+// A host must authenticate the source before passing an event to the sidecar.
 type Event struct {
 	EventID       string    `json:"event_id"`
 	EventType     string    `json:"event_type"`
@@ -77,31 +75,85 @@ type Hint struct {
 	EvidenceRefs  []string  `json:"evidence_refs"`
 }
 
+// Fixed-size digests keep the full per-subject window independent of the
+// length or backing storage of externally supplied route and event references.
+type digest [16]byte
+
+func shortDigest(value string) digest {
+	if value == "" {
+		return digest{}
+	}
+	sum := sha256.Sum256([]byte(value))
+	return digest(sum[:16])
+}
+
+type eventKind uint8
+
+const (
+	unknownEvent eventKind = iota
+	request
+	wafHit
+	injectionHit
+	protocolHit
+	authFailure
+	challengeFailed
+	rateLimit
+	originError
+)
+
+func (e *Event) kind() eventKind {
+	switch e.EventType {
+	case "waf_rule_hit":
+		switch e.Metadata.RuleFamily {
+		case "injection":
+			return injectionHit
+		case "protocol":
+			return protocolHit
+		default:
+			return wafHit
+		}
+	case "auth_failure":
+		return authFailure
+	case "challenge_failed":
+		return challengeFailed
+	case "rate_limit_exceeded":
+		return rateLimit
+	case "origin_error":
+		return originError
+	case "request":
+		return request // Local route-only observations, not a v1 wire type.
+	default:
+		return unknownEvent
+	}
+}
+
 type eventRecord struct {
-	at     time.Time
-	route  string
-	kind   string
-	family string
+	at        time.Time
+	id, route digest
+	kind      eventKind
 }
 
 // keyState keeps one bounded event window per subject key. Route fan-out is
-// derived from that window (see countDistinctRoutes) instead of a separate
+// derived from that window (see countWindow) instead of a separate
 // route map: an unbounded map keyed by attacker-controlled route_ref let a
 // scanner with many distinct paths grow the correlator without limit while
 // pruneLocked walked it on every event.
 type keyState struct {
-	events     []eventRecord
-	lastHintAt time.Time
+	events                  []eventRecord
+	next                    int
+	epoch                   uint64
+	lastArrival, lastHintAt time.Time
 }
 
 // Engine is a bounded in-memory correlator. It deliberately has no
 // persistence and no external I/O.
 type Engine struct {
-	mu        sync.Mutex
-	states    map[string]*keyState
-	maxKeys   int
-	maxPerKey int
-	now       func() time.Time
+	mu         sync.Mutex
+	states     map[string]*keyState
+	oldestSeen time.Time // lower bound on the last event time of every tracked subject
+	maxKeys    int
+	maxPerKey  int
+	now        func() time.Time
 }
 
 // NewEngine creates a correlator with bounded state.
@@ -114,37 +166,52 @@ func NewEngine() *Engine {
 	}
 }
 
-// Observe processes one event and returns zero or more advisory hints.
+// Observe processes one distinct event, not Count independent observations.
+// An aggregate carries no individual timestamps or independent event IDs.
 func (e *Engine) Observe(event Event, policyEpoch uint64) []Hint {
-	if e == nil || strings.TrimSpace(event.EventID) == "" || strings.TrimSpace(event.EventType) == "" {
+	kind := event.kind()
+	if e == nil || kind == unknownEvent || !validCorrelationEvent(&event) {
 		return nil
 	}
 	now := event.ObservedAt.UTC()
 	if now.IsZero() {
 		now = e.now()
 	}
+	record := eventRecord{at: now, id: shortDigest(event.EventID), route: shortDigest(event.RouteRef), kind: kind}
+	key := event.TenantRef + "\x00" + event.SiteRef + "\x00" + event.SubjectHash
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.pruneLocked(now)
-
-	key := event.TenantRef + "\x00" + event.SiteRef + "\x00" + event.SubjectHash
 	state := e.states[key]
 	if state == nil {
 		if len(e.states) >= e.maxKeys {
 			return nil
 		}
-		state = &keyState{events: make([]eventRecord, 0, 16)}
+		state = &keyState{events: make([]eventRecord, 0, 16), epoch: policyEpoch}
 		e.states[key] = state
+	} else if policyEpoch != state.epoch {
+		if policyEpoch < state.epoch {
+			return nil
+		}
+		// Do not carry a prior policy's evidence or suppression into the new one.
+		*state = keyState{events: state.events[:0], epoch: policyEpoch}
 	}
-	state.events = append(state.events, eventRecord{at: now, route: event.RouteRef, kind: event.EventType, family: event.Metadata.RuleFamily})
-	if len(state.events) > e.maxPerKey {
-		state.events = state.events[len(state.events)-e.maxPerKey:]
+	for i := range state.events {
+		if state.events[i].id == record.id {
+			return nil
+		}
 	}
-
+	// Circular replacement avoids moving the entire window on every hot key.
+	if len(state.events) < e.maxPerKey {
+		state.events = append(state.events, record)
+	} else {
+		state.events[state.next] = record
+		state.next = (state.next + 1) % e.maxPerKey
+	}
+	state.lastArrival = now
 	if !state.lastHintAt.IsZero() && now.Sub(state.lastHintAt) < suppressionTTL {
 		return nil
 	}
-
 	hint := e.evaluateLocked(key, state, event, now, policyEpoch)
 	if hint == nil {
 		return nil
@@ -162,27 +229,24 @@ func (e *Engine) evaluateLocked(key string, state *keyState, event Event, now ti
 		disposition string
 		window      time.Duration
 	)
+	counts := countWindow(state.events, now)
 	switch {
-	case countEvents(state.events, now, 60*time.Second, "auth_failure") >= 10:
-		ruleID, score, confidence, band, disposition, window = "auth-burst", 60, 70, "medium", "review", 60*time.Second
-	case countEvents(state.events, now, 5*time.Minute, "challenge_failed") >= 5 &&
-		countEvents(state.events, now, 5*time.Minute, "waf_rule_hit") >= 1:
+	case counts.injection && counts.protocol:
+		ruleID, score, confidence, band, disposition, window = "multi-family-attack-burst", 80, 72, "high", "review", 5*time.Minute
+	case counts.hits >= 3 && counts.challenges >= 2:
+		ruleID, score, confidence, band, disposition, window = "exploit-challenge-loop", 85, 78, "high", "contain", 5*time.Minute
+	case counts.auth >= 10:
+		ruleID, score, confidence, band, disposition, window = "auth-burst", 60, 70, "medium", "review", time.Minute
+	case counts.challenges >= 5 && counts.hits >= 1:
 		ruleID, score, confidence, band, disposition, window = "challenge-bypass", 75, 65, "high", "review", 5*time.Minute
-	case countEvents(state.events, now, 2*time.Minute, "rate_limit_exceeded") >= 1 &&
-		countEvents(state.events, now, 2*time.Minute, "origin_error") >= 1:
+	case counts.limited && counts.origin:
 		ruleID, score, confidence, band, disposition, window = "rate-limit-origin", 50, 55, "medium", "observe", 2*time.Minute
-	case countDistinctRoutes(state.events, now, 5*time.Minute) >= 20:
+	case counts.fanout:
 		ruleID, score, confidence, band, disposition, window = "multi-route-probe", 55, 60, "medium", "review", 5*time.Minute
 	default:
 		return nil
 	}
-	evidence := event.EvidenceRefs
-	if len(evidence) > 8 {
-		evidence = evidence[:8]
-	}
-	if len(evidence) == 0 {
-		evidence = []string{"evidence:" + event.EventID}
-	}
+	evidence := boundedEvidenceRefs(event.EventID, event.EvidenceRefs)
 	hintID := stableHintID(key, ruleID, now)
 	return &Hint{
 		APIVersion:    "cheesewaf/risk-hint/v1",
@@ -194,46 +258,86 @@ func (e *Engine) evaluateLocked(key string, state *keyState, event Event, now ti
 		PolicyEpoch:   policyEpoch,
 		ObservedAt:    now,
 		ExpiresAt:     now.Add(window + 5*time.Minute),
-		EvidenceRefs:  append([]string(nil), evidence...),
+		EvidenceRefs:  evidence,
 	}
 }
 
+// Refreshing a subject can leave the lower bound stale, which only causes
+// an early sweep. A late event must lower it even for an existing subject.
 func (e *Engine) pruneLocked(now time.Time) {
+	if len(e.states) == 0 || now.Before(e.oldestSeen) {
+		e.oldestSeen = now
+		return
+	}
 	cutoff := now.Add(-30 * time.Minute)
+	if !e.oldestSeen.Before(cutoff) {
+		return
+	}
+	e.oldestSeen = now
 	for key, state := range e.states {
-		if len(state.events) > 0 && state.events[len(state.events)-1].at.Before(cutoff) {
-			delete(e.states, key)
-		}
-	}
-}
-
-func countEvents(events []eventRecord, now time.Time, window time.Duration, kind string) int {
-	cutoff := now.Add(-window)
-	total := 0
-	for _, event := range events {
-		if event.kind == kind && !event.at.Before(cutoff) {
-			total++
-		}
-	}
-	return total
-}
-
-// countDistinctRoutes counts the routes seen inside the window. It reads the
-// bounded per-key event window, so route tracking inherits maxEventsPerKey and
-// cannot grow beyond it; the 5 minute fan-out window is unchanged. The only
-// behaviour change is that a route whose last event has already been evicted by
-// the per-key event cap no longer counts - that is the point of the cap, and a
-// 20-route fan-out still trips long before 256 events.
-func countDistinctRoutes(events []eventRecord, now time.Time, window time.Duration) int {
-	cutoff := now.Add(-window)
-	seen := make(map[string]struct{}, len(events))
-	for _, event := range events {
-		if event.route == "" || event.at.Before(cutoff) {
+		if len(state.events) == 0 {
 			continue
 		}
-		seen[event.route] = struct{}{}
+		last := state.lastArrival
+		if last.Before(cutoff) {
+			delete(e.states, key)
+		} else if last.Before(e.oldestSeen) {
+			e.oldestSeen = last
+		}
 	}
-	return len(seen)
+}
+
+type windowCounts struct {
+	auth, hits, challenges                       int
+	injection, protocol, limited, origin, fanout bool
+}
+
+// A late event must not count records from its future. All windows include
+// both endpoints, even when the circular buffer is not ordered by timestamp.
+func countWindow(events []eventRecord, now time.Time) windowCounts {
+	var c windowCounts
+	// At most 20 distinct routes matter. Digests are already uniformly
+	// distributed; keep a fixed local set with linear probing and an empty
+	// sentinel. Stop inserting at the threshold, well before the set can fill.
+	const routeThreshold = 20
+	var seen [32]digest
+	routes := 0
+	for i := range events {
+		event := &events[i]
+		age := now.Sub(event.at)
+		if age < 0 || age > 5*time.Minute {
+			continue
+		}
+		if !c.fanout && len(events) >= routeThreshold && event.route != (digest{}) {
+			slot := int(event.route[0]) % len(seen)
+			for seen[slot] != event.route {
+				if seen[slot] == (digest{}) {
+					seen[slot] = event.route
+					routes++
+					c.fanout = routes >= routeThreshold
+					break
+				}
+				slot = (slot + 1) % len(seen)
+			}
+		}
+		switch event.kind {
+		case wafHit, injectionHit, protocolHit:
+			c.hits++
+			c.injection = c.injection || event.kind == injectionHit
+			c.protocol = c.protocol || event.kind == protocolHit
+		case challengeFailed:
+			c.challenges++
+		case authFailure:
+			if age <= time.Minute {
+				c.auth++
+			}
+		case rateLimit:
+			c.limited = c.limited || age <= 2*time.Minute
+		case originError:
+			c.origin = c.origin || age <= 2*time.Minute
+		}
+	}
+	return c
 }
 
 func stableHintID(key, rule string, now time.Time) string {
@@ -244,7 +348,7 @@ func stableHintID(key, rule string, now time.Time) string {
 // RuleSummary returns the stable rule IDs in lexical order. It is used by
 // tests and the sidecar --describe output.
 func RuleSummary() []string {
-	rules := []string{"auth-burst", "challenge-bypass", "multi-route-probe", "rate-limit-origin"}
+	rules := []string{"auth-burst", "challenge-bypass", "exploit-challenge-loop", "multi-family-attack-burst", "multi-route-probe", "rate-limit-origin"}
 	sort.Strings(rules)
 	return rules
 }

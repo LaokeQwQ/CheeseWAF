@@ -636,6 +636,61 @@ func TestValidateNotifierEndpointGuard(t *testing.T) {
 	}
 }
 
+func TestValidateNotifierCustomHeadersRequireHTTPS(t *testing.T) {
+	newConfig := func(endpoint string, headers map[string]string) Config {
+		cfg := Default()
+		cfg.Monitor.Notifiers = []NotifierConfig{{
+			ID:       "custom-auth",
+			Type:     "webhook",
+			Endpoint: endpoint,
+			Headers:  headers,
+			Enabled:  true,
+		}}
+		return cfg
+	}
+
+	// Credential-free public HTTP remains a supported compatibility path.
+	cfg := newConfig("http://hooks.example.com/notify", nil)
+	if err := Validate(&cfg); err != nil {
+		t.Fatalf("public HTTP without custom headers must remain valid: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		endpoint string
+		headers  map[string]string
+		wantErr  bool
+	}{
+		{name: "custom header on HTTP", endpoint: "http://hooks.example.com/notify", headers: map[string]string{"X-Provider-Credential": "secret"}, wantErr: true},
+		{name: "query on HTTP", endpoint: "http://hooks.example.com/notify?integration_key=secret", wantErr: true},
+		{name: "empty header on HTTP", endpoint: "http://hooks.example.com/notify", headers: map[string]string{"X-Provider-Credential": ""}},
+		{name: "custom header on HTTPS", endpoint: "https://hooks.example.com/notify", headers: map[string]string{"X-Provider-Credential": "secret"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := newConfig(tc.endpoint, tc.headers)
+			err := Validate(&cfg)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Validate() error = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+
+	// Email's Headers map carries SMTP metadata (for example from/username),
+	// not HTTP request headers, and therefore is not subject to this rule.
+	cfg = Default()
+	cfg.Monitor.Notifiers = []NotifierConfig{{
+		ID:       "email",
+		Type:     "email",
+		Endpoint: "smtp://smtp.example.com:587",
+		To:       "ops@example.com",
+		Headers:  map[string]string{"from": "waf@example.com", "username": "smtp-user"},
+		Enabled:  true,
+	}}
+	if err := Validate(&cfg); err != nil {
+		t.Fatalf("SMTP metadata should not require an HTTP endpoint: %v", err)
+	}
+}
+
 func TestValidateMapBoundaryURLGuard(t *testing.T) {
 	for _, rawURL := range []string{
 		"http://maps.example.com/china-boundary.geojson",

@@ -2,7 +2,7 @@ import type { Translator } from '@/i18n';
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { Link } from 'react-router-dom';
+import { Link } from 'react-router';
 import { Activity, BrainCircuit, ChevronDown, ChevronLeft, ChevronRight, ChevronUp, CircleDollarSign, Eye, KeyRound, ListChecks, PlugZap, ShieldCheck } from 'lucide-react';
 import {
   Badge,

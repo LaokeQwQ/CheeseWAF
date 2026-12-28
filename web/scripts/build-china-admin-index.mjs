@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Build-time extractor: public/map/lookup/china_aux.geojson.gz (~8MB, full
+ * Build-time extractor: scripts/data/china_aux.geojson.gz (~8MB, full
  * geometry) → public/map/lookup/china_admin_index.json ([{code,name}] only).
  *
  * The runtime only needs a code→name lookup to resolve admin codes from
@@ -13,7 +13,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const projectRoot = fileURLToPath(new URL('..', import.meta.url));
-const sourcePath = path.join(projectRoot, 'public', 'map', 'lookup', 'china_aux.geojson.gz');
+const sourcePath = path.join(projectRoot, 'scripts', 'data', 'china_aux.geojson.gz');
 const outputPath = path.join(projectRoot, 'public', 'map', 'lookup', 'china_admin_index.json');
 
 /** Mirror of chinaFeatureAdcode in src/pages/AttackMap/chinaBoundaries.ts. */

@@ -5,12 +5,14 @@ import (
 	"container/heap"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -35,6 +37,10 @@ const (
 const truncatedLogValue = "[truncated]"
 
 type FileSink struct {
+	// Registration and cancellation are serialized by mu. Scanners must
+	// release their registration without taking mu, including on error.
+	scanWG         sync.WaitGroup
+	scanStop       chan struct{}
 	mu             sync.Mutex
 	path           string
 	file           *os.File
@@ -42,6 +48,7 @@ type FileSink struct {
 	maxSizeBytes   int64
 	maxBackups     int
 	currentSize    int64
+	needsSeparator bool
 	recent         []storage.LogEntry
 	recentSizes    []int
 	recentStart    int
@@ -49,9 +56,24 @@ type FileSink struct {
 	recentMax      int
 	recentBytes    int64
 	recentMaxBytes int64
+	// The cache follows write order, not event time. Bound the timestamps
+	// outside its suffix so late writes cannot hide earlier, newer rows.
+	maxEvictedTime time.Time
+	// One-based position of the left row in the last non-increasing pair.
+	// The remaining suffix is strictly chronological once that row leaves.
+	lastOrderBreak int64
 	total          int64
 	actionTotals   map[string]int64
 	indexValid     bool
+	// Only sinks with rotation or backups need per-segment counts. Slot 0 is the active
+	// file; slot i describes the sealed .i backup, including gaps.
+	segments []logSegmentIndex
+}
+
+type logSegmentIndex struct {
+	actions map[string]int64
+	sealed  os.FileInfo
+	latest  time.Time
 }
 
 func NewFileSink(path string) (*FileSink, error) {
@@ -122,10 +144,23 @@ func (s *FileSink) Write(_ context.Context, entry *storage.LogEntry) error {
 		return fmt.Errorf("file sink is closed")
 	}
 	recordSize := int64(len(data) + 1)
-	if s.maxSizeBytes > 0 && s.currentSize > 0 && s.currentSize+recordSize > s.maxSizeBytes {
+	projected := s.currentSize + recordSize
+	if s.needsSeparator {
+		projected++
+	}
+	if s.maxSizeBytes > 0 && s.currentSize > 0 && projected > s.maxSizeBytes {
 		if err := s.rotateLocked(); err != nil {
 			return err
 		}
+	}
+	// A crash may leave a complete or partial JSON record without a
+	// newline. Never concatenate the next record onto that tail.
+	if s.needsSeparator {
+		if err := s.writer.WriteByte('\n'); err != nil {
+			return err
+		}
+		s.currentSize++
+		s.needsSeparator = false
 	}
 	if _, err := s.writer.Write(data); err != nil {
 		return err
@@ -135,7 +170,7 @@ func (s *FileSink) Write(_ context.Context, entry *storage.LogEntry) error {
 	}
 	s.currentSize += recordSize
 	if s.indexValid {
-		s.indexEntryLocked(stored, len(data))
+		s.indexEntryLocked(stored, len(data), 0)
 	}
 	return nil
 }
@@ -144,103 +179,286 @@ func (s *FileSink) Query(ctx context.Context, filter storage.LogFilter) ([]stora
 	if s == nil {
 		return nil, 0, fmt.Errorf("file sink is closed")
 	}
-	paths, recent, total, actionTotals, indexValid, err := s.snapshot(ctx)
+	snap, err := s.snapshot(ctx, filter, normalizedLimit(filter.Limit))
 	if err != nil {
 		return nil, 0, err
 	}
-	limit := normalizedLimit(filter.Limit)
-	if _, err := boundedQueryWindow(filter.Offset, limit); err != nil {
+
+	if snap.page != nil {
+		return snap.page, snap.total, nil
+	}
+	window := snap.window
+	matched := &logQueryHeap{ascending: filter.Ascending}
+	var total int64
+	if snap.complete || len(snap.recent) > 0 {
+		matched.entries = make([]retainedLogEntry, 0, min(window, len(snap.recent)))
+		// Start at the likely best end to minimize heap replacements. Use the
+		// original write position as the tie-breaker in both scan directions.
+		for position := range snap.recent {
+			i := position
+			if !filter.Ascending {
+				i = len(snap.recent) - 1 - i
+			}
+			entry := snap.recent[i]
+			if matches(entry, filter) {
+				matched.retain(retainedLogEntry{entry: entry, sequence: int64(i)}, window)
+				total++
+			}
+		}
+		if snap.complete || total == snap.total {
+			// For an indexed unfiltered page the snapshot can omit
+			// rows known to rank outside the requested window.
+			if snap.hasTotal {
+				total = snap.total
+			}
+			return matched.page(filter.Offset), total, nil
+		}
+		// For a partial descending page, every row in the requested window
+		// must strictly outrank the discarded prefix. A tied time isn't proof.
+		if matched.Len() == window && matched.entries[0].entry.Timestamp.After(snap.maxEvictedTime) {
+			return matched.page(filter.Offset), snap.total, nil
+		}
+		matched.entries = matched.entries[:0]
+		total = 0
+	}
+	err = s.scanDisk(ctx, func() {
+		clear(matched.entries)
+		matched.entries = matched.entries[:0]
+		total = 0
+	}, func(entry storage.LogEntry, _ int) {
+		if matches(entry, filter) {
+			// Allocate the bounded disk window only on the first hit. A
+			// partial cache miss can reuse its existing window instead.
+			if matched.entries == nil {
+				matched.entries = make([]retainedLogEntry, 0, window)
+			}
+			matched.retain(retainedLogEntry{entry: entry, sequence: total}, window)
+			total++
+		}
+	})
+	if err != nil {
 		return nil, 0, err
 	}
-	if indexValid {
-		if items, matchedTotal, ok := queryRecent(filter, recent, total, actionTotals, limit); ok {
-			return items, matchedTotal, nil
-		}
-	}
-	return s.scanQuery(ctx, paths, filter, limit)
+	return matched.page(filter.Offset), total, nil
 }
 
 func (s *FileSink) Count(ctx context.Context, filter storage.LogFilter) (int64, bool, error) {
 	if s == nil {
 		return 0, false, fmt.Errorf("file sink is closed")
 	}
-	paths, recent, total, actionTotals, indexValid, err := s.snapshot(ctx)
+	snap, err := s.snapshot(ctx, filter, 0)
 	if err != nil {
 		return 0, false, err
 	}
-	if indexValid {
-		if count, ok := countRecent(filter, recent, total, actionTotals); ok {
-			return count, true, nil
+	if snap.hasTotal {
+		return snap.total, true, nil
+	}
+	if snap.complete {
+		var count int64
+		for _, entry := range snap.recent {
+			if matches(entry, filter) {
+				count++
+			}
 		}
+		return count, true, nil
 	}
-	count, err := scanCount(ctx, paths, filter)
-	return count, true, err
-}
-
-func (s *FileSink) snapshot(ctx context.Context) ([]string, []storage.LogEntry, int64, map[string]int64, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, nil, 0, nil, false, err
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.file == nil || s.writer == nil {
-		return nil, nil, 0, nil, false, fmt.Errorf("file sink is closed")
-	}
-	if err := s.writer.Flush(); err != nil {
-		return nil, nil, 0, nil, false, err
-	}
-	actionTotals := make(map[string]int64, len(s.actionTotals))
-	for action, count := range s.actionTotals {
-		actionTotals[action] = count
-	}
-	return s.segmentPathsLocked(), s.recentSnapshotLocked(), s.total, actionTotals, s.indexValid, nil
-}
-
-func (s *FileSink) scanQuery(ctx context.Context, paths []string, filter storage.LogFilter, limit int) ([]storage.LogEntry, int64, error) {
-	window := requiredRows(filter.Offset, limit)
-	matched := &logQueryHeap{
-		entries:   make([]retainedLogEntry, 0, min(window, maxFileSinkQueryLimit)),
-		ascending: filter.Ascending,
-	}
-	var total int64
-	var sequence int64
-	err := scanFileSinkSegments(ctx, paths, func(entry storage.LogEntry, _ int) {
-		if !matches(entry, filter) {
-			return
-		}
-		total++
-		candidate := retainedLogEntry{entry: entry, sequence: sequence}
-		sequence++
-		if matched.Len() < window {
-			heap.Push(matched, candidate)
-		} else if window > 0 && preferableLogEntry(candidate, matched.entries[0], filter.Ascending) {
-			heap.Pop(matched)
-			heap.Push(matched, candidate)
+	var count int64
+	err = s.scanDisk(ctx, func() { count = 0 }, func(entry storage.LogEntry, _ int) {
+		if matches(entry, filter) {
+			count++
 		}
 	})
 	if err != nil {
-		return nil, total, err
+		return 0, false, err
 	}
-	sort.SliceStable(matched.entries, func(i, j int) bool {
-		comparison := compareRetainedLogEntries(matched.entries[i], matched.entries[j])
-		if filter.Ascending {
-			return comparison < 0
-		}
-		return comparison > 0
-	})
-	page := make([]storage.LogEntry, len(matched.entries))
-	for i := range matched.entries {
-		page[i] = matched.entries[i].entry
-	}
-	return pageLogs(page, total, filter.Offset, limit), total, nil
+	return count, true, nil
 }
 
-// logQueryHeap retains only the newest offset+limit matches while scanQuery
-// still counts every match. The root is the least desirable retained row so a
-// newer row can replace it in O(log(offset+limit)) time.
+// LogTotals snapshots all three counters under the same lock as Write and
+// rotation. If the index is unavailable, scan the segments once, not per action.
+func (s *FileSink) LogTotals(ctx context.Context) (storage.LogTotals, bool, error) {
+	var totals storage.LogTotals
+	if s == nil {
+		return totals, false, fmt.Errorf("file sink is closed")
+	}
+	if err := ctx.Err(); err != nil {
+		return totals, false, err
+	}
+	s.mu.Lock()
+	if err := s.flushLocked(); err != nil {
+		s.mu.Unlock()
+		return totals, false, err
+	}
+	if s.indexValid {
+		totals.Requests = s.total
+		totals.Blocked = s.actionTotals["block"]
+		totals.Challenges = s.actionTotals["challenge"]
+		s.mu.Unlock()
+		return totals, true, nil
+	}
+	s.mu.Unlock()
+	err := s.scanDisk(ctx, func() { totals = storage.LogTotals{} }, func(entry storage.LogEntry, _ int) {
+		totals.Requests++
+		switch entry.Action {
+		case "block":
+			totals.Blocked++
+		case "challenge":
+			totals.Challenges++
+		}
+	})
+	if err != nil {
+		return storage.LogTotals{}, false, err
+	}
+	return totals, true, nil
+}
+
+type fileLogSnapshot struct {
+	window int                // validated offset + limit, or zero for counts
+	page   []storage.LogEntry // non-nil if the index can answer the page directly
+	// Only populated for a registered disk scan, never for an index read.
+	paths          []string
+	activeSize     int64
+	stop           <-chan struct{}
+	recent         []storage.LogEntry
+	maxEvictedTime time.Time
+	complete       bool // recent suffices to answer the query without a disk scan
+	hasTotal       bool // total is exact for this filter, even if recent is partial
+	total          int64
+}
+
+// A zero limit requests a count only. Common monitor totals do not need a
+// copy of either the recent rows or the action map, or any segment stats.
+func (s *FileSink) snapshot(ctx context.Context, filter storage.LogFilter, limit int) (fileLogSnapshot, error) {
+	var snap fileLogSnapshot
+	if err := ctx.Err(); err != nil {
+		return snap, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if err := s.flushLocked(); err != nil {
+		return snap, err
+	}
+	if limit > 0 {
+		window, err := boundedQueryWindow(filter.Offset, limit)
+		if err != nil {
+			return snap, err
+		}
+		snap.window = window
+	}
+	if s.indexValid {
+		if simpleCountFilter(filter) {
+			snap.hasTotal = true
+			snap.total = s.total
+			if filter.Action != "" {
+				snap.total = s.actionTotals[filter.Action]
+			}
+			if snap.window == 0 {
+				return snap, nil
+			}
+			if int64(max(0, filter.Offset)) >= snap.total {
+				snap.page = []storage.LogEntry{}
+				return snap, nil
+			}
+			if filter.Action == "" {
+				snap.page = s.orderedPageLocked(filter, snap.window)
+				if snap.page != nil {
+					return snap, nil
+				}
+			}
+		}
+		snap.complete = int64(s.recentCount) == s.total ||
+			(!filter.StartTime.IsZero() && filter.StartTime.After(s.maxEvictedTime))
+		if snap.complete || (snap.hasTotal && !filter.Ascending && snap.window <= s.recentCount) {
+			if snap.hasTotal && filter.Action == "" && snap.window > 0 && !filter.Ascending {
+				snap.recent = s.latestCandidatesLocked(snap.window)
+			} else {
+				snap.recent = s.recentSnapshotLocked()
+			}
+			snap.maxEvictedTime = s.maxEvictedTime
+		}
+	}
+	return snap, nil
+}
+
+// orderedPageLocked copies only the requested rows for an unfiltered,
+// strictly chronological cache. A nil result requests the general path.
+func (s *FileSink) orderedPageLocked(filter storage.LogFilter, window int) []storage.LogEntry {
+	evicted := s.total - int64(s.recentCount)
+	if s.lastOrderBreak > evicted {
+		return nil
+	}
+	recent := s.recent[s.recentStart:]
+	if evicted > 0 {
+		if filter.Ascending || window > len(recent) || !recent[len(recent)-window].Timestamp.After(s.maxEvictedTime) {
+			return nil
+		}
+	}
+	start, end := max(0, filter.Offset), min(window, len(recent))
+	if start >= end {
+		return []storage.LogEntry{}
+	}
+	if filter.Ascending {
+		return slices.Clone(recent[start:end])
+	}
+	page := slices.Clone(recent[len(recent)-end : len(recent)-start])
+	slices.Reverse(page)
+	return page
+}
+
+// latestCandidatesLocked handles concurrent writes with out-of-order or
+// equal timestamps. The last window rows give a lower bound for the newest
+// window. Earlier rows below that bound cannot enter the page. Keep ties
+// (the ID and write sequence matter) and sort the copied suffix outside the
+// writer lock. The caller still checks the evicted prefix separately.
+func (s *FileSink) latestCandidatesLocked(window int) []storage.LogEntry {
+	recent := s.recent[s.recentStart:]
+	if window >= len(recent) {
+		return slices.Clone(recent)
+	}
+	start := len(recent) - window
+	cut := recent[start].Timestamp
+	for i := start + 1; i < len(recent); i++ {
+		if recent[i].Timestamp.Before(cut) {
+			cut = recent[i].Timestamp
+		}
+	}
+	i := 0
+	for i < start && recent[i].Timestamp.Before(cut) {
+		i++
+	}
+	return slices.Clone(recent[i:])
+}
+
+// Keep only the best offset+limit rows in both the cache and disk paths.
+// When full, the root is the least desirable row in the window.
 type logQueryHeap struct {
 	entries   []retainedLogEntry
 	ascending bool
+}
+
+func (h *logQueryHeap) retain(candidate retainedLogEntry, window int) {
+	if len(h.entries) < window {
+		h.entries = append(h.entries, candidate)
+		if len(h.entries) == window {
+			heap.Init(h)
+		}
+	} else if preferableLogEntry(candidate, h.entries[0], h.ascending) {
+		h.entries[0] = candidate
+		heap.Fix(h, 0)
+	}
+}
+
+func (h *logQueryHeap) page(offset int) []storage.LogEntry {
+	start := max(0, offset)
+	if start >= len(h.entries) {
+		return []storage.LogEntry{}
+	}
+	sort.Slice(h.entries, func(i, j int) bool { return preferableLogEntry(h.entries[i], h.entries[j], h.ascending) })
+	page := make([]storage.LogEntry, len(h.entries)-start)
+	for i := range page {
+		page[i] = h.entries[start+i].entry
+	}
+	return page
 }
 
 type retainedLogEntry struct {
@@ -316,28 +534,67 @@ func (s *FileSink) loadIndex() error {
 		recentMaxBytes: s.recentMaxBytes,
 		actionTotals:   map[string]int64{},
 	}
-	if err := scanFileSinkSegments(context.Background(), s.segmentPathsLocked(), func(entry storage.LogEntry, size int) {
-		indexed.indexEntryLocked(entry, size)
-	}); err != nil {
-		s.indexValid = false
-		return err
+	s.indexValid = false
+	if s.maxSizeBytes > 0 || s.maxBackups > 0 {
+		indexed.segments = make([]logSegmentIndex, s.maxBackups+1)
 	}
+	for _, path := range s.segmentPathsLocked() {
+		slot := 0
+		if path != s.path {
+			n, err := strconv.Atoi(strings.TrimPrefix(path, s.path+"."))
+			if err != nil || n <= 0 || n >= len(indexed.segments) {
+				return fmt.Errorf("invalid log backup slot: %q", path)
+			}
+			info, err := os.Stat(path)
+			if err != nil {
+				return err
+			}
+			slot = n
+			indexed.segments[slot].sealed = info
+		}
+		scan := fileLogSnapshot{paths: []string{path}}
+		if err := scan.scan(context.Background(), func(entry storage.LogEntry, size int) {
+			indexed.indexEntryLocked(entry, size, slot)
+		}); err != nil {
+			return err
+		}
+	}
+	s.segments = indexed.segments
 	s.recent = indexed.recent
 	s.recentSizes = indexed.recentSizes
 	s.recentStart = indexed.recentStart
 	s.recentCount = indexed.recentCount
 	s.recentMax = recentMax
 	s.recentBytes = indexed.recentBytes
+	s.maxEvictedTime = indexed.maxEvictedTime
+	s.lastOrderBreak = indexed.lastOrderBreak
 	s.total = indexed.total
 	s.actionTotals = indexed.actionTotals
 	s.indexValid = true
 	return nil
 }
 
-func (s *FileSink) indexEntryLocked(entry storage.LogEntry, size int) {
+func (s *FileSink) noteEvictionLocked(timestamp time.Time) {
+	if timestamp.After(s.maxEvictedTime) {
+		s.maxEvictedTime = timestamp
+	}
+}
+
+func (s *FileSink) indexEntryLocked(entry storage.LogEntry, size, slot int) {
+	if s.segments != nil {
+		segment := &s.segments[slot]
+		if segment.actions == nil {
+			segment.actions = make(map[string]int64)
+		}
+		segment.actions[entry.Action]++
+		if entry.Timestamp.After(segment.latest) {
+			segment.latest = entry.Timestamp
+		}
+	}
 	s.total++
 	s.actionTotals[entry.Action]++
 	if s.recentMax <= 0 || s.recentMaxBytes <= 0 {
+		s.noteEvictionLocked(entry.Timestamp)
 		return
 	}
 	if size <= 0 {
@@ -346,11 +603,18 @@ func (s *FileSink) indexEntryLocked(entry storage.LogEntry, size int) {
 	if int64(size) > s.recentMaxBytes {
 		// The cache must remain a contiguous suffix of the log. Keeping older
 		// rows while omitting this row could make a time-range query incomplete.
+		s.noteEvictionLocked(entry.Timestamp)
+		for i := s.recentStart; i < len(s.recent); i++ {
+			s.noteEvictionLocked(s.recent[i].Timestamp)
+		}
 		s.clearRecentLocked()
 		return
 	}
 	for s.recentCount > 0 && (s.recentCount >= s.recentMax || s.recentBytes+int64(size) > s.recentMaxBytes) {
 		s.evictOldestRecentLocked()
+	}
+	if s.recentCount > 0 && !entry.Timestamp.After(s.recent[len(s.recent)-1].Timestamp) {
+		s.lastOrderBreak = s.total - 1
 	}
 	s.recent = append(s.recent, entry)
 	s.recentSizes = append(s.recentSizes, size)
@@ -372,6 +636,7 @@ func (s *FileSink) evictOldestRecentLocked() {
 		s.clearRecentLocked()
 		return
 	}
+	s.noteEvictionLocked(s.recent[s.recentStart].Timestamp)
 	s.recentBytes -= int64(s.recentSizes[s.recentStart])
 	s.recent[s.recentStart] = storage.LogEntry{}
 	s.recentSizes[s.recentStart] = 0
@@ -384,6 +649,7 @@ func (s *FileSink) evictOldestRecentLocked() {
 	if s.recentStart >= 1024 && s.recentStart*2 >= len(s.recent) {
 		copy(s.recent, s.recent[s.recentStart:])
 		copy(s.recentSizes, s.recentSizes[s.recentStart:])
+		clear(s.recent[s.recentCount:])
 		s.recent = s.recent[:s.recentCount]
 		s.recentSizes = s.recentSizes[:s.recentCount]
 		s.recentStart = 0
@@ -403,6 +669,10 @@ func (s *FileSink) clearRecentLocked() {
 func (s *FileSink) Flush(context.Context) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.flushLocked()
+}
+
+func (s *FileSink) flushLocked() error {
 	if s.file == nil || s.writer == nil {
 		return fmt.Errorf("file sink is closed")
 	}
@@ -418,6 +688,7 @@ func (s *FileSink) Close() error {
 	if err := s.writer.Flush(); err != nil {
 		return err
 	}
+	s.stopScansLocked()
 	err := s.file.Close()
 	s.file = nil
 	s.writer = nil
@@ -425,7 +696,7 @@ func (s *FileSink) Close() error {
 }
 
 func (s *FileSink) openActiveLocked() error {
-	file, err := os.OpenFile(s.path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o640)
+	file, err := os.OpenFile(s.path, os.O_CREATE|os.O_APPEND|os.O_RDWR, 0o640)
 	if err != nil {
 		return err
 	}
@@ -434,6 +705,14 @@ func (s *FileSink) openActiveLocked() error {
 		_ = file.Close()
 		return err
 	}
+	var last [1]byte
+	if info.Size() > 0 {
+		if _, err := file.ReadAt(last[:], info.Size()-1); err != nil {
+			_ = file.Close()
+			return err
+		}
+	}
+	s.needsSeparator = info.Size() > 0 && last[0] != '\n'
 	s.file = file
 	s.writer = bufio.NewWriterSize(file, 64*1024)
 	s.currentSize = info.Size()
@@ -444,16 +723,15 @@ func (s *FileSink) segmentPathsLocked() []string {
 	paths := make([]string, 0, s.maxBackups+1)
 	for index := s.maxBackups; index >= 1; index-- {
 		path := fileSinkBackupPath(s.path, index)
-		if info, err := os.Stat(path); err == nil && info.Mode().IsRegular() {
+		info, err := os.Stat(path)
+		// Skip unused slots and non-file entries, not inaccessible segments.
+		// Open below will report the latter instead of returning a short total.
+		if (err == nil && info.Mode().IsRegular()) || (err != nil && !os.IsNotExist(err)) {
 			paths = append(paths, path)
 		}
 	}
-	if s.path != "" {
-		if info, err := os.Stat(s.path); err == nil && info.Mode().IsRegular() {
-			paths = append(paths, s.path)
-		}
-	}
-	return paths
+	// The active file is required and always last.
+	return append(paths, s.path)
 }
 
 func (s *FileSink) rotateLocked() error {
@@ -463,12 +741,23 @@ func (s *FileSink) rotateLocked() error {
 	if err := s.writer.Flush(); err != nil {
 		return err
 	}
+	s.stopScansLocked()
 	if err := s.file.Close(); err != nil {
 		return err
 	}
 	s.file = nil
 	s.writer = nil
 
+	// Snapshot the sealed file after close (Windows can defer timestamp
+	// updates until the last writing handle is closed).
+	if s.indexValid && s.maxBackups > 0 {
+		info, err := os.Stat(s.path)
+		if err != nil || info.Size() != s.currentSize {
+			s.indexValid = false
+		} else {
+			s.segments[0].sealed = info
+		}
+	}
 	var rotateErr error
 	if s.maxBackups == 0 {
 		rotateErr = os.Truncate(s.path, 0)
@@ -495,11 +784,62 @@ func (s *FileSink) rotateLocked() error {
 		}
 		return rotateErr
 	}
+	if rotateErr == nil && s.advanceIndexLocked() {
+		return nil
+	}
 	indexErr := s.loadIndex()
 	if rotateErr != nil {
 		return rotateErr
 	}
 	return indexErr
+}
+
+// The retained segments form the same ordered stream minus a prefix.
+// A normal rotation must not decode every backup under the writer lock.
+// The active file has a single writer. A changed size or modification
+// time on a retained backup triggers a full rebuild.
+func (s *FileSink) advanceIndexLocked() bool {
+	if !s.indexValid || s.currentSize != 0 || len(s.segments) != s.maxBackups+1 {
+		return false
+	}
+	var newestRetained time.Time
+	for slot := 1; slot <= s.maxBackups; slot++ {
+		if t := s.segments[slot-1].latest; t.After(newestRetained) {
+			newestRetained = t
+		}
+		want := s.segments[slot-1].sealed
+		got, err := os.Stat(fileSinkBackupPath(s.path, slot))
+		if want == nil && os.IsNotExist(err) {
+			continue
+		}
+		if err != nil || want == nil || !got.Mode().IsRegular() || want.Size() != got.Size() || !want.ModTime().Equal(got.ModTime()) {
+			return false
+		}
+	}
+
+	var dropped int64
+	for action, n := range s.segments[s.maxBackups].actions {
+		dropped += n
+		s.actionTotals[action] -= n
+		if s.actionTotals[action] == 0 {
+			delete(s.actionTotals, action)
+		}
+	}
+	copy(s.segments[1:], s.segments)
+	s.segments[0] = logSegmentIndex{}
+	s.total -= dropped
+	s.lastOrderBreak = max(0, s.lastOrderBreak-dropped)
+	for int64(s.recentCount) > s.total {
+		s.evictOldestRecentLocked()
+	}
+	// A future-dated row must not force disk scans after its segment
+	// expires. Both bounds are conservative for the evicted prefix.
+	if int64(s.recentCount) == s.total {
+		s.maxEvictedTime = time.Time{}
+	} else if newestRetained.Before(s.maxEvictedTime) {
+		s.maxEvictedTime = newestRetained
+	}
+	return true
 }
 
 func fileSinkBackupPath(path string, index int) string {
@@ -563,70 +903,8 @@ func normalizedLimit(limit int) int {
 	return limit
 }
 
-func queryRecent(filter storage.LogFilter, recent []storage.LogEntry, total int64, actionTotals map[string]int64, limit int) ([]storage.LogEntry, int64, bool) {
-	if !canUseRecent(filter, recent, total, limit) {
-		return nil, 0, false
-	}
-	matched := filterRecent(recent, filter)
-	matchedTotal := int64(len(matched))
-	if !hasTimeFilter(filter) && simpleCountFilter(filter) {
-		if filter.Action == "" {
-			matchedTotal = total
-		} else {
-			matchedTotal = actionTotals[filter.Action]
-		}
-		if matchedTotal > int64(len(matched)) && requiredRows(filter.Offset, limit) > len(matched) {
-			return nil, 0, false
-		}
-	}
-	return pageLogs(matched, matchedTotal, filter.Offset, limit), matchedTotal, true
-}
-
-func countRecent(filter storage.LogFilter, recent []storage.LogEntry, total int64, actionTotals map[string]int64) (int64, bool) {
-	if !hasTimeFilter(filter) && simpleCountFilter(filter) {
-		if filter.Action == "" {
-			return total, true
-		}
-		return actionTotals[filter.Action], true
-	}
-	if !timeRangeCoveredByRecent(filter, recent, total) {
-		return 0, false
-	}
-	return int64(len(filterRecent(recent, filter))), true
-}
-
-func canUseRecent(filter storage.LogFilter, recent []storage.LogEntry, total int64, limit int) bool {
-	if len(recent) == 0 {
-		return total == 0
-	}
-	if timeRangeCoveredByRecent(filter, recent, total) {
-		return true
-	}
-	if hasTimeFilter(filter) || hasKeysetFilter(filter) || filter.ID != "" || filter.TraceID != "" || filter.SiteID != "" || filter.ClientIP != "" || filter.Category != "" || filter.Search != "" || filter.Kind != "" || len(filter.Tags) > 0 {
-		return false
-	}
-	if !simpleCountFilter(filter) {
-		return false
-	}
-	return requiredRows(filter.Offset, limit) <= len(recent)
-}
-
-func timeRangeCoveredByRecent(filter storage.LogFilter, recent []storage.LogEntry, total int64) bool {
-	if int64(len(recent)) == total {
-		return true
-	}
-	if !hasTimeFilter(filter) || filter.StartTime.IsZero() || len(recent) == 0 {
-		return false
-	}
-	oldest := recent[0].Timestamp
-	if oldest.IsZero() {
-		return false
-	}
-	return !filter.StartTime.Before(oldest)
-}
-
 func simpleCountFilter(filter storage.LogFilter) bool {
-	return filter.SiteID == "" &&
+	return !hasTimeFilter(filter) && filter.SiteID == "" &&
 		filter.ClientIP == "" &&
 		filter.Category == "" &&
 		filter.TraceID == "" &&
@@ -647,20 +925,6 @@ func hasKeysetFilter(filter storage.LogFilter) bool {
 		!filter.AfterTime.IsZero() || filter.AfterID != ""
 }
 
-func requiredRows(offset, limit int) int {
-	if offset < 0 {
-		offset = 0
-	}
-	if limit < 0 {
-		limit = 0
-	}
-	maxInt := int(^uint(0) >> 1)
-	if offset > maxInt-limit {
-		return maxInt
-	}
-	return offset + limit
-}
-
 func boundedQueryWindow(offset, limit int) (int, error) {
 	if offset < 0 {
 		offset = 0
@@ -675,23 +939,6 @@ func boundedQueryWindow(offset, limit int) (int, error) {
 		return 0, fmt.Errorf("log query offset exceeds maximum window of %d rows", maxFileSinkQueryWindow)
 	}
 	return offset + limit, nil
-}
-
-func filterRecent(recent []storage.LogEntry, filter storage.LogFilter) []storage.LogEntry {
-	matched := make([]storage.LogEntry, 0, min(len(recent), normalizedLimit(filter.Limit)))
-	for _, entry := range recent {
-		if matches(entry, filter) {
-			matched = append(matched, entry)
-		}
-	}
-	sort.SliceStable(matched, func(i, j int) bool {
-		comparison := compareLogEntries(matched[i], matched[j])
-		if filter.Ascending {
-			return comparison < 0
-		}
-		return comparison > 0
-	})
-	return matched
 }
 
 func pageLogs(matched []storage.LogEntry, total int64, offset, limit int) []storage.LogEntry {
@@ -709,31 +956,67 @@ func pageLogs(matched []storage.LogEntry, total int64, offset, limit int) []stor
 	return append([]storage.LogEntry(nil), matched[start:end]...)
 }
 
-func scanCount(ctx context.Context, paths []string, filter storage.LogFilter) (int64, error) {
-	var total int64
-	err := scanFileSinkSegments(ctx, paths, func(entry storage.LogEntry, _ int) {
-		if matches(entry, filter) {
-			total++
-		}
-	})
-	return total, err
+var errLogScanRotated = errors.New("log segments rotated during scan")
+
+// Rotation needs every reader to release its handle before renaming or
+// truncating any segment. In particular, Windows may reject a rename while
+// an ordinary read handle is open. Normal appends don't wait for scans.
+func (s *FileSink) stopScansLocked() {
+	if s.scanStop != nil {
+		close(s.scanStop)
+		s.scanWG.Wait()
+		s.scanStop = nil
+	}
 }
 
-func scanFileSinkSegments(ctx context.Context, paths []string, visit func(storage.LogEntry, int)) error {
-	for _, path := range paths {
+func (s *FileSink) scanDisk(ctx context.Context, reset func(), visit func(storage.LogEntry, int)) error {
+	err := s.scanDiskOnce(ctx, visit)
+	if !errors.Is(err, errLogScanRotated) {
+		return err
+	}
+	// Discard all partial results before retrying, and never chase rotations
+	// indefinitely. A second interruption is returned to the caller.
+	reset()
+	return s.scanDiskOnce(ctx, visit)
+}
+
+func (s *FileSink) scanDiskOnce(ctx context.Context, visit func(storage.LogEntry, int)) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	if err := s.flushLocked(); err != nil {
+		s.mu.Unlock()
+		return err
+	}
+	if s.scanStop == nil {
+		s.scanStop = make(chan struct{})
+	}
+	snap := fileLogSnapshot{paths: s.segmentPathsLocked(), activeSize: s.currentSize, stop: s.scanStop}
+	s.scanWG.Add(1)
+	s.mu.Unlock()
+	defer s.scanWG.Done()
+	return snap.scan(ctx, visit)
+}
+
+func (snap fileLogSnapshot) scan(ctx context.Context, visit func(storage.LogEntry, int)) error {
+	for i, path := range snap.paths {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		file, err := os.Open(path)
 		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
 			return err
 		}
-		reader := bufio.NewReaderSize(file, 64*1024)
+		var source io.Reader = file
+		var active io.LimitedReader
+		if snap.stop != nil && i == len(snap.paths)-1 {
+			active = io.LimitedReader{R: file, N: snap.activeSize}
+			source = &active
+		}
+		reader := bufio.NewReaderSize(source, 64*1024)
 		for {
-			line, oversized, readErr := readBoundedLogLine(ctx, reader, maxFileSinkScanLineBytes)
+			line, oversized, readErr := readBoundedLogLine(ctx, reader, maxFileSinkScanLineBytes, snap.stop)
 			if readErr != nil {
 				if readErr == io.EOF {
 					break
@@ -750,15 +1033,17 @@ func scanFileSinkSegments(ctx context.Context, paths []string, visit func(storag
 			}
 			visit(entry, len(line))
 		}
-		closeErr := file.Close()
-		if closeErr != nil {
-			return closeErr
+		if err := file.Close(); err != nil {
+			return err
+		}
+		if active.N > 0 {
+			return fmt.Errorf("scan log segment %q: %w", path, io.ErrUnexpectedEOF)
 		}
 	}
 	return nil
 }
 
-func readBoundedLogLine(ctx context.Context, reader *bufio.Reader, maxBytes int) ([]byte, bool, error) {
+func readBoundedLogLine(ctx context.Context, reader *bufio.Reader, maxBytes int, stop <-chan struct{}) ([]byte, bool, error) {
 	if maxBytes <= 0 {
 		return nil, false, fmt.Errorf("maximum scan line size must be positive")
 	}
@@ -768,6 +1053,11 @@ func readBoundedLogLine(ctx context.Context, reader *bufio.Reader, maxBytes int)
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, false, err
+		}
+		select {
+		case <-stop:
+			return nil, false, errLogScanRotated
+		default:
 		}
 		fragment, err := reader.ReadSlice('\n')
 		if len(fragment) > 0 {

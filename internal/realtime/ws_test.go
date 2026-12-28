@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"nhooyr.io/websocket"
+	"github.com/coder/websocket"
 )
 
 func TestWSHandlerRejectsCrossOriginHandshake(t *testing.T) {

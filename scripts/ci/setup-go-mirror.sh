@@ -26,7 +26,7 @@ go_satisfies() {
   [[ "$(go env GOVERSION 2>/dev/null)" == "go${GO_VERSION}" ]]
 }
 
-# Self-hosted Forgejo runners often already contain the pinned Go toolchain.
+# Self-hosted runners often already contain the pinned Go toolchain.
 # Reuse it instead of requiring a network download and shared tool-cache write.
 if go_satisfies; then
   go version

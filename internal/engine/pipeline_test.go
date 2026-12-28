@@ -72,6 +72,32 @@ func TestPipelineBlockDetectionOverridesEarlierLogDetection(t *testing.T) {
 	}
 }
 
+func TestPreFilterCanDeferItsDecisionToStrongerEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		deferBlock bool
+		other      Severity
+		want       string
+		results    int
+	}{
+		{"stronger", true, SeverityCritical, "semantic", 2},
+		{"weaker", true, SeverityMedium, "guard", 2},
+		{"terminal", false, SeverityCritical, "guard", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := NewPipeline(
+				staticPipelineDetector{id: "guard", priority: 288, result: &DetectionResult{Detected: true, DetectorID: "guard", Severity: SeverityHigh, Action: ActionBlock, ContinueInspection: tc.deferBlock}},
+				staticPipelineDetector{id: "semantic", priority: 290, result: &DetectionResult{Detected: true, DetectorID: "semantic", Severity: tc.other, Action: ActionBlock}},
+			)
+			rc := &RequestContext{}
+			got, err := p.Detect(t.Context(), rc)
+			if err != nil || got == nil || got.DetectorID != tc.want || len(rc.Results) != tc.results {
+				t.Fatalf("got %+v, %d results, err=%v", got, len(rc.Results), err)
+			}
+		})
+	}
+}
+
 func TestPipelinePrecomputesDetectorGroups(t *testing.T) {
 	pipeline := NewPipeline(
 		staticPipelineDetector{id: "semantic", priority: 300},

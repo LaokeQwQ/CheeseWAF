@@ -40,7 +40,7 @@ func TestBodyReadEmptyReads(t *testing.T) {
 				c.releaseBodyBudgetLocked()
 			}()
 			reader := &bodyEmptyReadReader{steps: append([]bodyEmptyReadStep(nil), tc.steps...)}
-			got, err := c.readBodyWithBudget(reader, tc.limit)
+			got, err := c.readBodyWithBudget(reader, tc.limit, 0)
 			if !errors.Is(err, tc.wantErr) || string(got) != tc.want {
 				t.Fatalf("read = %q, %v; want %q, %v", got, err, tc.want, tc.wantErr)
 			}

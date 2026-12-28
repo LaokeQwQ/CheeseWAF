@@ -276,6 +276,9 @@ printf 'version=%s\nchannel=stable\nbranch=stable\ncommit=%s\nbuild_time=2026-09
 printf '{"name":"CheeseWAF","version":"%s","channel":"stable","branch":"stable","commit":"%s"}\n' \
   "$product_version" "$stable_commit" >"${stable_pkg}/release.json"
 printf '[Service]\nExecStart=/usr/local/bin/cheesewaf serve\n' >"${stable_pkg}/systemd/cheesewaf.service"
+mkdir -p "${stable_pkg}/experimental"
+printf 'fixture\n' >"${stable_pkg}/experimental/cheesewaf-edr-sidecar"
+chmod +x "${stable_pkg}/experimental/cheesewaf-edr-sidecar"
 : >"${stable_pkg}/cheesewaf"
 : >"${stable_pkg}/waf-cli"
 chmod +x "${stable_pkg}/cheesewaf" "${stable_pkg}/waf-cli"

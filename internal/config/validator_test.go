@@ -538,6 +538,34 @@ func TestValidateRejectsMalformedUpstreamAndAcceptsIPv6AndWebSocketSchemes(t *te
 
 func idString(id int) string { return fmt.Sprintf("token-%d", id) }
 
+func TestValidateSiteAdmission(t *testing.T) {
+	for _, mode := range []string{"", "inherit", "monitor", "off"} {
+		for _, limit := range []int{0, 1, 65536} {
+			cfg := Default()
+			waf := &cfg.Sites[0].WAF
+			waf.AttackGuard = mode
+			waf.Performance.MaxOriginInflight = limit
+			if err := Validate(&cfg); err != nil {
+				t.Fatalf("attack_guard=%q max_origin_inflight=%d: %v", mode, limit, err)
+			}
+		}
+	}
+	for _, mode := range []string{"block", "log", "OFF", " monitor"} {
+		cfg := Default()
+		cfg.Sites[0].WAF.AttackGuard = mode
+		if err := Validate(&cfg); err == nil || !strings.Contains(err.Error(), "waf.attack_guard") {
+			t.Errorf("attack_guard=%q: expected field validation error, got %v", mode, err)
+		}
+	}
+	for _, limit := range []int{-1, 65537} {
+		cfg := Default()
+		cfg.Sites[0].WAF.Performance.MaxOriginInflight = limit
+		if err := Validate(&cfg); err == nil || !strings.Contains(err.Error(), "waf.performance.max_origin_inflight") {
+			t.Errorf("max_origin_inflight=%d: expected field validation error, got %v", limit, err)
+		}
+	}
+}
+
 func TestValidateBoundsSiteHeaderAndRewriteComplexity(t *testing.T) {
 	t.Run("header ceiling", func(t *testing.T) {
 		cfg := Default()

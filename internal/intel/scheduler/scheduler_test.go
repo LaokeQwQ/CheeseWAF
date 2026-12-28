@@ -110,6 +110,37 @@ func (s *recordingSink) delivered() []deliveredBatch {
 	return append([]deliveredBatch(nil), s.batches...)
 }
 
+type partialFailOnceSink struct {
+	mu        sync.Mutex
+	calls     int
+	err       error
+	stored    map[string]struct{}
+	delivered [][]feed.FeedItem
+}
+
+func (s *partialFailOnceSink) Deliver(_ context.Context, _ feed.Source, items []feed.FeedItem) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls++
+	if s.stored == nil {
+		s.stored = make(map[string]struct{})
+	}
+	if s.calls == 1 {
+		// Model a sink that durably writes part of a batch before a transient
+		// error. Retrying the complete batch must be safe and must not skip the
+		// not-yet-written entries.
+		if len(items) > 0 {
+			s.stored[items[0].ContentHash] = struct{}{}
+		}
+		return s.err
+	}
+	for _, item := range items {
+		s.stored[item.ContentHash] = struct{}{}
+	}
+	s.delivered = append(s.delivered, append([]feed.FeedItem(nil), items...))
+	return nil
+}
+
 func newRunner(t *testing.T, options Options) *Runner {
 	t.Helper()
 	runner, err := New(options)
@@ -415,6 +446,54 @@ func TestPollOnceReportsParseAndDeliveryFailures(t *testing.T) {
 			t.Fatalf("accepted = %d, want 0 on delivery failure", report.Results[0].Accepted)
 		}
 	})
+}
+
+func TestPollOnceRetriesEntireBatchAfterPartialSinkFailure(t *testing.T) {
+	provider := &fakeProvider{sources: []feed.Source{testSource("vendor")}}
+	fetcher := &fakeFetcher{fn: func(context.Context, Request) (Response, error) {
+		return Response{Body: []byte(testFeed)}, nil
+	}}
+	sinkErr := errors.New("temporary store failure")
+	sink := &partialFailOnceSink{err: sinkErr}
+	now := time.Date(2024, time.January, 2, 3, 0, 0, 0, time.UTC)
+	runner := newRunner(t, Options{
+		Config:   Config{Backoff: time.Second, Now: func() time.Time { return now }},
+		Provider: provider,
+		Fetcher:  fetcher,
+		Sink:     sink,
+	})
+
+	first, err := runner.PollOnce(context.Background())
+	if !errors.Is(err, sinkErr) || first.Results[0].Accepted != 0 {
+		t.Fatalf("first poll result=%+v err=%v, want failed unacknowledged delivery", first.Results[0], err)
+	}
+	if sink.calls != 1 || len(sink.stored) != 1 {
+		t.Fatalf("first sink call=%d stored=%d, want one partial durable write", sink.calls, len(sink.stored))
+	}
+
+	now = now.Add(time.Second)
+	second, err := runner.PollOnce(context.Background())
+	if err != nil {
+		t.Fatalf("retry poll: %v", err)
+	}
+	if second.Results[0].Accepted != 2 || second.Results[0].Rejected != 0 {
+		t.Fatalf("retry result = %+v, want the full two-item batch accepted", second.Results[0])
+	}
+	deliveredItems := 0
+	if len(sink.delivered) > 0 {
+		deliveredItems = len(sink.delivered[0])
+	}
+	if sink.calls != 2 || len(sink.stored) != 2 || len(sink.delivered) != 1 || deliveredItems != 2 {
+		t.Fatalf("retry sink state calls=%d stored=%d delivered=%d items=%d, want 2/2/1/2", sink.calls, len(sink.stored), len(sink.delivered), deliveredItems)
+	}
+
+	third, err := runner.PollOnce(context.Background())
+	if err != nil {
+		t.Fatalf("duplicate-only poll: %v", err)
+	}
+	if third.Results[0].Accepted != 0 || third.Results[0].Rejected != 2 || sink.calls != 2 {
+		t.Fatalf("duplicate-only result=%+v sink calls=%d, want 0 accepted, 2 rejected, no extra delivery", third.Results[0], sink.calls)
+	}
 }
 
 func TestPollOnceHonorsBackoff(t *testing.T) {

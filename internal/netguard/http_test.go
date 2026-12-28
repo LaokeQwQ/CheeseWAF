@@ -3,6 +3,8 @@ package netguard
 import (
 	"context"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -36,7 +38,7 @@ func TestValidateURLRejectsUnsafeEndpoints(t *testing.T) {
 
 func TestHTTPClientRejectsPrivateResolvedAddress(t *testing.T) {
 	client := NewHTTPClient(HTTPClientOptions{
-		Timeout: 100 * time.Millisecond,
+		Timeout: 5 * time.Second,
 		Resolver: func(context.Context, string, string) ([]net.IP, error) {
 			return []net.IP{net.ParseIP("10.0.0.8")}, nil
 		},
@@ -49,15 +51,27 @@ func TestHTTPClientRejectsPrivateResolvedAddress(t *testing.T) {
 }
 
 func TestHTTPClientAllowsPrivateWhenExplicit(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	host, port, err := net.SplitHostPort(server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
 	client := NewHTTPClient(HTTPClientOptions{
-		Timeout: 100 * time.Millisecond,
+		Timeout: 5 * time.Second,
 		Resolver: func(context.Context, string, string) ([]net.IP, error) {
-			return []net.IP{net.ParseIP("10.0.0.8")}, nil
+			return []net.IP{net.ParseIP(host)}, nil
 		},
 		Policy: URLPolicy{Purpose: "provider", AllowedSchemes: []string{"http", "https"}, AllowPrivate: true},
 	})
-	_, err := client.Get("http://intel.example.test:1/feed.json")
-	if err == nil || strings.Contains(err.Error(), "non-public IP") {
-		t.Fatalf("expected connection error after private IP was allowed, got %v", err)
+	resp, err := client.Get("http://intel.example.test:" + port + "/feed.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("expected success from the local test server, got %s", resp.Status)
 	}
 }

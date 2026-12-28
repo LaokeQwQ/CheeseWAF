@@ -1,6 +1,7 @@
+import { StrictMode } from 'react';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter } from 'react-router';
 import type { LoginCAPTCHAResponse, LoginOptions } from '../../types/api';
 
 const api = vi.hoisted(() => ({
@@ -36,6 +37,7 @@ vi.mock('react-i18next', () => ({
   }),
 }));
 
+import * as webauthn from '../../utils/webauthn';
 import LoginPage from './LoginPage';
 
 const options: LoginOptions = {
@@ -185,6 +187,158 @@ async function verifyCaptcha(receipt = 'captcha-receipt') {
   expect(document.querySelector('.auth-captcha-success-slot')).not.toBeNull();
 }
 
+describe('Sign-in frame', () => {
+  it('names the form, separates preferences, and remasks the password on focus exit', async () => {
+    renderLogin();
+    const form = await screen.findByRole('form', { name: 'login.heading' });
+    expect(screen.getByText('login.productType')).toBeTruthy();
+    expect(document.querySelector('.signin-drawing')?.getAttribute('aria-hidden')).toBe('true');
+    expect(form.contains(screen.getByRole('combobox', { name: 'system.theme' }))).toBe(false);
+    expect(form.contains(screen.getByRole('combobox', { name: 'system.language' }))).toBe(false);
+    const password = screen.getByLabelText('login.password') as HTMLInputElement;
+    expect(password.type).toBe('password');
+    expect(password.autocomplete).toBe('current-password');
+    fireEvent.change(password, { target: { value: 'display-only' } });
+    const toggle = screen.getByRole('button', { name: 'setup.showPassword' });
+    fireEvent.click(toggle);
+    expect(password.type).toBe('text');
+    expect(screen.getByRole('button', { name: 'setup.hidePassword' })).toBe(toggle);
+    fireEvent.blur(toggle, { relatedTarget: screen.getByRole('button', { name: 'login.submit' }) });
+    expect(password.type).toBe('password');
+    expect(password.value).toBe('display-only');
+    expect(api.login).not.toHaveBeenCalled();
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('honors a configured background image instead of layering brand art over it', async () => {
+    api.fetchLoginOptions.mockResolvedValue({
+      ...options,
+      background: { enabled: true, type: 'image', url: '/login.jpg' },
+    });
+    renderLogin();
+    await waitFor(() => expect(document.querySelector('.auth-background-image')).not.toBeNull());
+    expect(document.querySelector('.signin-drawing')).toBeNull();
+    expect(screen.getByRole('form', { name: 'login.heading' })).toBeTruthy();
+  });
+});
+
+describe('Sign-in actions', () => {
+  beforeEach(() => {
+    api.fetchLoginOptions.mockResolvedValue({ ...options, captcha: { ...options.captcha, enabled: false } });
+    api.fetchPasskeyOptions.mockResolvedValue({ enabled: true });
+  });
+
+  it('shows the separator only for an available alternative and marks only the active method busy', async () => {
+    reducedMotion = true;
+    vi.spyOn(webauthn, 'isPasskeySupported').mockReturnValue(true);
+    const passwordRequest = deferred<never>();
+    const passkeyRequest = deferred<never>();
+    api.login.mockReturnValueOnce(passwordRequest.promise);
+    api.beginPasskeyLogin.mockReturnValueOnce(passkeyRequest.promise);
+    renderLogin();
+    const passkey = await screen.findByRole('button', { name: 'login.passkey' });
+    const submit = screen.getByRole('button', { name: 'login.submit' });
+    expect(screen.getByText('login.or').nextElementSibling).toBe(passkey);
+    fillUsername();
+    fireEvent.change(screen.getByLabelText('login.password'), { target: { value: 'secret' } });
+    fireEvent.click(submit);
+    await waitFor(() => expect(api.login).toHaveBeenCalledTimes(1));
+    expect(submit.getAttribute('aria-busy')).toBe('true');
+    expect(passkey.getAttribute('aria-busy')).toBe('false');
+    expect(passkey.hasAttribute('disabled')).toBe(true);
+    expect(submit.querySelector('.animate-spin')).not.toBeNull();
+    expect(passkey.querySelector('.animate-spin')).toBeNull();
+    fireEvent.submit(screen.getByRole('form'));
+    expect(api.login).toHaveBeenCalledTimes(1);
+    await act(async () => passwordRequest.reject(new api.APIRequestError('INVALID_CREDENTIALS')));
+
+    fireEvent.click(passkey);
+    expect(passkey.getAttribute('aria-busy')).toBe('true');
+    expect(submit.getAttribute('aria-busy')).toBe('false');
+    expect(submit.hasAttribute('disabled')).toBe(true);
+    expect(passkey.querySelector('.animate-spin')).not.toBeNull();
+    expect(submit.querySelector('.animate-spin')).toBeNull();
+    await act(async () => passkeyRequest.reject(new api.APIRequestError('PASSKEY_DISABLED')));
+    expect(screen.queryByText('login.or')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'login.passkey' })).toBeNull();
+    expect(submit.hasAttribute('disabled')).toBe(false);
+  });
+
+  it('focuses one autofillable authenticator input and associates an invalid code with its error', async () => {
+    vi.spyOn(webauthn, 'isPasskeySupported').mockReturnValue(false);
+    api.login.mockRejectedValueOnce(new api.APIRequestError('TWO_FA_REQUIRED'))
+      .mockRejectedValueOnce(new api.APIRequestError('INVALID_TWO_FA_CODE'));
+    renderLogin();
+    await waitFor(() => expect(api.fetchPasskeyOptions).toHaveBeenCalledTimes(1));
+    expect(screen.queryByText('login.or')).toBeNull();
+    fillUsername();
+    fireEvent.change(screen.getByLabelText('login.password'), { target: { value: 'secret' } });
+    const submit = screen.getByRole('button', { name: 'login.submit' });
+    fireEvent.click(submit);
+    const code = await screen.findByRole('textbox', { name: 'login.totp' });
+    await waitFor(() => expect(document.activeElement).toBe(code));
+    expect(document.querySelectorAll('input[autocomplete="one-time-code"]')).toHaveLength(1);
+    expect(code.getAttribute('maxlength')).toBe('6');
+    expect(code.getAttribute('inputmode')).toBe('numeric');
+    expect(code.getAttribute('aria-invalid')).toBe('false');
+    expect(screen.queryByRole('alert')).toBeNull();
+
+    fireEvent.change(code, { target: { value: '012' } });
+    fireEvent.click(submit);
+    expect(screen.getByRole('alert').textContent).toBe('login.totpRequired');
+    expect(api.login).toHaveBeenCalledTimes(1);
+    fireEvent.change(code, { target: { value: '012345' } });
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(code.hasAttribute('aria-describedby')).toBe(false);
+    fireEvent.click(submit);
+    const error = await screen.findByRole('alert');
+    expect(api.login.mock.calls[1]?.[2]).toBe('012345');
+    expect(error.textContent).toBe('login.invalidTotp');
+    expect(code.getAttribute('aria-invalid')).toBe('true');
+    expect(code.getAttribute('aria-describedby')).toBe(error.id);
+    expect(document.activeElement).toBe(code);
+    expect((code as HTMLInputElement).selectionEnd).toBe(6);
+
+    fireEvent.change(code, { target: { value: '123456' } });
+    expect(code.getAttribute('aria-invalid')).toBe('false');
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('does not open a late two-factor prompt for a different account', async () => {
+    const first = deferred<never>();
+    api.login.mockReturnValueOnce(first.promise);
+    renderLogin();
+    await waitFor(() => expect(api.fetchPasskeyOptions).toHaveBeenCalledOnce());
+    fillUsername();
+    fireEvent.change(screen.getByLabelText('login.password'), { target: { value: 'test' } });
+    const submit = screen.getByRole('button', { name: 'login.submit' });
+    fireEvent.click(submit);
+    await waitFor(() => expect(api.login).toHaveBeenCalledOnce());
+    fireEvent.change(screen.getByLabelText('login.username'), { target: { value: 'Other' } });
+    await act(async () => first.reject(new api.APIRequestError('TWO_FA_REQUIRED')));
+    expect(screen.queryByLabelText('login.totp')).toBeNull();
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(submit.hasAttribute('disabled')).toBe(false);
+  });
+
+  it('discards the previous two-factor step and its value when switching accounts', async () => {
+    api.login.mockRejectedValue(new api.APIRequestError('TWO_FA_REQUIRED'));
+    renderLogin();
+    await waitFor(() => expect(api.fetchPasskeyOptions).toHaveBeenCalledTimes(1));
+    fillUsername();
+    fireEvent.change(screen.getByLabelText('login.password'), { target: { value: 'test' } });
+    const submit = screen.getByRole('button', { name: 'login.submit' });
+    fireEvent.click(submit);
+    fireEvent.change(await screen.findByLabelText('login.totp'), { target: { value: '012345' } });
+    fireEvent.change(screen.getByLabelText('login.username'), { target: { value: 'Other' } });
+    expect(screen.queryByLabelText('login.totp')).toBeNull();
+    fireEvent.click(submit);
+    const code = await screen.findByLabelText<HTMLInputElement>('login.totp');
+    expect(api.login.mock.calls[1][2]).toBeUndefined();
+    expect(code.value).toBe('');
+  });
+});
+
 describe('Login branding footer', () => {
   it('renders bottom-centered copyright and product version as plain text', async () => {
     api.fetchLoginOptions.mockResolvedValue({
@@ -231,14 +385,141 @@ describe('Login branding footer', () => {
 });
 
 describe('Login options errors', () => {
-  it('renders a typed gateway error with a dedicated icon and retry action', async () => {
-    api.fetchLoginOptions.mockRejectedValueOnce(new api.APIRequestError('gateway', 502));
+  const advance = async (ms: number) => {
+    await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  };
+
+  it('ignores an old failed load that resolves after a fresh sign-in screen is ready', async () => {
+    const delayed = deferred<LoginOptions>();
+    api.fetchLoginOptions.mockReturnValueOnce(delayed.promise).mockResolvedValue(options);
+    const old = renderLogin();
+    await waitFor(() => expect(api.fetchLoginOptions).toHaveBeenCalledTimes(1));
+    old.unmount();
+    render(<StrictMode><MemoryRouter><LoginPage /></MemoryRouter></StrictMode>);
+    await screen.findByText('Copyright © CheeseWAF. All rights reserved.');
+    await act(async () => delayed.reject(new api.APIRequestError('gateway', 502)));
+    expect(api.fetchLoginOptions).toHaveBeenCalledTimes(2);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(screen.getByText('Copyright © CheeseWAF. All rights reserved.')).toBeTruthy();
+  });
+
+  it('schedules exactly three retries, each five seconds from failure even with spinner feedback', async () => {
+    vi.useFakeTimers();
+    api.fetchLoginOptions.mockRejectedValue(new api.APIRequestError('gateway', 502));
+    render(<StrictMode><MemoryRouter><LoginPage /></MemoryRouter></StrictMode>);
+    await advance(0);
+    expect(api.fetchLoginOptions).toHaveBeenCalledTimes(1);
+    const alert = screen.getByRole('alert');
+    const message = alert.textContent;
+    expect(screen.queryByRole('timer')).toBeNull();
+    expect(alert.querySelector('.login-options-retry-status, .login-options-retry-track')).toBeNull();
+    for (const attempt of [1, 2, 3]) {
+      await advance(attempt === 1 ? 4999 : 4099);
+      expect(api.fetchLoginOptions).toHaveBeenCalledTimes(attempt);
+      expect(alert.querySelector('.animate-spin')).toBeNull();
+      await advance(1);
+      expect(api.fetchLoginOptions).toHaveBeenCalledTimes(attempt + 1);
+      expect(alert.textContent).toBe(message);
+      expect(alert.querySelector('.login-options-retry-button .animate-spin')).not.toBeNull();
+      await advance(900);
+    }
+    expect(alert.textContent).toBe(message);
+    expect(alert.querySelector('.animate-spin')).toBeNull();
+    expect(alert.querySelector('.login-options-retry-status, .login-options-retry-track')).toBeNull();
+    await advance(60_000);
+    expect(api.fetchLoginOptions).toHaveBeenCalledTimes(4);
+    expect(api.fetchPasskeyOptions).not.toHaveBeenCalled();
+    expect(api.login).not.toHaveBeenCalled();
+    expect(api.fetchLoginCaptcha).not.toHaveBeenCalled();
+    expect(api.verifyLoginCaptcha).not.toHaveBeenCalled();
+    expect(api.beginPasskeyLogin).not.toHaveBeenCalled();
+    expect(api.finishPasskeyLogin).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'common.retry' }));
+    await advance(60_000);
+    expect(api.fetchLoginOptions).toHaveBeenCalledTimes(5);
+    expect(screen.queryByRole('timer')).toBeNull();
+    api.fetchLoginOptions.mockResolvedValue(options);
+    fireEvent.click(screen.getByRole('button', { name: 'common.retry' }));
+    await advance(900);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(api.fetchPasskeyOptions).toHaveBeenCalledTimes(1);
+  });
+
+  it('stops on recovery and never submits form values on a background retry', async () => {
+    vi.useFakeTimers();
+    const next = deferred<LoginOptions>();
+    api.fetchLoginOptions.mockRejectedValueOnce(new Error('network')).mockReturnValueOnce(next.promise);
+    renderLogin();
+    await advance(0);
+    fillUsername();
+    fireEvent.change(screen.getByLabelText('login.password'), { target: { value: 'not submitted' } });
+    await advance(5000);
+    expect(api.fetchLoginOptions).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole('alert').getAttribute('aria-busy')).toBe('true');
+    await advance(12_000);
+    expect(api.fetchLoginOptions).toHaveBeenCalledTimes(2);
+    next.resolve({ ...options, captcha: { ...options.captcha, enabled: false } });
+    await advance(0);
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect((screen.getByRole('button', { name: 'login.submit' }) as HTMLButtonElement).disabled).toBe(false);
+    await advance(60_000);
+    expect(api.fetchLoginOptions).toHaveBeenCalledTimes(2);
+    expect(api.login).not.toHaveBeenCalled();
+    expect(api.fetchLoginCaptcha).not.toHaveBeenCalled();
+    expect(api.beginPasskeyLogin).not.toHaveBeenCalled();
+  });
+
+  it('replaces a scheduled retry with one manual request and waits for its failure before scheduling again', async () => {
+    vi.useFakeTimers();
+    const pending = deferred<LoginOptions>();
+    api.fetchLoginOptions.mockRejectedValueOnce(new Error('timeout')).mockReturnValueOnce(pending.promise);
+    renderLogin();
+    await advance(4200);
+    const manual = screen.getByRole('button', { name: 'common.retry' });
+    fireEvent.click(manual);
+    fireEvent.click(manual);
+    await advance(10_000);
+    expect(api.fetchLoginOptions).toHaveBeenCalledTimes(2);
+    pending.reject(new Error('timeout'));
+    await advance(4999);
+    expect(screen.queryByRole('timer')).toBeNull();
+    expect(screen.getByRole('alert').querySelector('.animate-spin')).toBeNull();
+    expect(api.fetchLoginOptions).toHaveBeenCalledTimes(2);
+    await advance(1);
+    expect(api.fetchLoginOptions).toHaveBeenCalledTimes(3);
+    await advance(899);
+    expect(screen.getByRole('alert').getAttribute('aria-busy')).toBe('true');
+    await advance(1);
+    expect(screen.queryByRole('alert')).toBeNull();
+    await advance(20_000);
+    expect(api.fetchLoginOptions).toHaveBeenCalledTimes(3);
+  });
+
+  it.each([1500, 5200])('cleans up retry and feedback timers when leaving at %i ms', async (at) => {
+    vi.useFakeTimers();
+    api.fetchLoginOptions.mockRejectedValue(new Error('network'));
+    const view = renderLogin();
+    await advance(at);
+    const attempts = api.fetchLoginOptions.mock.calls.length;
+    view.unmount();
+    await advance(30_000);
+    expect(api.fetchLoginOptions).toHaveBeenCalledTimes(attempts);
+  });
+
+  it('renders a short localized gateway error instead of the full API message', async () => {
+    api.fetchLoginOptions.mockRejectedValueOnce(new api.APIRequestError('控制台 API 网关无法连接后端服务（HTTP 502），请检查服务或代理配置。', 502));
     renderLogin();
 
     expect(await screen.findByText('login.optionsError.gateway.title')).toBeTruthy();
     const alert = document.querySelector('.login-options-error-gateway');
     expect(alert).not.toBeNull();
     expect(alert?.querySelector('.login-options-error-icon svg')).not.toBeNull();
+    expect(alert?.querySelector('p')?.textContent).toBe('login.optionsError.gateway.detail');
+    const zhCN = (await import('../../i18n/locales/zh-CN')).default;
+    const enUS = (await import('../../i18n/locales/en-US')).default;
+    expect(zhCN.login.optionsError.gateway.detail).toBe('控制台 API 网关无法连接后端服务（HTTP 502）');
+    expect(enUS.login.optionsError.gateway.detail).toBe('The console API gateway could not reach the backend (HTTP 502)');
     expect(screen.getByRole('button', { name: 'common.retry' })).toBeTruthy();
   });
 
@@ -250,6 +531,7 @@ describe('Login options errors', () => {
     renderLogin();
 
     const retryButton = await screen.findByRole('button', { name: 'common.retry' });
+    expect(retryButton.getAttribute('type')).toBe('button');
     fireEvent.click(retryButton);
 
     await waitFor(() => {
@@ -257,8 +539,12 @@ describe('Login options errors', () => {
       expect(alert).not.toBeNull();
       expect(alert?.className).toContain('login-options-error-loading');
       expect(alert?.getAttribute('aria-busy')).toBe('true');
-      expect(screen.getByText('login.optionsError.retrying.title')).toBeTruthy();
-      expect((screen.getByRole('button', { name: 'common.retry' }) as HTMLButtonElement).disabled).toBe(true);
+      expect(screen.getByText('login.optionsError.gateway.title')).toBeTruthy();
+      const retryingButton = screen.getByRole('button', { name: 'common.retry' }) as HTMLButtonElement;
+      expect(retryingButton).toBe(retryButton);
+      expect(retryingButton.getAttribute('aria-busy')).toBe('true');
+      expect(retryingButton.disabled).toBe(true);
+      expect(retryingButton.querySelector('.animate-spin')).not.toBeNull();
     });
 
     retry.resolve(options);
@@ -267,6 +553,14 @@ describe('Login options errors', () => {
 });
 
 describe('Login background motion preference', () => {
+  it('renders the decorative globe without a playback control', async () => {
+    renderLogin();
+    await screen.findByRole('form', { name: 'login.heading' });
+    const art = document.querySelector('.signin-identity');
+    expect(art?.querySelector('.signin-drawing canvas')).not.toBeNull();
+    expect(art?.querySelector('button')).toBeNull();
+  });
+
   const videoBackgroundOptions: LoginOptions = {
     ...options,
     captcha: { ...options.captcha, enabled: false },
@@ -336,6 +630,8 @@ describe('Login Cap CAPTCHA provider', () => {
       if (!element) throw new Error('Cap widget not loaded');
       return element;
     });
+    expect(screen.getByRole('dialog').textContent).toContain('login.capVerifyAriaLabel');
+    expect(screen.queryByText('login.captchaWidgetHint')).toBeNull();
     expect(widget.getAttribute('data-cap-api-endpoint')).toBe('https://cap.example.test/api');
     expect(window.CAP_CUSTOM_WASM_URL).toBe('https://cap.example.test/assets/cap.wasm');
     expect(window.CAP_CUSTOM_HASHWX_URL).toBe('https://cap.example.test/assets/hashwx.wasm');
@@ -420,7 +716,7 @@ describe('Login Cap CAPTCHA provider', () => {
   });
 });
 
-describe('Login slider keyboard controls', () => {
+describe('Login slider controls', () => {
   async function openSlider() {
     api.fetchLoginCaptcha.mockResolvedValue(captcha('keyboard-token'));
     renderLogin();
@@ -429,6 +725,72 @@ describe('Login slider keyboard controls', () => {
     fireEvent.click(gate);
     return screen.findByRole('slider');
   }
+
+  it('returns focus to the gate and issues only one replacement when reopening via submit', async () => {
+    const slider = await openSlider();
+    const gate = screen.getByRole('button', { name: /login\.captchaState\.ready/ });
+    expect(gate.getAttribute('aria-expanded')).toBe('true');
+    fireEvent.keyDown(slider, { key: 'Escape' });
+    await waitFor(() => expect(document.activeElement).toBe(gate));
+    expect(gate.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.change(screen.getByLabelText('login.password'), { target: { value: 'test' } });
+    fireEvent.click(screen.getByRole('button', { name: 'login.submit' }));
+    expect(await screen.findByRole('slider')).toBeTruthy();
+    expect(api.fetchLoginCaptcha).toHaveBeenCalledTimes(2);
+    expect(api.login).not.toHaveBeenCalled();
+  });
+
+  it('pauses all slider input during refresh and lets the user retry a failed load in place', async () => {
+    const thumb = await openSlider();
+    const track = thumb.closest<HTMLElement>('.auth-slider-track')!;
+    track.setPointerCapture = vi.fn();
+    const refresh = screen.getByRole('button', { name: 'login.captchaRefresh' });
+    const replacement = deferred<LoginCAPTCHAResponse>();
+    api.fetchLoginCaptcha.mockReturnValueOnce(replacement.promise);
+    fireEvent.keyDown(thumb, { key: 'End' });
+    fireEvent.click(refresh);
+    expect(refresh.getAttribute('aria-busy')).toBe('true');
+    expect(thumb.getAttribute('aria-disabled')).toBe('true');
+    fireEvent.pointerDown(thumb, { pointerId: 1, clientX: 10 });
+    fireEvent.keyDown(thumb, { key: 'End' });
+    fireEvent.keyDown(thumb, { key: 'Enter' });
+    expect(track.setPointerCapture).not.toHaveBeenCalled();
+    expect(thumb.getAttribute('aria-valuenow')).toBe('0');
+    expect(api.verifyLoginCaptcha).not.toHaveBeenCalled();
+
+    await act(async () => replacement.reject(new Error('offline')));
+    expect(screen.getByRole('dialog').textContent).toContain('login.captchaUnavailable');
+    expect(screen.queryByRole('slider')).toBeNull();
+    const retry = screen.getByRole('button', { name: 'login.captchaRefresh' });
+    expect(document.activeElement).toBe(retry);
+    const retried = deferred<LoginCAPTCHAResponse>();
+    api.fetchLoginCaptcha.mockReturnValueOnce(retried.promise);
+    fireEvent.click(retry);
+    expect(screen.queryByRole('slider')).toBeNull();
+    expect(screen.getByRole('button', { name: 'login.captchaModalClose' })).toBeTruthy();
+    await act(async () => retried.resolve(captcha('recovered')));
+    const next = await screen.findByRole('slider');
+    expect(next.getAttribute('aria-disabled')).toBe('false');
+    expect(document.activeElement).toBe(next);
+    expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('uses the rendered track dimensions once per drag and cancels without submitting', async () => {
+    const thumb = await openSlider();
+    const track = thumb.closest<HTMLElement>('.auth-slider-track')!;
+    track.setPointerCapture = vi.fn();
+    const trackRect = vi.spyOn(track, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 20, 181, 40));
+    const thumbRect = vi.spyOn(thumb, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 20, 42, 36));
+    fireEvent.pointerDown(thumb, { pointerId: 1, clientX: 20, clientY: 40 });
+    fireEvent.pointerMove(track, { pointerId: 1, clientX: 50, clientY: 40 });
+    fireEvent.pointerMove(track, { pointerId: 1, clientX: 70, clientY: 40 });
+    expect(thumb.getAttribute('aria-valuenow')).toBe('100');
+    expect(trackRect).toHaveBeenCalledTimes(1);
+    expect(thumbRect).toHaveBeenCalledTimes(1);
+    fireEvent.pointerCancel(track, { pointerId: 1 });
+    expect(thumb.getAttribute('aria-valuenow')).toBe('0');
+    expect(api.verifyLoginCaptcha).not.toHaveBeenCalled();
+  });
 
   it('supports coarse page steps and one-pixel arrow adjustment with synchronized ARIA values', async () => {
     const slider = await openSlider();
@@ -772,6 +1134,8 @@ describe('Login CAPTCHA username binding', () => {
     await waitFor(() => expect(api.fetchLoginCaptcha).toHaveBeenCalledTimes(2));
     expect(screen.getByRole('button', { name: /login\.captchaState\.ready/ })).toBeTruthy();
     expect(screen.queryByText('login.captchaWidgetVerified')).toBeNull();
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull());
+    expect(document.activeElement).toBe(screen.getByLabelText('login.totp'));
   });
 
   it('keeps a stable hook order when a successful login completes cookie session', async () => {
@@ -785,6 +1149,8 @@ describe('Login CAPTCHA username binding', () => {
     fireEvent.click(screen.getByRole('button', { name: 'login.submit' }));
 
     await waitFor(() => expect(api.login).toHaveBeenCalledTimes(1));
+    expect(screen.getByRole('button', { name: 'login.signedIn' }).getAttribute('data-success')).toBe('true');
+    expect(screen.getByText('login.success').getAttribute('role')).toBe('status');
     // Session JWT is HttpOnly; localStorage must not hold session tokens.
     expect(localStorage.getItem('cheesewaf-token')).toBeNull();
   });

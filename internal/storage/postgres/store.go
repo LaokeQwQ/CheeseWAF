@@ -26,7 +26,7 @@ var (
 	ErrSchemaTooNew = errors.New("newer management PostgreSQL schema version")
 )
 
-const schemaVersion = 2
+const schemaVersion = 4
 
 const (
 	defaultMaxOpenConns    = 8
@@ -39,19 +39,21 @@ const (
 // connection pooling; transaction boundaries in this adapter provide the
 // atomic identity, epoch, and session semantics.
 type Store struct {
-	db       *sql.DB
-	roleKeys map[string]struct{}
-	roleMu   sync.RWMutex
+	db           *sql.DB
+	roleKeys     map[string]struct{}
+	roleMu       sync.RWMutex
+	sqliteCompat bool // test adapter: the PostgreSQL SQL is exercised on SQLite fixtures.
 }
 
 var _ storage.Store = (*Store)(nil)
+var _ storage.ReviewAutomaticClaimStore = (*Store)(nil)
 
 func New(db *sql.DB) (*Store, error) {
 	if db == nil {
 		return nil, ErrInvalidStore
 	}
 	configurePool(db)
-	return &Store{db: db, roleKeys: cloneRoleKeys(defaultRoleKeys)}, nil
+	return &Store{db: db, roleKeys: cloneRoleKeys(defaultRoleKeys), sqliteCompat: isSQLiteDriver(db)}, nil
 }
 
 // NewWithRoles accepts the exact keys from the active apisec.permissions map.
@@ -69,7 +71,14 @@ func NewWithRoles(db *sql.DB, permissions map[string][]string) (*Store, error) {
 	if len(keys) == 0 {
 		keys = cloneRoleKeys(defaultRoleKeys)
 	}
-	return &Store{db: db, roleKeys: keys}, nil
+	return &Store{db: db, roleKeys: keys, sqliteCompat: isSQLiteDriver(db)}, nil
+}
+
+func isSQLiteDriver(db *sql.DB) bool {
+	if db == nil || db.Driver() == nil {
+		return false
+	}
+	return strings.Contains(strings.ToLower(fmt.Sprintf("%T", db.Driver())), "sqlite")
 }
 
 var defaultRoleKeys = map[string]struct{}{"admin": {}, "readonly": {}}
@@ -214,6 +223,15 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return fmt.Errorf("%w: database=%d supported=%d", ErrSchemaTooNew, version, schemaVersion)
 	}
 	if version < schemaVersion {
+		// The new provenance flag defaults to false for existing claims. Their
+		// owner type was not persisted, so startup must not reinterpret an
+		// unknown (possibly manual) decision as an AutoAgree authorization.
+		// Preserve in-flight owners from the previous binary during a rolling
+		// upgrade. Their old token remains valid for one lease interval; a later
+		// owner can then reclaim it with a fresh fencing token.
+		if _, err := tx.ExecContext(ctx, `UPDATE review_items SET decision_claim_expires_at=$1 WHERE decision_claim<>'' AND decision_claim_expires_at IS NULL`, time.Now().UTC().Add(storage.ReviewDecisionClaimLease)); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE cheesewaf_storage_schema SET version=$1, updated_at=now() WHERE id=1`, schemaVersion); err != nil {
 			return err
 		}
@@ -229,7 +247,7 @@ var migrationStatements = []string{
 	`CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'admin', two_fa_enabled BOOLEAN NOT NULL DEFAULT FALSE, two_fa_secret TEXT NOT NULL DEFAULT '', created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL, credential_epoch BIGINT NOT NULL DEFAULT 0 CHECK (credential_epoch >= 0))`,
 	`CREATE TABLE IF NOT EXISTS admin_sessions (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, username TEXT NOT NULL, role TEXT NOT NULL, issued_at TIMESTAMPTZ NOT NULL, expires_at TIMESTAMPTZ NOT NULL, revoked_at TIMESTAMPTZ NULL, created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL, credential_epoch BIGINT NOT NULL DEFAULT 0 CHECK (credential_epoch >= 0))`,
 	`CREATE TABLE IF NOT EXISTS notifications (id TEXT PRIMARY KEY, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, type TEXT NOT NULL DEFAULT 'info', title TEXT NOT NULL, message TEXT NOT NULL DEFAULT '', target TEXT NOT NULL DEFAULT '', is_read BOOLEAN NOT NULL DEFAULT FALSE, is_pinned BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL, updated_at TIMESTAMPTZ NOT NULL)`,
-	`CREATE TABLE IF NOT EXISTS review_items (id TEXT PRIMARY KEY, trace_id TEXT NOT NULL DEFAULT '', site_id TEXT NOT NULL DEFAULT '', client_ip TEXT NOT NULL DEFAULT '', method TEXT NOT NULL DEFAULT '', uri TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '', severity TEXT NOT NULL DEFAULT '', payload TEXT NOT NULL DEFAULT '', protection_level INTEGER NOT NULL DEFAULT 0, shape TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '', param_name TEXT NOT NULL DEFAULT '', fingerprint TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending', ai_verdict TEXT NOT NULL DEFAULT '', decided_by_subject TEXT NOT NULL DEFAULT '', decided_by_name TEXT NOT NULL DEFAULT '', decided_by_role TEXT NOT NULL DEFAULT '', decided_at TIMESTAMPTZ NULL, decision TEXT NOT NULL DEFAULT '', applied_rule_id TEXT NOT NULL DEFAULT '', decision_claim TEXT NOT NULL DEFAULT '', created_at TIMESTAMPTZ NOT NULL)`,
+	`CREATE TABLE IF NOT EXISTS review_items (id TEXT PRIMARY KEY, trace_id TEXT NOT NULL DEFAULT '', site_id TEXT NOT NULL DEFAULT '', client_ip TEXT NOT NULL DEFAULT '', method TEXT NOT NULL DEFAULT '', uri TEXT NOT NULL DEFAULT '', category TEXT NOT NULL DEFAULT '', severity TEXT NOT NULL DEFAULT '', payload TEXT NOT NULL DEFAULT '', protection_level INTEGER NOT NULL DEFAULT 0, shape TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '', param_name TEXT NOT NULL DEFAULT '', fingerprint TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'pending', ai_verdict TEXT NOT NULL DEFAULT '', decided_by_subject TEXT NOT NULL DEFAULT '', decided_by_name TEXT NOT NULL DEFAULT '', decided_by_role TEXT NOT NULL DEFAULT '', decided_at TIMESTAMPTZ NULL, decision TEXT NOT NULL DEFAULT '', applied_rule_id TEXT NOT NULL DEFAULT '', decision_claim TEXT NOT NULL DEFAULT '', decision_claim_expires_at TIMESTAMPTZ NULL, decision_claim_auto BOOLEAN NOT NULL DEFAULT FALSE, created_at TIMESTAMPTZ NOT NULL)`,
 	`CREATE TABLE IF NOT EXISTS site_promotes (site_id TEXT PRIMARY KEY, until_at TIMESTAMPTZ NOT NULL)`,
 	`CREATE TABLE IF NOT EXISTS totp_consumed (user_id TEXT NOT NULL, counter BIGINT NOT NULL, expires_at TIMESTAMPTZ NOT NULL, created_at TIMESTAMPTZ NOT NULL, PRIMARY KEY(user_id,counter))`,
 	`CREATE TABLE IF NOT EXISTS user_username_repairs (id TEXT PRIMARY KEY, user_id TEXT NOT NULL, old_username TEXT NOT NULL, new_username TEXT NOT NULL, actor TEXT NOT NULL, reason TEXT NOT NULL, revoked_sessions BIGINT NOT NULL, created_at TIMESTAMPTZ NOT NULL)`,
@@ -261,6 +279,8 @@ var migrationStatements = []string{
 	`ALTER TABLE review_items ADD COLUMN IF NOT EXISTS param_name TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE review_items ADD COLUMN IF NOT EXISTS fingerprint TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE review_items ADD COLUMN IF NOT EXISTS decision_claim TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE review_items ADD COLUMN IF NOT EXISTS decision_claim_expires_at TIMESTAMPTZ NULL`,
+	`ALTER TABLE review_items ADD COLUMN IF NOT EXISTS decision_claim_auto BOOLEAN NOT NULL DEFAULT FALSE`,
 	`CREATE INDEX IF NOT EXISTS idx_rules_site_id ON rules(site_id)`,
 	`CREATE INDEX IF NOT EXISTS idx_users_username ON users(username)`,
 	`CREATE INDEX IF NOT EXISTS idx_admin_sessions_user_id ON admin_sessions(user_id)`,

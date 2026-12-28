@@ -27,9 +27,9 @@ import {
   Textarea,
   toast,
 } from '@/components/ui';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { replaceEqualDeep, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Copy, Database, Image, KeyRound, MapPinned, Plus, ServerCog, ShieldAlert, Trash2 } from 'lucide-react';
-import { useMemo, useState, type ReactNode } from 'react';
+import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   createManagementAPIToken,
@@ -40,7 +40,6 @@ import {
   updateSystemConfig,
 } from '../../api/client';
 import QueryErrorState from '../../components/QueryErrorState';
-import { useServerDraft } from '../../hooks/useServerDraft';
 import { ensureLanguage } from '../../i18n';
 import { useAppStore, type Language } from '../../stores';
 import { themeOptions, type ThemeName } from '../../themes/tokens';
@@ -48,6 +47,28 @@ import type { APISecAuthConfig, APISecAuthEndpointPolicyConfig, ManagementAPICon
 import { durationMilliseconds, durationSeconds, fallbackSystem, millisecondsToDuration, normalizeSystem, secondsToDuration, timeSyncQueryKey } from './systemModel';
 import TimeSyncPanel from './TimeSyncPanel';
 import './SystemPage.module.css';
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+// Each tab submits part of the configuration, but receives the whole object.
+// For submitted fields compare against what was sent; elsewhere compare against
+// the last server value. Ordered lists are edited as a unit, not by index.
+function keepUnsaved<T>(base: T, draft: T, fresh: T, submitted?: unknown): T {
+  const expected = submitted === undefined ? base : submitted;
+  if (Object.is(draft, expected)) return fresh;
+  if (Array.isArray(draft)) return replaceEqualDeep(expected, draft) === expected ? fresh : draft;
+  if (!isRecord(base) || !isRecord(draft)) return draft;
+  if (!isRecord(fresh)) return fresh;
+
+  const merged: Record<string, unknown> = { ...fresh };
+  for (const [key, value] of Object.entries(draft)) {
+    const next = keepUnsaved(base[key], value, fresh[key], isRecord(submitted) ? submitted[key] : undefined);
+    if (!Object.is(next, fresh[key])) merged[key] = next;
+  }
+  return merged as T;
+}
 
 export default function SystemPage() {
   const { t } = useTranslation();
@@ -65,14 +86,26 @@ export default function SystemPage() {
   const systemQuery = useQuery({ queryKey: ['system'], queryFn: fetchSystemConfig, retry: false });
   const { data } = systemQuery;
   const apiTokensQuery = useQuery({ queryKey: ['management-api-tokens'], queryFn: fetchManagementAPITokens, retry: false });
-  const serverSystem = useMemo(() => (data ? normalizeSystem(data) : undefined), [data]);
-  const { draft, setDraft, markClean } = useServerDraft(serverSystem);
-  const system = draft ?? fallbackSystem;
+  const serverSystem = useMemo(() => (data ? normalizeSystem(data) : fallbackSystem), [data]);
+  const [{ draft: system }, setForm] = useState({ base: serverSystem, draft: serverSystem });
+  useEffect(() => {
+    setForm((current) => {
+      if (current.base === serverSystem) return current;
+      const draft = current.base === fallbackSystem || serverSystem === fallbackSystem
+        ? serverSystem
+        : keepUnsaved(current.base, current.draft, serverSystem);
+      return { base: serverSystem, draft };
+    });
+  }, [serverSystem]);
+  const setDraft = (edit: (current: SystemConfig) => SystemConfig) => {
+    setForm(({ base, draft }) => ({ base, draft: edit(draft) }));
+  };
 
   const saveMutation = useMutation({
     mutationFn: updateSystemConfig,
-    onSuccess: (saved) => {
-      markClean(normalizeSystem(saved));
+    onSuccess: (saved, submitted) => {
+      const fresh = normalizeSystem(saved);
+      setForm(({ base, draft }) => ({ base: fresh, draft: keepUnsaved(base, draft, fresh, submitted) }));
       queryClient.invalidateQueries({ queryKey: ['system'] });
       queryClient.invalidateQueries({ queryKey: timeSyncQueryKey });
       queryClient.invalidateQueries({ queryKey: ['management-api-tokens'] });
@@ -90,11 +123,9 @@ export default function SystemPage() {
     onError: (error) => toast.error(error.message),
   });
 
-  const baseSystem = (current: SystemConfig | undefined) => current ?? fallbackSystem;
-  const patchSystem = (patch: Partial<SystemConfig>) => setDraft((current) => normalizeSystem({ ...baseSystem(current), ...patch }));
+  const patchSystem = (patch: Partial<SystemConfig>) => setDraft((current) => normalizeSystem({ ...current, ...patch }));
   const patchConsoleLogin = (patch: Partial<SystemConfig['console']['login']>) => {
-    setDraft((current) => {
-      const next = baseSystem(current);
+    setDraft((next) => {
       return normalizeSystem({
         ...next,
         console: {
@@ -108,8 +139,7 @@ export default function SystemPage() {
     });
   };
   const patchConsoleMap = (patch: Partial<SystemConfig['console']['map']>) => {
-    setDraft((current) => {
-      const next = baseSystem(current);
+    setDraft((next) => {
       return normalizeSystem({
         ...next,
         console: {
@@ -131,8 +161,7 @@ export default function SystemPage() {
     });
   };
   const patchStorage = <K extends keyof SystemConfig['storage']>(key: K, patch: Partial<SystemConfig['storage'][K]>) => {
-    setDraft((current) => {
-      const next = baseSystem(current);
+    setDraft((next) => {
       return {
         ...next,
         storage: {
@@ -146,8 +175,7 @@ export default function SystemPage() {
     });
   };
   const patchTimeSync = (patch: Partial<NonNullable<SystemConfig['time_sync']>>) => {
-    setDraft((current) => {
-      const next = baseSystem(current);
+    setDraft((next) => {
       return normalizeSystem({
         ...next,
         time_sync: next.time_sync ? { ...next.time_sync, ...patch } : undefined,
@@ -158,14 +186,12 @@ export default function SystemPage() {
   const managementAPI = useMemo(() => readManagementAPI(system), [system]);
   const apiTokens = apiTokensQuery.data?.items ?? (apiTokensQuery.isError ? [] : (managementAPI.tokens ?? []));
   const patchAPISec = (patch: Partial<SystemConfig['apisec']>) => {
-    setDraft((current) => {
-      const next = baseSystem(current);
+    setDraft((next) => {
       return normalizeSystem({ ...next, apisec: { ...next.apisec, ...patch } });
     });
   };
   const patchAPIAuth = (patch: Partial<APISecAuthConfig>) => {
-    setDraft((current) => {
-      const next = baseSystem(current);
+    setDraft((next) => {
       const auth = readAPIAuth(next);
       return normalizeSystem({
         ...next,
@@ -177,8 +203,7 @@ export default function SystemPage() {
     });
   };
   const patchManagementAPI = (patch: Partial<ManagementAPIConfig>) => {
-    setDraft((current) => {
-      const next = baseSystem(current);
+    setDraft((next) => {
       const management = readManagementAPI(next);
       return normalizeSystem({
         ...next,
@@ -304,7 +329,7 @@ export default function SystemPage() {
                     <label>
                       <span>{t('system.theme')}</span>
                       <Select value={theme} onValueChange={(value) => setTheme(value as ThemeName)}>
-                        <SelectTrigger><SelectValue /></SelectTrigger>
+                        <SelectTrigger data-preference="theme"><SelectValue /></SelectTrigger>
                         <SelectContent>
                           {themeOptions.map((option) => <SelectItem key={option.value} value={option.value}>{t(option.labelKey)}</SelectItem>)}
                         </SelectContent>

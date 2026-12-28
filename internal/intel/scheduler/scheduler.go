@@ -168,9 +168,9 @@ func (f SourceProviderFunc) Sources(ctx context.Context) ([]feed.Source, error) 
 // parallel.
 //
 // A delivery error is reported as a source failure and triggers backoff. The
-// batch is not retried automatically because the deduplication state has
-// already advanced; an embedder that needs durable delivery should persist
-// items inside Deliver before acknowledging them.
+// next poll may retry the same batch, so delivery should be idempotent. An
+// embedder that needs durable delivery must persist all items inside Deliver
+// before acknowledging them.
 type Sink interface {
 	Deliver(ctx context.Context, source feed.Source, items []feed.FeedItem) error
 }
@@ -477,20 +477,19 @@ func (r *Runner) pollSource(ctx context.Context, source feed.Source) Result {
 	}
 
 	sequence := r.nextSequence(source.ID)
-	accepted, rejected := r.dedupe.Filter(source.ID, sequence, items)
+	accepted, rejected, deliveryErr := r.dedupe.FilterWithCommit(source.ID, sequence, items, func(accepted []feed.FeedItem) error {
+		return r.sink.Deliver(ctx, source, accepted)
+	})
 	result.Sequence = sequence
 	result.Rejected = len(rejected)
-
-	if len(accepted) > 0 {
-		if err := r.sink.Deliver(ctx, source, accepted); err != nil {
-			if ctx.Err() != nil {
-				result.Err = ctx.Err()
-				return result
-			}
-			r.recordFailure(source.ID, now)
-			result.Err = fmt.Errorf("%w: source %q: deliver: %w", ErrSource, source.ID, err)
+	if deliveryErr != nil {
+		if ctx.Err() != nil {
+			result.Err = ctx.Err()
 			return result
 		}
+		r.recordFailure(source.ID, now)
+		result.Err = fmt.Errorf("%w: source %q: deliver: %w", ErrSource, source.ID, deliveryErr)
+		return result
 	}
 	r.recordSuccess(source.ID, response.ETag, response.LastModified)
 	result.Accepted = len(accepted)

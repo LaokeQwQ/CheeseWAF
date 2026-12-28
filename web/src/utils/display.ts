@@ -2,22 +2,28 @@ import type { Translator } from '@/i18n';
 
 const categoryKeys: Record<string, string> = {
   acl: 'securityCategories.acl',
+  apisec: 'securityCategories.apiSecurity',
   bot: 'securityCategories.bot',
   challenge: 'securityActions.challenge',
   custom_rule: 'securityCategories.customRule',
   detection_budget: 'securityCategories.detectionBudget',
+  detection_incomplete: 'securityCategories.detectionIncomplete',
+  exposure: 'securityCategories.exposure',
   geoip: 'securityCategories.geoip',
+  origin_capacity: 'securityCategories.originCapacity',
   lfi: 'securityCategories.lfi',
   nosqli: 'securityCategories.nosqli',
   pass: 'securityActions.pass',
   ratelimit: 'securityCategories.ratelimit',
   rce: 'securityCategories.rce',
   response: 'securityCategories.response',
+  shellshock: 'securityCategories.shellshock',
   semantic: 'securityCategories.semantic',
   sqli: 'securityCategories.sqli',
   ssrf: 'securityCategories.ssrf',
   ssti: 'securityCategories.ssti',
   threat_intel: 'securityCategories.threatIntel',
+  tamper: 'securityCategories.tamper',
   unknown: 'securityCategories.unknown',
   xss: 'securityCategories.xss',
   webshell: 'securityCategories.webshell',
@@ -28,6 +34,7 @@ const categoryKeys: Record<string, string> = {
   fingerprint: 'securityCategories.fingerprint',
   api_security: 'securityCategories.apiSecurity',
   request_too_large: 'securityCategories.requestTooLarge',
+  waiting_room: 'securityCategories.waitingRoom',
 };
 
 const severityKeys: Record<string, string> = {

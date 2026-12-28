@@ -1,6 +1,6 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
-import { MemoryRouter, Route, Routes } from 'react-router-dom';
+import { MemoryRouter, Route, Routes } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Site } from '../../types/api';
 
@@ -37,8 +37,8 @@ vi.mock('react-i18next', () => ({
   useTranslation: () => ({ t: (key: string) => key }),
 }));
 
-vi.mock('react-router-dom', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('react-router-dom')>();
+vi.mock('react-router', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('react-router')>();
   return {
     ...actual,
     useNavigate: () => navigateMock,
@@ -167,8 +167,83 @@ describe('SiteDetailPage save success', () => {
 
     await renameAndSave('renamed-site');
     await waitFor(() => expect(apiMocks.updateSite).toHaveBeenCalledTimes(1));
-    const protection = JSON.parse(JSON.stringify(apiMocks.updateSite.mock.calls[0]?.[1].advanced.protection));
-    for (const key of ['bot', 'ratelimit', 'acl', 'apisec']) expect(protection).not.toHaveProperty(key);
+    const { origin, protection } = JSON.parse(JSON.stringify(apiMocks.updateSite.mock.calls[0]?.[1].advanced));
+    expect(origin).not.toHaveProperty('max_origin_inflight');
+    for (const key of ['bot', 'ratelimit', 'acl', 'apisec', 'attack_guard']) expect(protection).not.toHaveProperty(key);
+  });
+
+  it.each([0, 65536])('saves an origin concurrency limit of %i even when the WAF is off', async (limit) => {
+    const initial = makeSite('initial-site');
+    initial.waf_mode = 'off';
+    initial.advanced.origin.max_origin_inflight = 32;
+    apiMocks.fetchSite.mockResolvedValue(initial);
+    apiMocks.updateSite.mockResolvedValue(initial);
+    renderSiteDetail();
+    const input = await screen.findByRole<HTMLInputElement>('spinbutton', { name: /sites.maxOriginInflight/ });
+    expect(input.value).toBe('32');
+    fireEvent.change(input, { target: { value: String(limit) } });
+    fireEvent.click(screen.getByRole('button', { name: 'common.save' }));
+
+    await waitFor(() => expect(apiMocks.updateSite).toHaveBeenCalledTimes(1));
+    const payload = apiMocks.updateSite.mock.calls[0]?.[1];
+    expect(payload.advanced.origin.max_origin_inflight).toBe(limit);
+    expect(payload.waf_mode).toBe('off');
+  });
+
+  it('shows an omitted origin limit as zero and rejects invalid edits before save', async () => {
+    apiMocks.fetchSite.mockResolvedValue(makeSite('initial-site'));
+    renderSiteDetail();
+    const input = await screen.findByRole<HTMLInputElement>('spinbutton', { name: /sites.maxOriginInflight/ });
+    expect(input.value).toBe('0');
+    const save = screen.getByRole('button', { name: 'common.save' });
+    for (const value of ['-1', '65537', '1.5', '']) {
+      toastMocks.warning.mockClear();
+      fireEvent.change(input, { target: { value } });
+      fireEvent.click(save);
+      expect(toastMocks.warning).toHaveBeenCalledWith('sites.validationOriginInflight');
+    }
+    expect(apiMocks.updateSite).not.toHaveBeenCalled();
+  });
+
+  it('keeps semantic webshell detection opt-in when editing the guard', async () => {
+    const initial = makeInheritedProtectionSite();
+    apiMocks.fetchSite.mockResolvedValue(initial);
+    apiMocks.updateSite.mockResolvedValue(initial);
+    renderSiteDetail();
+    await openProtectionTab();
+
+    const webshell = screen.getByRole('switch', { name: 'securityCategories.webshell' });
+    expect(webshell.getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(webshell);
+    await selectProtectionValue('sites.attackGuard', 'sites.attackGuardMonitor');
+    fireEvent.click(screen.getByRole('button', { name: 'common.save' }));
+    await waitFor(() => expect(apiMocks.updateSite).toHaveBeenCalledTimes(1));
+    expect(apiMocks.updateSite.mock.calls[0]?.[1].advanced.protection).toEqual({
+      ...initial.advanced.protection,
+      semantic_webshell: true,
+      attack_guard: 'monitor',
+    });
+  });
+
+  it.each([
+    ['', 'monitor', 'sites.attackGuardMonitor'],
+    ['inherit', 'off', 'sites.modeOff'],
+    ['off', 'inherit', 'sites.attackGuardInherit'],
+  ] as const)('changes attack guard from %j to %s without changing semantic detectors', async (from, to, label) => {
+    const initial = makeInheritedProtectionSite();
+    initial.advanced.protection.attack_guard = from;
+    apiMocks.fetchSite.mockResolvedValue(initial);
+    apiMocks.updateSite.mockResolvedValue(initial);
+    renderSiteDetail();
+    await openProtectionTab();
+
+    expect(protectionSelect('sites.attackGuard').textContent).toBe(from === 'off' ? 'sites.modeOff' : 'sites.attackGuardInherit');
+    await selectProtectionValue('sites.attackGuard', label);
+    fireEvent.click(screen.getByRole('button', { name: 'common.save' }));
+    await waitFor(() => expect(apiMocks.updateSite).toHaveBeenCalledTimes(1));
+    const payload = apiMocks.updateSite.mock.calls[0]?.[1];
+    expect(payload.advanced.protection).toEqual({ ...initial.advanced.protection, attack_guard: to });
+    expect(payload.waf_mode).toBe(initial.waf_mode);
   });
 
   it('shows inherited modules as inherited instead of guessing their global state', async () => {
@@ -176,6 +251,7 @@ describe('SiteDetailPage save success', () => {
     renderSiteDetail();
     await openProtectionTab();
 
+    expect(protectionSelect('sites.attackGuard').textContent).toBe('sites.attackGuardInherit');
     for (const [, label] of inheritedProtectionControls) {
       expect(protectionSelect(label).textContent).toBe('sites.levelInherit');
     }

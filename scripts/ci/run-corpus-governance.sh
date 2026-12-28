@@ -63,6 +63,12 @@ else:
 
 # These files are intentionally git-ignored because of their size. Preserve
 # their absence as auditable optional inputs instead of silently dropping them.
+ignored_leaves = {
+    # Protocol compatibility controls are consumed directly by the semantic
+    # integration test. They are not governance records and must not be parsed
+    # into the attack/benign corpus denominator.
+    "waf2026_normal_controls.jsonl",
+}
 optional_leaves = {
     "cybersec_benign_clean.jsonl",
     "cybersec_attack_clean.jsonl",
@@ -128,6 +134,7 @@ all_files = sorted(
     (path for path in testdata.rglob("*") if is_corpus(path)),
     key=lambda path: path.relative_to(repo_root).as_posix(),
 )
+all_files = [path for path in all_files if logical_leaf(path) not in ignored_leaves]
 if not all_files:
     raise SystemExit(f"no JSONL corpus files found under {testdata}")
 

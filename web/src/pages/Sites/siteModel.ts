@@ -1,5 +1,7 @@
 import type { NginxImportSite, Site, SiteAdvanced, SiteRewriteRule } from '../../types/api';
 
+export const MAX_ORIGIN_INFLIGHT = 65536;
+
 export const defaultSiteAdvanced: SiteAdvanced = {
   grpc_enabled: false,
   websocket_enabled: false,

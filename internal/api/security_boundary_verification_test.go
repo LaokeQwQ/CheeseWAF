@@ -119,15 +119,13 @@ type che61Router struct {
 func newCHE61Router(t *testing.T, mutate func(*config.Config)) *che61Router {
 	t.Helper()
 	tempDir := t.TempDir()
-	cfg := config.Default()
+	cfg := routerTestConfig(tempDir)
 	cfg.Console.Login.CAPTCHA.Enabled = true
 	cfg.Console.Login.CAPTCHA.Mode = "pow"
 	cfg.Console.Login.CAPTCHA.Slider.PowEnabled = false
 	cfg.Console.Login.CAPTCHA.MaxNumber = 2000
 	cfg.Console.Login.CAPTCHA.TTL = 2 * time.Minute
 	cfg.APISec.Audit.Enabled = false
-	cfg.Storage.SQLite.Path = filepath.Join(tempDir, "cheesewaf.db")
-	cfg.Logging.Output.File.Path = filepath.Join(tempDir, "access.log")
 	if mutate != nil {
 		mutate(&cfg)
 	}

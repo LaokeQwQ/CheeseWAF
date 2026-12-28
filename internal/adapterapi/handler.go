@@ -21,7 +21,10 @@ const (
 	// Base64 inflates a body by 4/3, and the surrounding JSON (path, query,
 	// headers, metadata) adds a bounded amount on top. Sizing this as
 	// maxInspectBodyBytes+1MiB rejected any base64 body above ~24.75 MiB before
-	// Request.Validate could enforce the real 32 MiB contract limit.
+	// the core's separate 32 MiB request-body budget could be applied.
+	maxInspectBodyBytes   = 32 << 20
+	maxInspectPathBytes   = 16 << 10
+	maxInspectQueryBytes  = 64 << 10
 	maxInspectJSONBytes   = (maxInspectBodyBytes+2)/3*4 + 4<<20
 	maxTelemetryJSONBytes = 1 << 20
 )
@@ -111,7 +114,7 @@ func (h *Handler) inspect(w http.ResponseWriter, r *http.Request) {
 	if request.Source == "" {
 		request.Source = SourceGeneric
 	}
-	if err := request.Validate(); err != nil {
+	if err := validateInspectionRequest(request, maxInspectBodyBytes); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid inspection payload")
 		return
 	}

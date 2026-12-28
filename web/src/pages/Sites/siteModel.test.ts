@@ -17,8 +17,19 @@ describe('normalizeSite', () => {
     const site = normalizeSite({ id: 'existing-site' });
     for (const key of ['bot', 'ratelimit', 'acl', 'apisec'] as const) delete site.advanced.protection[key];
     const saved = normalizeSite({ ...site, name: 'renamed' });
+    expect(saved.advanced.origin).not.toHaveProperty('max_origin_inflight');
+    expect(saved.advanced.protection).not.toHaveProperty('attack_guard');
     const protection = JSON.parse(JSON.stringify(saved.advanced.protection));
     for (const key of ['bot', 'ratelimit', 'acl', 'apisec']) expect(protection).not.toHaveProperty(key);
+  });
+
+  it.each(['', 'inherit', 'monitor', 'off'] as const)('preserves attack guard %j and the explicit origin cap', (guard) => {
+    const site = normalizeSite({ id: 'existing-site' });
+    site.advanced.protection.attack_guard = guard;
+    site.advanced.origin.max_origin_inflight = 100;
+    const saved = normalizeSite({ ...site, name: 'renamed' });
+    expect(saved.advanced.protection.attack_guard).toBe(guard);
+    expect(saved.advanced.origin.max_origin_inflight).toBe(100);
   });
 
   it('preserves explicit false protection overrides', () => {

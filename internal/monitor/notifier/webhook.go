@@ -88,6 +88,9 @@ type jsonDelivery struct {
 }
 
 func sendJSON(ctx context.Context, cfg config.NotifierConfig, client *http.Client, delivery jsonDelivery) error {
+	if err := requireHTTPSForNotifierCredentials(delivery.endpoint, cfg); err != nil {
+		return fmt.Errorf("notifier %q: %w", cfg.ID, err)
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, delivery.endpoint, bytes.NewReader(delivery.body))
 	if err != nil {
 		return err
@@ -145,13 +148,7 @@ func webhookHasCredentials(cfg config.NotifierConfig) bool {
 	if cfg.Token != "" {
 		return true
 	}
-	for key := range cfg.Headers {
-		switch strings.ToLower(strings.TrimSpace(key)) {
-		case "authorization", "proxy-authorization", "x-api-key", "api-key", "x-auth-token":
-			return true
-		}
-	}
-	return false
+	return hasConfiguredNotifierHeaders(cfg.Headers)
 }
 
 func webhookEventID(alert monitor.Alert) string {

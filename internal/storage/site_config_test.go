@@ -561,3 +561,50 @@ func TestSiteConfigRoundTripPreservesPHP2Shell(t *testing.T) {
 		t.Fatalf("PHP2Shell settings lost: %+v", restored.WAF.PHP2Shell)
 	}
 }
+
+func TestSiteAdmissionRoundTrip(t *testing.T) {
+	for _, tc := range []struct {
+		mode  string
+		limit int
+	}{
+		{"", 0}, {"monitor", 16}, {"off", 65536}, {"inherit", 1},
+	} {
+		t.Run("mode="+tc.mode, func(t *testing.T) {
+			cfg := SiteToConfig(loadStoredSiteFixture(t, legacyStoredSiteAdvanced, "https://origin.example.test"))
+			if cfg.WAF.AttackGuard != "" || cfg.WAF.Performance.MaxOriginInflight != 0 {
+				t.Fatal("legacy site must inherit protection with no origin limit")
+			}
+			cfg.WAF.AttackGuard = tc.mode
+			cfg.WAF.Performance.MaxOriginInflight = tc.limit
+			raw, err := json.Marshal(SiteFromConfig(cfg).Advanced)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.mode == "" && (strings.Contains(string(raw), `"attack_guard"`) || strings.Contains(string(raw), `"max_origin_inflight"`)) {
+				t.Fatalf("unset controls must remain absent: %s", raw)
+			}
+			got := SiteToConfig(loadStoredSiteFixture(t, string(raw), "https://origin.example.test"))
+			if got.WAF.AttackGuard != tc.mode || got.WAF.Performance.MaxOriginInflight != tc.limit {
+				t.Fatalf("got mode=%q limit=%d, want %q/%d", got.WAF.AttackGuard, got.WAF.Performance.MaxOriginInflight, tc.mode, tc.limit)
+			}
+		})
+	}
+}
+
+func TestAdmissionRoundTripPreservesOptInWebshell(t *testing.T) {
+	legacy := SiteToConfig(loadStoredSiteFixture(t, legacyStoredSiteAdvanced, "https://origin.example.test"))
+	if legacy.WAF.SemanticEngines.Webshell {
+		t.Fatal("legacy site unexpectedly opted into webshell detection")
+	}
+	legacy.WAF.SemanticEngines = config.SemanticEngineSwitches{Webshell: true}
+	legacy.WAF.AttackGuard = "monitor"
+	raw, err := json.Marshal(SiteFromConfig(legacy).Advanced)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := loadStoredSiteFixture(t, string(raw), "https://origin.example.test")
+	got := SiteToConfig(stored)
+	if got.WAF.SemanticEngines != legacy.WAF.SemanticEngines || got.WAF.AttackGuard != "monitor" {
+		t.Fatalf("site update changed opt-in detectors: %+v", got.WAF.SemanticEngines)
+	}
+}

@@ -467,6 +467,11 @@ for artifact in "${artifacts[@]}"; do
       fail "${artifact_name} systemd unit does not start cheesewaf serve"
   fi
   if ! is_goreleaser_archive "$package_root"; then
+    if [[ "$artifact_name" == *linux* ]]; then
+      edr="${package_root}/experimental/cheesewaf-edr-sidecar"
+      [[ -f "$edr" && -s "$edr" && -x "$edr" && ! -L "$edr" ]] ||
+        fail "${artifact_name} needs an executable experimental EDR sidecar"
+    fi
     if [[ "$artifact_name" == *darwin* ]]; then
       [[ -x "${package_root}/cheesewaf-gui" ]] ||
         fail "${artifact_name} is missing cheesewaf-gui"
@@ -527,6 +532,15 @@ if [[ "$host_uname" == "Linux" || "$host_uname" == "Darwin" ]]; then
   wrapper="${smoke_root}/waf-cli"
   [[ -x "$wrapper" ]] || fail "host-compatible waf-cli wrapper is missing or not executable"
   "$wrapper" --help >/dev/null || fail "waf-cli wrapper does not dispatch to the CLI subcommand"
+fi
+
+if [[ "$host_uname" == "Linux" ]] && ! is_goreleaser_archive "$smoke_root"; then
+  edr_description="${tmp_dir}/edr-description.json"
+  "${smoke_root}/experimental/cheesewaf-edr-sidecar" --describe >"$edr_description" ||
+    fail "experimental EDR sidecar did not describe itself"
+  [[ "$(json_string_value "$edr_description" plugin_id)" == "edr-waf-correlation" &&
+    "$(json_string_value "$edr_description" protocol)" == "cheesewaf-plugin-host/v1" ]] ||
+    fail "experimental EDR sidecar identity or protocol mismatch"
 fi
 
 port_is_available() {

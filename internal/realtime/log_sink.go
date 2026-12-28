@@ -25,8 +25,10 @@ func (s *publishingLogSink) Write(ctx context.Context, entry *storage.LogEntry) 
 	if entry == nil {
 		return nil
 	}
-	payload := cloneLogEntry(entry)
-	s.hub.Broadcast(context.WithoutCancel(nonNilContext(ctx)), &Message{Type: MsgLog, Payload: payload})
+	// A successful write is published even if the request has since been canceled.
+	s.hub.broadcastLazy(func() Message {
+		return Message{Type: MsgLog, Payload: cloneLogEntry(entry)}
+	})
 	return nil
 }
 
@@ -35,13 +37,15 @@ func (s *publishingLogSink) Query(ctx context.Context, filter storage.LogFilter)
 }
 
 func (s *publishingLogSink) Count(ctx context.Context, filter storage.LogFilter) (int64, bool, error) {
-	counter, ok := s.sink.(interface {
-		Count(context.Context, storage.LogFilter) (int64, bool, error)
-	})
+	counter, ok := s.sink.(storage.LogCounter)
 	if !ok {
 		return 0, false, nil
 	}
 	return counter.Count(ctx, filter)
+}
+
+func (s *publishingLogSink) LogTotals(ctx context.Context) (storage.LogTotals, bool, error) {
+	return storage.ReadLogTotals(ctx, s.sink)
 }
 
 func (s *publishingLogSink) Flush(ctx context.Context) error {
@@ -65,11 +69,4 @@ func cloneLogEntry(entry *storage.LogEntry) *storage.LogEntry {
 		}
 	}
 	return &cloned
-}
-
-func nonNilContext(ctx context.Context) context.Context {
-	if ctx == nil {
-		return context.Background()
-	}
-	return ctx
 }

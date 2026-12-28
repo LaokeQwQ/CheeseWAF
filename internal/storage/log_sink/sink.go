@@ -92,9 +92,11 @@ func (s *MultiSink) Query(ctx context.Context, filter storage.LogFilter) ([]stor
 	var firstItems []storage.LogEntry
 	var firstTotal int64
 	var firstOK bool
+	var failures error
 	for _, sink := range ordered {
 		items, total, err := sink.Query(ctx, filter)
 		if err != nil {
+			failures = errors.Join(failures, err)
 			continue
 		}
 		if !firstOK {
@@ -109,24 +111,44 @@ func (s *MultiSink) Query(ctx context.Context, filter storage.LogFilter) ([]stor
 	if firstOK {
 		return firstItems, firstTotal, nil
 	}
-	return nil, 0, nil
+	return nil, 0, failures
 }
 
 func (s *MultiSink) Count(ctx context.Context, filter storage.LogFilter) (int64, bool, error) {
+	var failures error
 	for _, sink := range remoteFirstLogSinks(s.sinks) {
-		counter, ok := sink.(interface {
-			Count(context.Context, storage.LogFilter) (int64, bool, error)
-		})
+		counter, ok := sink.(storage.LogCounter)
 		if !ok {
 			continue
 		}
 		total, supported, err := counter.Count(ctx, filter)
-		if err != nil || !supported {
+		if err != nil {
+			failures = errors.Join(failures, err)
 			continue
 		}
-		return total, true, nil
+		if supported {
+			return total, true, nil
+		}
 	}
-	return 0, false, nil
+	return 0, false, failures
+}
+
+func (s *MultiSink) LogTotals(ctx context.Context) (storage.LogTotals, bool, error) {
+	var failures error
+	for _, sink := range remoteFirstLogSinks(s.sinks) {
+		if err := ctx.Err(); err != nil {
+			return storage.LogTotals{}, false, err
+		}
+		totals, supported, err := storage.ReadLogTotals(ctx, sink)
+		if err != nil {
+			failures = errors.Join(failures, err)
+			continue
+		}
+		if supported {
+			return totals, true, nil
+		}
+	}
+	return storage.LogTotals{}, false, failures
 }
 
 func remoteFirstLogSinks(sinks []storage.LogSink) []storage.LogSink {

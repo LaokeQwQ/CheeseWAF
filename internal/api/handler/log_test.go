@@ -7,10 +7,13 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/LaokeQwQ/CheeseWAF/internal/api/dto"
 	"github.com/LaokeQwQ/CheeseWAF/internal/config"
 	"github.com/LaokeQwQ/CheeseWAF/internal/storage"
 )
@@ -84,6 +87,31 @@ func TestListLogsEnrichesMissingGeoFromPrecisionDatabase(t *testing.T) {
 		if got := geo[key]; got != want {
 			t.Fatalf("geo[%s] = %#v, want %#v; geo=%#v", key, got, want, geo)
 		}
+	}
+}
+
+func TestEnrichLogGeoIsolatesSharedMetadata(t *testing.T) {
+	cfg := config.Default()
+	cfg.Protection.IP.GeoIP.CountryCIDRs = map[string][]string{"CN": {"8.8.8.0/24"}}
+	h := New(Options{Config: &cfg})
+	cached := storage.LogEntry{ClientIP: "8.8.8.8", Metadata: map[string]any{"source": "test"}}
+
+	var readers sync.WaitGroup
+	for range 2 {
+		readers.Go(func() {
+			page := []storage.LogEntry{cached}
+			h.enrichLogGeo(page)
+			if page[0].Metadata["geo"] == nil || page[0].Metadata["source"] != "test" {
+				t.Errorf("missing enriched or original metadata: %+v", page[0].Metadata)
+			}
+			if _, err := json.Marshal(page); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	readers.Wait()
+	if _, ok := cached.Metadata["geo"]; ok {
+		t.Fatal("response enrichment modified cached metadata")
 	}
 }
 
@@ -163,7 +191,8 @@ func TestListLogsParsesServerSearchAndKeysetParameters(t *testing.T) {
 	handler := New(Options{Sink: sink})
 	target := "/api/logs?limit=8&search=trace%3Aneedle&kind=security&after=" + after.Format(time.RFC3339Nano) +
 		"&after_id=a&before=" + before.Format(time.RFC3339Nano) + "&before_id=b&watermark=" +
-		watermark.Format(time.RFC3339Nano) + "&watermark_id=z&ascending=true&id=event-1&tag=scanner"
+		watermark.Format(time.RFC3339Nano) + "&watermark_id=z&ascending=true&id=event-1" +
+		"&limit=1&after=invalid&tag=scanner&tag=+&tag=+blue%2Bsky+&tag=scanner"
 	recorder := httptest.NewRecorder()
 	handler.ListLogs(recorder, httptest.NewRequest(http.MethodGet, target, nil))
 	if recorder.Code != http.StatusOK {
@@ -176,8 +205,37 @@ func TestListLogsParsesServerSearchAndKeysetParameters(t *testing.T) {
 	if !filter.AfterTime.Equal(after) || filter.AfterID != "a" || !filter.BeforeTime.Equal(before) || filter.BeforeID != "b" || !filter.WatermarkTime.Equal(watermark) || filter.WatermarkID != "z" {
 		t.Fatalf("unexpected keyset filters: %+v", filter)
 	}
-	if len(filter.Tags) != 1 || filter.Tags[0] != "scanner" {
+	if !slices.Equal(filter.Tags, []string{"scanner", "blue+sky", "scanner"}) {
 		t.Fatalf("unexpected tags: %+v", filter.Tags)
+	}
+}
+
+func TestListQueryRejectsInvalidTime(t *testing.T) {
+	h, _, _ := newSiteTestHandler(t)
+	for _, tc := range []struct {
+		path, field string
+		handler     http.HandlerFunc
+	}{
+		{"/api/logs", "start", h.ListLogs},
+		{"/api/logs", "end", h.ListLogs},
+		{"/api/logs", "after", h.ListLogs},
+		{"/api/logs", "before", h.ListLogs},
+		{"/api/logs", "watermark", h.ListLogs},
+		{"/api/review", "watermark", h.ListReviewItems},
+		{"/api/attack-map/aggregate", "after", h.AttackMapAggregate},
+	} {
+		t.Run(strings.TrimPrefix(tc.path, "/api/")+"/"+tc.field, func(t *testing.T) {
+			target := tc.path + "?" + tc.field + "=invalid&" + tc.field + "=2026-08-22T08:00:00Z"
+			w := httptest.NewRecorder()
+			tc.handler(w, httptest.NewRequest(http.MethodGet, target, nil))
+			var response dto.Response
+			if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+				t.Fatal(err)
+			}
+			if w.Code != http.StatusBadRequest || response.Error == nil || response.Error.Code != "BAD_TIME_RANGE" || response.Error.Message != tc.field+" must be RFC3339" {
+				t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+			}
+		})
 	}
 }
 

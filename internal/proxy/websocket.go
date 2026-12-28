@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/protection/bot"
-	"nhooyr.io/websocket"
+	"github.com/coder/websocket"
 )
 
 type webSocketHandshakeError struct{ err error }

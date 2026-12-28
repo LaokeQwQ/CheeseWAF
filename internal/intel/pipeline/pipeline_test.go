@@ -31,6 +31,20 @@ func rssBody(guid, title, summary string) []byte {
 </channel></rss>`)
 }
 
+func rssBodyWithItems(items ...[3]string) []byte {
+	var body strings.Builder
+	body.WriteString(`<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel>
+<title>Advisories</title>
+<link>https://feeds.example.com/</link>
+<description>test</description>`)
+	for _, item := range items {
+		body.WriteString(`<item><title>` + item[1] + `</title><link>https://advisories.example.com/` + item[0] + `</link><guid isPermaLink="false">` + item[0] + `</guid><description>` + item[2] + `</description><pubDate>Wed, 01 Oct 2025 10:00:00 GMT</pubDate><category>widget</category></item>`)
+	}
+	body.WriteString(`</channel></rss>`)
+	return []byte(body.String())
+}
+
 func nestedExtraction() intel.Extraction {
 	return intel.Extraction{
 		Confidence: 0.9,
@@ -152,6 +166,9 @@ func TestIngestCommunitySingleQuarantined(t *testing.T) {
 	if len(candidates) != 0 {
 		t.Fatalf("candidates = %d, want 0", len(candidates))
 	}
+	if candidates, err := p.Ingest(context.Background(), "community-feed", rssBody("adv-1", "CVE-2025-1234", "summary"), 1, intel.Scope{SiteID: "site-1"}); !errors.Is(err, ErrDuplicate) || len(candidates) != 0 {
+		t.Fatalf("repeat quarantined ingest candidates=%d err=%v, want committed duplicate", len(candidates), err)
+	}
 }
 
 func TestIngestCommunityCorroboratedBySecondSource(t *testing.T) {
@@ -198,6 +215,81 @@ func TestIngestDuplicateAndReplayRejected(t *testing.T) {
 	}
 }
 
+func TestIngestRetriesSameBatchAfterTransientExtractorFailure(t *testing.T) {
+	registry := testRegistry(t, sourceConfig("vendor-feed", "vendor"))
+	now := testClock
+	failedTransientItem := false
+	extractor := ExtractorFunc(func(_ context.Context, item intel.Item) ([]intel.Extraction, error) {
+		if strings.Contains(item.Title, "Transient") && !failedTransientItem {
+			failedTransientItem = true
+			return nil, errors.New("temporary extractor failure")
+		}
+		return []intel.Extraction{nestedExtraction()}, nil
+	})
+	p := testPipeline(t, registry, extractor, &now, time.Hour)
+	body := rssBodyWithItems(
+		[3]string{"adv-transient", "CVE-2025-1234 Transient extraction", "temporary extraction failure fixture"},
+		[3]string{"adv-stable", "CVE-2025-5678 Stable extraction", "stable extraction fixture"},
+	)
+	scope := intel.Scope{SiteID: "site-1"}
+
+	partial, err := p.Ingest(context.Background(), "vendor-feed", body, 7, scope)
+	if !errors.Is(err, ErrExtractionFailed) {
+		t.Fatalf("first ingest error = %v, want ErrExtractionFailed", err)
+	}
+	if len(partial) != 1 {
+		t.Fatalf("first ingest candidates = %d, want one partial candidate", len(partial))
+	}
+
+	retried, err := p.Ingest(context.Background(), "vendor-feed", body, 7, scope)
+	if err != nil {
+		t.Fatalf("retry ingest: %v", err)
+	}
+	if len(retried) != 2 {
+		t.Fatalf("retry candidates = %d, want both candidates", len(retried))
+	}
+	if partial[0].ID != retried[1].ID {
+		t.Fatalf("replayed candidate ID = %q, first-attempt ID = %q; upsert idempotency must hold", retried[1].ID, partial[0].ID)
+	}
+
+	duplicates, err := p.Ingest(context.Background(), "vendor-feed", body, 7, scope)
+	if !errors.Is(err, ErrDuplicate) || len(duplicates) != 0 {
+		t.Fatalf("post-success ingest candidates=%d err=%v, want duplicate-only", len(duplicates), err)
+	}
+}
+
+func TestIngestCancellationDoesNotCommitDedupeState(t *testing.T) {
+	registry := testRegistry(t, sourceConfig("vendor-feed", "vendor"))
+	now := testClock
+	var cancel context.CancelFunc
+	calls := 0
+	extractor := ExtractorFunc(func(_ context.Context, _ intel.Item) ([]intel.Extraction, error) {
+		calls++
+		if calls == 2 {
+			cancel()
+			return nil, context.Canceled
+		}
+		return []intel.Extraction{nestedExtraction()}, nil
+	})
+	p := testPipeline(t, registry, extractor, &now, time.Hour)
+	body := rssBodyWithItems(
+		[3]string{"adv-cancel-1", "CVE-2025-4321 First extraction", "first extraction fixture"},
+		[3]string{"adv-cancel-2", "CVE-2025-4322 Cancelled extraction", "cancelled extraction fixture"},
+	)
+	ctx, cancelFn := context.WithCancel(context.Background())
+	cancel = cancelFn
+
+	partial, err := p.Ingest(ctx, "vendor-feed", body, 11, intel.Scope{SiteID: "site-1"})
+	if !errors.Is(err, context.Canceled) || len(partial) != 1 {
+		t.Fatalf("cancelled ingest candidates=%d err=%v, want one partial candidate and context cancellation", len(partial), err)
+	}
+
+	retried, err := p.Ingest(context.Background(), "vendor-feed", body, 11, intel.Scope{SiteID: "site-1"})
+	if err != nil || len(retried) != 2 {
+		t.Fatalf("retry after cancellation candidates=%d err=%v, want both candidates", len(retried), err)
+	}
+}
+
 func TestIngestVagueAdvisoryYieldsNoSafeRule(t *testing.T) {
 	registry := testRegistry(t, sourceConfig("vendor-feed", "vendor"))
 	now := testClock
@@ -209,6 +301,9 @@ func TestIngestVagueAdvisoryYieldsNoSafeRule(t *testing.T) {
 	}
 	if len(candidates) != 0 {
 		t.Fatalf("candidates = %d, want 0", len(candidates))
+	}
+	if candidates, err := p.Ingest(context.Background(), "vendor-feed", rssBody("adv-1", "security update", "vague advisory"), 1, intel.Scope{SiteID: "site-1"}); !errors.Is(err, ErrDuplicate) || len(candidates) != 0 {
+		t.Fatalf("repeat no-safe-rule ingest candidates=%d err=%v, want committed duplicate", len(candidates), err)
 	}
 }
 

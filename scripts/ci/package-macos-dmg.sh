@@ -26,6 +26,28 @@ run_with_timeout() {
   return "$status"
 }
 
+create_image() {
+  local source="$1" image="$2" attempt output status
+  for attempt in 1 2 3; do
+    # hdiutil can leave a partial image in this run's staging directory.
+    rm -f "$image"
+    if output="$(run_with_timeout 180 hdiutil create \
+        -volname "CheeseWAF" -srcfolder "$source" -ov -fs HFS+ -format UDRW \
+        "$image" 2>&1)"; then
+      return 0
+    else
+      status=$?
+    fi
+    printf '%s\n' "$output" >&2
+    if (( status >= 128 || attempt == 3 )) ||
+       ! grep -Fxq 'hdiutil: create failed - Resource busy' <<<"$output"; then
+      return "$status"
+    fi
+    printf 'Retrying hdiutil create for %s in %ss (attempt %d/3)\n' "${image##*/}" "$attempt" "$((attempt + 1))" >&2
+    sleep "$attempt"
+  done
+}
+
 detach_image() {
   local tracked_device="$1" tracked_mount="$2" output status attempts=0
   while (( attempts < 3 )); do
@@ -390,14 +412,7 @@ for tarball in "${tarballs[@]}"; do
   fi
 
   rw_dmg="${stage_root}/${name}.rw.dmg"
-  rm -f "$rw_dmg"
-  run_with_timeout 180 hdiutil create \
-    -volname "CheeseWAF" \
-    -srcfolder "$dmg_root" \
-    -ov \
-    -fs HFS+ \
-    -format UDRW \
-    "$rw_dmg" >/dev/null
+  create_image "$dmg_root" "$rw_dmg"
 
   mount_point="${stage_root}/mount-${name}"
   mkdir -p "$mount_point"
