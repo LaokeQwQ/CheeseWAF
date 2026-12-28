@@ -467,6 +467,11 @@ for artifact in "${artifacts[@]}"; do
       fail "${artifact_name} systemd unit does not start cheesewaf serve"
   fi
   if ! is_goreleaser_archive "$package_root"; then
+    if [[ "$artifact_name" == *linux* ]]; then
+      edr="${package_root}/experimental/cheesewaf-edr-sidecar"
+      [[ -f "$edr" && -s "$edr" && -x "$edr" && ! -L "$edr" ]] ||
+        fail "${artifact_name} needs an executable experimental EDR sidecar"
+    fi
     if [[ "$artifact_name" == *darwin* ]]; then
       [[ -x "${package_root}/cheesewaf-gui" ]] ||
         fail "${artifact_name} is missing cheesewaf-gui"
@@ -529,6 +534,15 @@ if [[ "$host_uname" == "Linux" || "$host_uname" == "Darwin" ]]; then
   "$wrapper" --help >/dev/null || fail "waf-cli wrapper does not dispatch to the CLI subcommand"
 fi
 
+if [[ "$host_uname" == "Linux" ]] && ! is_goreleaser_archive "$smoke_root"; then
+  edr_description="${tmp_dir}/edr-description.json"
+  "${smoke_root}/experimental/cheesewaf-edr-sidecar" --describe >"$edr_description" ||
+    fail "experimental EDR sidecar did not describe itself"
+  [[ "$(json_string_value "$edr_description" plugin_id)" == "edr-waf-correlation" &&
+    "$(json_string_value "$edr_description" protocol)" == "cheesewaf-plugin-host/v1" ]] ||
+    fail "experimental EDR sidecar identity or protocol mismatch"
+fi
+
 port_is_available() {
   local port="$1"
   ! (: </dev/tcp/127.0.0.1/"$port") >/dev/null 2>&1
@@ -537,7 +551,9 @@ port_is_available() {
 base_port=""
 for ((attempt = 0; attempt < 40; attempt++)); do
   random_port="$(od -An -N2 -tu2 /dev/urandom | tr -d '[:space:]')"
-  candidate=$((20000 + random_port % 40000))
+  # Keep the three listeners in 20000..29999, below the default ephemeral
+  # range on GitHub runners. A client socket can own a port without listening.
+  candidate=$((20000 + random_port % 9998))
   if port_is_available "$candidate" &&
     port_is_available $((candidate + 1)) &&
     port_is_available $((candidate + 2)); then

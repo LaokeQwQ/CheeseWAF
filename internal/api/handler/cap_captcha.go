@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"reflect"
 	"strings"
+	"time"
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/api/dto"
 	"github.com/LaokeQwQ/CheeseWAF/internal/captcha"
@@ -14,18 +15,13 @@ import (
 )
 
 func (h *Handler) issueCapLoginCAPTCHA(w http.ResponseWriter, r *http.Request, login config.ConsoleLoginConfig) {
-	capConfig := h.currentConfig().CAPTCHAProviders.Cap
-	if _, err := newConfiguredCapVerifier(capConfig); err != nil {
-		writeError(w, http.StatusServiceUnavailable, "CAPTCHA_UNAVAILABLE", "captcha verification is not configured")
-		return
-	}
 	owner, peer, ok := h.loginCaptchaQuotaIdentity(w, r)
 	if !ok {
-		writeError(w, http.StatusServiceUnavailable, "CAPTCHA_CAPACITY_REACHED", "captcha service is temporarily busy")
+		writeLoginCAPTCHARetry(w, http.StatusServiceUnavailable, time.Second)
 		return
 	}
 	if loginCaptchaClientKey(r) == "" || owner == "" {
-		writeError(w, http.StatusServiceUnavailable, "CAPTCHA_CAPACITY_REACHED", "captcha service is temporarily busy")
+		writeLoginCAPTCHARetry(w, http.StatusServiceUnavailable, time.Second)
 		return
 	}
 	clientKey := loginCaptchaClientKey(r) + "\n" + owner
@@ -33,7 +29,7 @@ func (h *Handler) issueCapLoginCAPTCHA(w http.ResponseWriter, r *http.Request, l
 	now := h.nowUTC()
 	reservation, ok := tracker.reserveIssuance(owner, peer, 1, now)
 	if !ok {
-		writeError(w, http.StatusServiceUnavailable, "CAPTCHA_CAPACITY_REACHED", "captcha service is temporarily busy")
+		tracker.writeIssueLimit(w, owner, peer, now)
 		return
 	}
 	committed := false
@@ -43,15 +39,24 @@ func (h *Handler) issueCapLoginCAPTCHA(w http.ResponseWriter, r *http.Request, l
 		}
 	}()
 
+	capConfig := h.currentConfig().CAPTCHAProviders.Cap
+	if _, err := newConfiguredCapVerifier(capConfig); err != nil {
+		writeError(w, http.StatusServiceUnavailable, "CAPTCHA_UNAVAILABLE", "captcha verification is not configured")
+		return
+	}
 	challengeID, err := newCapChallengeID()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "CAPTCHA_ERROR", "captcha challenge could not be created")
 		return
 	}
-	proofKey := loginCAPTCHAFingerprint("cap", clientKey, challengeID)
+	scope := loginCAPTCHAScope(r, clientKey, login.CAPTCHA, "cap")
+	proofKey := loginCAPTCHAFingerprint("cap", scope, challengeID)
+	if r.Context().Err() != nil {
+		return
+	}
 	now = h.nowUTC()
 	if !tracker.stageIssuance(reservation, []string{proofKey}, now.Add(login.CAPTCHA.TTL), now) {
-		writeError(w, http.StatusServiceUnavailable, "CAPTCHA_CAPACITY_REACHED", "captcha service is temporarily busy")
+		tracker.writeIssueLimit(w, owner, peer, now)
 		return
 	}
 	response := map[string]any{
@@ -74,7 +79,7 @@ func (h *Handler) issueCapLoginCAPTCHA(w http.ResponseWriter, r *http.Request, l
 	committed = true
 }
 
-func (h *Handler) verifyLoginCapProof(r *http.Request, login config.LoginCAPTCHAConfig, payload *dto.CAPTCHAPayload) (bool, error) {
+func (h *Handler) verifyLoginCapProof(r *http.Request, login config.LoginCAPTCHAConfig, payload *dto.CAPTCHAPayload) (verified bool, err error) {
 	if h == nil || r == nil || payload == nil || !login.Enabled ||
 		!strings.EqualFold(strings.TrimSpace(payload.Provider), "cap") ||
 		strings.TrimSpace(payload.ChallengeID) == "" || strings.TrimSpace(payload.Token) == "" ||
@@ -85,14 +90,14 @@ func (h *Handler) verifyLoginCapProof(r *http.Request, login config.LoginCAPTCHA
 	if !ok {
 		return false, nil
 	}
-	proofKey := loginCAPTCHAFingerprint("cap", clientKey, payload.ChallengeID)
+	scope := loginCAPTCHAScope(r, clientKey, login, "cap")
+	proofKey := loginCAPTCHAFingerprint("cap", scope, payload.ChallengeID)
 	proofKeys := []string{proofKey}
 	tracker := h.loginCAPTCHATracker()
 	if !tracker.reserveProofs(proofKeys, h.nowUTC()) {
 		return false, nil
 	}
-	verified := false
-	defer func() { tracker.finishProofs(proofKeys, verified, h.nowUTC()) }()
+	defer func() { verified = tracker.completeProofs(proofKeys, verified, err, h.nowUTC()) }()
 
 	capConfig := h.currentConfig().CAPTCHAProviders.Cap
 	verifier, err := newConfiguredCapVerifier(capConfig)

@@ -29,6 +29,20 @@ var ErrBotRedisBackendUnavailable = errors.New("bot Redis challenge backend is n
 
 var ErrProductionStorageUnavailable = errors.New("production storage unavailable: controlplane.DurableStore cannot satisfy storage.Store; management PostgreSQL, Coordinator and native-raft cluster/epoch backend are not wired as one startup unit; refusing SQLite fallback")
 
+// ValidateAdmission also runs when a site is hot-reloaded without a full Config.
+func (w *WAFConfig) ValidateAdmission() error {
+	switch w.AttackGuard {
+	case "", "inherit", "monitor", "off":
+	default:
+		return fmt.Errorf("invalid waf.attack_guard %q: expected inherit, monitor or off", w.AttackGuard)
+	}
+	const maxOriginInflight = 1 << 16
+	if n := w.Performance.MaxOriginInflight; n < 0 || n > maxOriginInflight {
+		return fmt.Errorf("waf.performance.max_origin_inflight must be between 0 and %d", maxOriginInflight)
+	}
+	return nil
+}
+
 // ValidateBotChallengeBackend keeps the public configuration contract honest:
 // Policy currently owns an in-process challenge lifecycle only.
 func ValidateBotChallengeBackend(value string) error {
@@ -364,6 +378,9 @@ func Validate(cfg *Config) error {
 	seenDomains := make(map[string]string)
 	for i := range cfg.Sites {
 		site := &cfg.Sites[i]
+		if err := site.WAF.ValidateAdmission(); err != nil {
+			return fmt.Errorf("site %q %w", site.Name, err)
+		}
 		if !site.Enabled {
 			continue
 		}
@@ -769,7 +786,7 @@ func Validate(cfg *Config) error {
 					return fmt.Errorf("notifier %q headers.from is invalid: %w", notifier.ID, err)
 				}
 			}
-		} else if err := validateNotifierEndpoint(notifier.Endpoint, notifier.AllowPrivateEndpoint); err != nil {
+		} else if err := validateNotifierEndpointWithHeaders(notifier.Endpoint, notifier.AllowPrivateEndpoint, notifier.Headers); err != nil {
 			return fmt.Errorf("notifier %q endpoint is invalid: %w", notifier.ID, err)
 		}
 	}
@@ -2662,14 +2679,34 @@ func validateRemoteWriteEndpoint(raw string, allowPrivate bool) error {
 	return err
 }
 
-func validateNotifierEndpoint(raw string, allowPrivate bool) error {
-	_, err := netguard.ValidateURL(raw, netguard.URLPolicy{
+// validateNotifierEndpointWithHeaders keeps the long-standing plaintext HTTP
+// option for credential-free integrations, but never sends operator-supplied
+// headers over an unencrypted connection. Header names are provider-specific
+// and may carry credentials even when they do not look like common API-key
+// names, so the check is intentionally value-agnostic.
+func validateNotifierEndpointWithHeaders(raw string, allowPrivate bool, headers map[string]string) error {
+	parsed, err := netguard.ValidateURL(raw, netguard.URLPolicy{
 		Purpose:        "notifier",
 		HostPurpose:    "notifier endpoint",
 		AllowedSchemes: []string{"http", "https"},
 		AllowPrivate:   allowPrivate,
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	if (notifierHeadersConfigured(headers) || parsed.RawQuery != "") && !strings.EqualFold(parsed.Scheme, "https") {
+		return fmt.Errorf("custom headers or URL query require an HTTPS notifier endpoint")
+	}
+	return nil
+}
+
+func notifierHeadersConfigured(headers map[string]string) bool {
+	for _, value := range headers {
+		if value != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func validateLogSinkEndpoint(raw string, allowPrivate bool, purpose string) error {

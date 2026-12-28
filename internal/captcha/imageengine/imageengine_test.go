@@ -1,6 +1,7 @@
 package imageengine_test
 
 import (
+	"bytes"
 	"encoding/base64"
 	"image"
 	"image/color"
@@ -123,6 +124,46 @@ func TestNoiseAndPNGDataURIStayWithinBudget(t *testing.T) {
 	}
 	if decoded.Bounds() != image.Rect(0, 0, 120, 60) {
 		t.Fatalf("unexpected decoded bounds: %v", decoded.Bounds())
+	}
+}
+
+func TestPooledPNGEncodersIsolateOutputsAndErrors(t *testing.T) {
+	for i := range 12 {
+		t.Run(string(rune('A'+i)), func(t *testing.T) {
+			t.Parallel()
+			src := image.NewRGBA(image.Rect(0, 0, 40+i, 24+i))
+			pixel := color.RGBA{R: uint8(90 + i), G: 60, B: 4, A: 255}
+			src.SetRGBA(i, i, pixel)
+			for _, encode := range []func(image.Image, imageengine.Limits) (string, error){imageengine.FastPNGDataURI, imageengine.PNGDataURI} {
+				if _, err := encode(src, imageengine.Limits{MaxEncodedBytes: 12}); err == nil {
+					t.Fatal("encoded beyond budget")
+				}
+				uri, err := encode(src, imageengine.Limits{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				data, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(uri, "data:image/png;base64,"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				decoded, err := png.Decode(bytes.NewReader(data))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if decoded.Bounds() != src.Bounds() || color.RGBAModel.Convert(decoded.At(i, i)) != pixel {
+					t.Fatal("another image appeared in this response")
+				}
+			}
+		})
+	}
+}
+
+func TestFastPNGDataURIRespectsLimits(t *testing.T) {
+	src := image.NewRGBA(image.Rect(0, 0, 40, 24))
+	for _, limits := range []imageengine.Limits{{MaxWidth: 39}, {MaxHeight: 23}, {MaxPixels: 959}, {MaxEncodedBytes: 32}} {
+		if uri, err := imageengine.FastPNGDataURI(src, limits); err == nil || uri != "" {
+			t.Fatalf("expected no image with limits %+v", limits)
+		}
 	}
 }
 

@@ -212,6 +212,12 @@ for target in "${targets[@]}"; do
 
   if [[ "$goos" == "linux" ]]; then
     mkdir -p "${package_root}/systemd"
+    # Distribute the opt-in correlator without installing it as a service or
+    # granting it any authority in the running gateway.
+    mkdir -p "${package_root}/experimental"
+    GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 go build -trimpath -ldflags "$ldflags" \
+      -o "${package_root}/experimental/cheesewaf-edr-sidecar" ./cmd/cheesewaf-edr-sidecar/
+    chmod +x "${package_root}/experimental/cheesewaf-edr-sidecar"
     cp "${repo_root}/deploy/systemd/cheesewaf.service" "${package_root}/systemd/cheesewaf.service"
     cp "${repo_root}/scripts/ci/install-linux.sh" "${package_root}/install-linux.sh"
     chmod +x "${package_root}/install-linux.sh"

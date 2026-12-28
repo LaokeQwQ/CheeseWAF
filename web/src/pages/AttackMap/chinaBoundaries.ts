@@ -936,7 +936,7 @@ export function chinaBoundarySourceLabel(source: ChinaAdministrativeMap['sourceS
 
 /**
  * code→name 索引由构建期脚本 scripts/build-china-admin-index.mjs 从
- * china_aux.geojson.gz 提取生成（public/map/lookup/china_admin_index.json），
+ * web/scripts/data/china_aux.geojson.gz 提取生成（public/map/lookup/china_admin_index.json），
  * 避免运行时为建索引拉取 8MB 完整几何数据。
  */
 async function loadChinaAdminIndex(): Promise<ChinaAdminIndex> {

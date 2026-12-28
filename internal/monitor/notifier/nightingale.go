@@ -131,7 +131,11 @@ func nightingaleCallbackEndpoint(cfg config.NotifierConfig) (string, error) {
 		return "", errors.New("endpoint must use HTTP or HTTPS")
 	}
 	parsed.Fragment = ""
-	return parsed.String(), nil
+	endpoint := parsed.String()
+	if err := requireHTTPSForNotifierCredentials(endpoint, cfg); err != nil {
+		return "", err
+	}
+	return endpoint, nil
 }
 
 // nightingaleSeverity maps CheeseWAF severities onto Nightingale's numeric

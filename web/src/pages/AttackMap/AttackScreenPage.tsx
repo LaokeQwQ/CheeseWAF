@@ -2,7 +2,7 @@ import type { Translator } from '@/i18n';
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ChangeEvent, type PointerEvent } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { useTranslation } from 'react-i18next';
-import { useNavigate } from 'react-router-dom';
+import { useNavigate } from 'react-router';
 import { Activity, ArrowLeft, Gauge, Globe2, ListFilter, RefreshCcw, Shield } from 'lucide-react';
 import { fetchMonitorSummary } from '../../api/client';
 import BrandLogo from '../../components/BrandLogo';

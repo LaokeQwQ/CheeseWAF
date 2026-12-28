@@ -46,6 +46,16 @@ type CaptchaTypeOption = ProtectionCaptchaType | 'image' | 'slider';
 
 const captchaTypes: CaptchaTypeOption[] = ['random', 'pow', 'image', 'slider', 'curve_draw', 'curve_slider', 'shape_slider', 'rotate', 'restore_slider', 'angle', 'scratch', 'text_click', 'icon_click'];
 
+const recommendedChallenges: ProtectionCaptchaType[] = ['shape_slider', 'rotate', 'text_click'];
+
+// Mirrors the interaction families used by the WAF when it selects a second task.
+const challengeFamilies: Record<string, string> = {
+  text_click: 'select', icon_click: 'select',
+  angle: 'rotate', rotate: 'rotate',
+  shape_slider: 'align', restore_slider: 'align', curve_slider: 'align',
+  curve_draw: 'trace', scratch: 'trace',
+};
+
 const fallback: ProtectionConfig = {
   policy: { web_attack: 'smart', api_security: 'smart', bot_cc: 'smart', threat_intel: 'smart' },
   ip: {
@@ -69,11 +79,11 @@ const fallback: ProtectionConfig = {
     captcha_challenge_ttl: '2m',
     captcha_failure_window: '10m',
     captcha_block_duration: '15m',
-    captcha_escalation_types: ['pow', 'shape_slider', 'text_click'],
+    captcha_escalation_types: [...recommendedChallenges],
     captcha_binding_mode: 'strict_ip_ua',
     captcha_policy_version: 'v1',
     captcha_max_attempts: 5,
-    image_captcha_length: 6,
+    image_captcha_length: 4,
     image_captcha_width: 220,
     image_captcha_height: 86,
     image_captcha_audio_limit: 6,
@@ -595,6 +605,11 @@ export default function ProtectionPage() {
                 <div className="protection-form-grid protection-form-grid-compact">
                   <Field className="captcha-pool-field" label={t('protection.captchaEscalationTypes')} hint={t('protection.captchaEscalationTypesHint')}>
                     <CaptchaTypeSelect multiple excludeRandom value={botForm.captchaEscalationTypes} onChange={(v) => patchBot('captchaEscalationTypes', asArr(v))} />
+                    <ChallengeOrderPreview
+                      active={botForm.enabled && botForm.captcha}
+                      selected={botForm.captchaEscalationTypes}
+                      onRecommend={() => patchBot('captchaEscalationTypes', [...recommendedChallenges])}
+                    />
                   </Field>
                   <Field className="duration-field" label={t('protection.captchaChallengeTtl')} hint={t('protection.captchaChallengeTtlHint')}>
                     <DurationUnitInput value={botForm.captchaChallengeTtl} onChange={(v) => patchBot('captchaChallengeTtl', v)} />
@@ -1110,6 +1125,39 @@ function ProtectionLevelSelect({ value, onChange, disabled }: { value?: string; 
   );
 }
 
+function ChallengeOrderPreview({ active, selected, onRecommend }: {
+  active: boolean;
+  selected: string[];
+  onRecommend: () => void;
+}) {
+  const { t } = useTranslation();
+  const interactive = selected.filter((type) => Boolean(challengeFamilies[type]));
+  const first = interactive[interactive.length - 1];
+  const followUps = interactive.filter((type) => challengeFamilies[type] !== challengeFamilies[first]);
+  const label = (type: string) => type === 'text_click' ? t('protection.orderedLetters') : captchaTypeLabel(type, t);
+
+  return (
+    <div className="captcha-step-preview">
+      <div aria-live="polite" aria-atomic="true">
+        <strong>{t('protection.highRiskPreview')}</strong>
+        {!active && <span>{t('protection.highRiskInactive')}</span>}
+        {first && (
+          <span>
+            {label(first)}
+            {followUps.length > 0 && <> → {followUps.map(label).join(' / ')}</>}
+          </span>
+        )}
+        {followUps.length === 0 && <span>{t('protection.highRiskNeedsVariety')}</span>}
+      </div>
+      {followUps.length === 0 && (
+        <Button type="button" variant="outline" size="sm" onClick={onRecommend}>
+          {t('protection.useRecommendedOrder')}
+        </Button>
+      )}
+    </div>
+  );
+}
+
 function CaptchaTypeSelect({
   multiple = false,
   excludeRandom = false,
@@ -1149,7 +1197,7 @@ function CaptchaTypeSelect({
   return (
     <Popover>
       <PopoverTrigger asChild>
-        <Button type="button" variant="outline" className="w-full justify-start font-normal">
+        <Button type="button" variant="outline" className="h-auto min-h-9 w-full justify-start whitespace-normal text-start font-normal">
           {selected.length > 0
             ? selected.map((type) => captchaTypeLabel(type as CaptchaTypeOption, t)).join(', ')
             : t('protection.captchaTypePlaceholder')}

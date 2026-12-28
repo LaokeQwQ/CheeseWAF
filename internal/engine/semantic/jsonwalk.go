@@ -180,12 +180,11 @@ func (w *jsonWalker) object(prefix string, depth int, suppress bool) bool {
 			} else {
 				name = prefix + "." + key
 			}
-			if clipped := clipRaw(key); clipped != key {
-				if w.status != nil {
-					w.status.mark(jsonRawClippedReason)
-				}
+			point := jsonKeyPoint(w.source, name, key)
+			if point.Raw != key && w.status != nil {
+				w.status.mark(jsonRawClippedReason)
 			}
-			w.emit(name, clipRaw(key), false)
+			*w.inputs = append(*w.inputs, point)
 		}
 		if !w.value(name, depth+1, childSuppress) {
 			return false

@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"math"
 	"testing"
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/storage"
@@ -53,3 +54,22 @@ func (*queryOnlyMonitorSink) Query(context.Context, storage.LogFilter) ([]storag
 }
 func (*queryOnlyMonitorSink) Flush(context.Context) error { return nil }
 func (*queryOnlyMonitorSink) Close() error                { return nil }
+
+func TestExactMonitorLogTotalsRejectsInconsistentCounts(t *testing.T) {
+	for _, tc := range []struct {
+		requests, blocked, challenges int64
+		ok                            bool
+	}{
+		{-1, 0, 0, false}, {2, -1, 1, false}, {2, 1, -1, false}, {2, 2, 1, false},
+		{math.MaxInt64, math.MaxInt64, 1, false},
+		{math.MaxInt64, math.MaxInt64 - 1, 1, true},
+		{0, 0, 0, true},
+	} {
+		sink := &exactMonitorCountSink{counts: map[string]int64{"": tc.requests, "block": tc.blocked, "challenge": tc.challenges}}
+		requests, blocked, challenges, ok := exactMonitorLogTotals(t.Context(), sink)
+		if ok != tc.ok || (!ok && (requests != 0 || blocked != 0 || challenges != 0)) ||
+			(ok && (requests != tc.requests || blocked != tc.blocked || challenges != tc.challenges)) {
+			t.Errorf("input %+v returned %d/%d/%d, ok=%t", tc, requests, blocked, challenges, ok)
+		}
+	}
+}

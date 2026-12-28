@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"math"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -23,15 +24,19 @@ import (
 // A returned budget of 0 means detection failed; callers must treat that as
 // "leave the runtime alone" rather than substituting a guess.
 func DetectMemoryBudget() (uint64, string) {
-	if v, src, ok := cgroupMemoryLimit(); ok {
+	return detectMemoryBudget("/proc", "/sys/fs/cgroup")
+}
+
+func detectMemoryBudget(procDir, cgroupDir string) (uint64, string) {
+	if v, src, ok := cgroupMemoryLimit(procDir, cgroupDir); ok {
 		// A cgroup limit larger than physical RAM is not a real constraint; the
 		// host's memory is the binding one.
-		if phys, physSrc, physOK := physicalMemory(); physOK && v >= phys {
+		if phys, physSrc, physOK := physicalMemory(procDir); physOK && v >= phys {
 			return phys, physSrc + "+cgroup-unbounded"
 		}
 		return v, src
 	}
-	if v, src, ok := physicalMemory(); ok {
+	if v, src, ok := physicalMemory(procDir); ok {
 		return v, src
 	}
 	return 0, "undetected"
@@ -43,31 +48,42 @@ func DetectMemoryBudget() (uint64, string) {
 // v1 exposes memory.limit_in_bytes, which when unlimited holds a sentinel near
 // 2^63-1 (or 2^64-1 page-aligned depending on kernel), so any implausibly large
 // value is treated as absent.
-func cgroupMemoryLimit() (uint64, string, bool) {
-	// cgroup v2 unified hierarchy, standard mount point.
-	if v, ok := readCgroupV2Limit("/sys/fs/cgroup/memory.max"); ok {
-		return v, "cgroup-v2", true
+func cgroupMemoryLimit(procDir, cgroupDir string) (uint64, string, bool) {
+	root, err := os.OpenRoot(cgroupDir)
+	if err != nil {
+		return 0, "", false
 	}
-	// Delegated/nested v2 path recorded in /proc/self/cgroup as "0::<path>".
-	if rel, ok := cgroupV2RelativePath(); ok && rel != "/" {
-		if v, ok := readCgroupV2Limit("/sys/fs/cgroup" + rel + "/memory.max"); ok {
-			return v, "cgroup-v2-nested", true
+	defer root.Close()
+
+	// A delegated v2 group can have memory.max=max while a parent is capped.
+	// Check the mount root even when /proc/self/cgroup is unavailable or
+	// the membership is outside this namespace (e.g. /../other).
+	limit, _ := readCgroupV2Limit(root, "memory.max")
+	source := "cgroup-v2"
+	if rel := cgroupV2RelativePath(procDir); filepath.IsLocal(rel) {
+		for dir := filepath.Clean(rel); dir != "."; dir = filepath.Dir(dir) {
+			if v, ok := readCgroupV2Limit(root, filepath.Join(dir, "memory.max")); ok && (limit == 0 || v < limit) {
+				limit, source = v, "cgroup-v2-nested"
+			}
 		}
+	}
+	if limit > 0 {
+		return limit, source, true
 	}
 	// cgroup v1.
 	for _, p := range []string{
-		"/sys/fs/cgroup/memory/memory.limit_in_bytes",
-		"/sys/fs/cgroup/memory/memory.limit_in_bytes.effective",
+		"memory/memory.limit_in_bytes",
+		"memory/memory.limit_in_bytes.effective",
 	} {
-		if v, ok := readCgroupV1Limit(p); ok {
+		if v, ok := readCgroupV1Limit(root, p); ok {
 			return v, "cgroup-v1", true
 		}
 	}
 	return 0, "", false
 }
 
-func readCgroupV2Limit(path string) (uint64, bool) {
-	raw, err := os.ReadFile(path)
+func readCgroupV2Limit(root *os.Root, path string) (uint64, bool) {
+	raw, err := root.ReadFile(path)
 	if err != nil {
 		return 0, false
 	}
@@ -82,8 +98,8 @@ func readCgroupV2Limit(path string) (uint64, bool) {
 	return v, true
 }
 
-func readCgroupV1Limit(path string) (uint64, bool) {
-	raw, err := os.ReadFile(path)
+func readCgroupV1Limit(root *os.Root, path string) (uint64, bool) {
+	raw, err := root.ReadFile(path)
 	if err != nil {
 		return 0, false
 	}
@@ -100,10 +116,10 @@ func readCgroupV1Limit(path string) (uint64, bool) {
 	return v, true
 }
 
-func cgroupV2RelativePath() (string, bool) {
-	f, err := os.Open("/proc/self/cgroup")
+func cgroupV2RelativePath(procDir string) string {
+	f, err := os.Open(filepath.Join(procDir, "self/cgroup"))
 	if err != nil {
-		return "", false
+		return ""
 	}
 	defer f.Close()
 	sc := bufio.NewScanner(f)
@@ -111,16 +127,16 @@ func cgroupV2RelativePath() (string, bool) {
 		line := sc.Text()
 		// v2 entries have an empty controller list: "0::<path>".
 		if rest, ok := strings.CutPrefix(line, "0::"); ok {
-			return strings.TrimSpace(rest), true
+			return strings.TrimPrefix(rest, "/")
 		}
 	}
-	return "", false
+	return ""
 }
 
 // physicalMemory reads MemTotal from /proc/meminfo, which is reported in
 // kibibytes.
-func physicalMemory() (uint64, string, bool) {
-	f, err := os.Open("/proc/meminfo")
+func physicalMemory(procDir string) (uint64, string, bool) {
+	f, err := os.Open(filepath.Join(procDir, "meminfo"))
 	if err != nil {
 		return 0, "", false
 	}

@@ -42,9 +42,23 @@ sudo cp -a /etc/cheesewaf /var/backups/cheesewaf/config-$(date -u +%Y%m%dT%H%M%S
 sudo cp -a /var/lib/cheesewaf/cheesewaf.db /var/backups/cheesewaf/cheesewaf-$(date -u +%Y%m%dT%H%M%SZ).db
 ```
 
-备份完成后再替换二进制（或执行安装脚本升级，安装脚本会在停服后备份旧二进制、systemd 单元、Web 静态资源和目录权限并在失败时自动回滚，但不会备份 SQLite 数据库，因此数据库仍必须提前备份）。启动新版本时，SQLite 会在事务内按 `PRAGMA user_version`（当前版本为 7）执行迁移。迁移失败会回滚本次数据库改动，服务不会继续使用不完整的数据库。
+备份完成后再替换二进制（或执行安装脚本升级，安装脚本会在停服后备份旧二进制、systemd 单元、Web 静态资源和目录权限并在失败时自动回滚，但不会备份 SQLite 数据库，因此数据库仍必须提前备份）。启动新版本时，SQLite 会在事务内按 `PRAGMA user_version`（当前版本为 10）执行迁移。迁移失败会回滚本次数据库改动，服务不会继续使用不完整的数据库。
 
 ## 升级后检查
+
+同步更新后端和管理端的 `web/dist`，再检查登录与访客验证。使用自定义客户端时请注意：
+
+- 管理端登录按接口返回的 `mode` 展示验证方式。验证成功后，`expires_in_ms` 表示凭据的剩余有效毫秒数；收到 `429` 或 `503` 且包含 `Retry-After` 时，等待对应秒数后再试。同一浏览器的多个标签页可以分别保留一次性登录回执，仍受原有配额限制。
+- 访客端 Bot 验证码仍默认关闭。启用后，如果升级列表包含不同类型的交互，高风险访问可能需要连续完成两次验证。第一步返回 `202` 和 `data.next` 时表示还需继续验证，不代表已放行。内置页面会自动切换。
+- 访客验证接口返回 `503` 且 `data.retryable` 为 `true` 时，可按 `Retry-After` 等待后手动重试同一份验证答案。重试不会延长有效期。其他失败请按提示重新获取验证题，不要自动重放原始业务请求。
+- 未设置 `protection.bot.image_captcha_length` 时，图形码默认长度由 6 位改为 4 位。`captcha_escalation_types` 的新默认值是 `[shape_slider, rotate, text_click]`。已明确配置的有效长度与非空升级列表会保留。
+
+从 0.4.7 开始，Linux 服务器归档内附 `experimental/cheesewaf-edr-sidecar`，安装脚本和 systemd 服务都不会自动启动它。可在解压目录执行 `./experimental/cheesewaf-edr-sidecar --describe`，核对插件标识 `edr-waf-correlation`、版本 `1.1.0` 及六条规则。这只验证二进制和协议描述，不能证明已有宿主接入事件。
+
+开启自动审核的站点在启动时和运行中会重试未完成的自动决定。队列满或站点配置暂时读不到时，系统保留任务，不把读取失败当作关闭自动审核。接管和清理完成前，人工决定可能提示任务正被处理，请稍后重试。
+
+升级前先确认是否有受信任的内部 Next.js 请求通过公网代理。需要观察时，将对应站点的 `waf.attack_guard` 设为 `monitor`，看过命中记录后再决定是否恢复 `inherit`。如启用了回源并发上限，关注 `origin_capacity` 记录；设 `waf.performance.max_origin_inflight: 0` 可单独取消上限，无需关闭 WAF。
+
 
 ```bash
 sudo systemctl start cheesewaf
@@ -56,7 +70,7 @@ sudo journalctl -u cheesewaf -n 100 --no-pager
 
 ## 回滚
 
-如果新版本无法启动，先停止服务，再恢复同一时间点的二进制、Web 静态资源、配置和数据库备份。不要让旧版本打开已经由新版本升级过的数据库；如果数据库版本更高（例如已执行 forward-only 的迁移 6/7），旧版本会因 `ErrSQLiteSchemaTooNew` 拒绝启动。
+如果新版本无法启动，先停止服务，再恢复同一时间点的二进制、Web 静态资源、配置和数据库备份。不要让旧版本打开已经由新版本升级过的数据库；如果数据库版本更高（例如已执行到 schema version 10），旧版本会因 `ErrSQLiteSchemaTooNew` 拒绝启动。
 
 ```bash
 sudo systemctl stop cheesewaf

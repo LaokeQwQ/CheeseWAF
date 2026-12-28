@@ -49,6 +49,7 @@ import (
 	"github.com/LaokeQwQ/CheeseWAF/internal/ota"
 	"github.com/LaokeQwQ/CheeseWAF/internal/passkey"
 	"github.com/LaokeQwQ/CheeseWAF/internal/perf/gctune"
+	"github.com/LaokeQwQ/CheeseWAF/internal/protection/attackguard"
 	webshellprotect "github.com/LaokeQwQ/CheeseWAF/internal/protection/webshell"
 	"github.com/LaokeQwQ/CheeseWAF/internal/proxy"
 	"github.com/LaokeQwQ/CheeseWAF/internal/realtime"
@@ -294,7 +295,9 @@ func runServe(ctx context.Context) error {
 	}
 	defer proxyServer.Close()
 	proxyServer.SetPromoteStore(store)
-	var healthChecker *proxy.HealthChecker
+	healthChecker := proxy.NewHealthChecker(cfg.Sites, proxyServer.HealthRegistry())
+	// Site commits, system settings and file reloads publish under the
+	// handler's config mutation lock, including the checker restart.
 	reloadSites := func(sites []config.SiteConfig) error {
 		next := *cfg
 		next.Sites = append([]config.SiteConfig(nil), sites...)
@@ -302,43 +305,37 @@ func runServe(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		if err := proxyServer.UpdateSites(sites); err != nil {
+		if err := proxyServer.UpdateSitesAndPipeline(sites, nextPipeline); err != nil {
 			return err
 		}
-		proxyServer.UpdatePipeline(nextPipeline)
-		if healthChecker != nil {
-			healthChecker.UpdateSites(sites)
-		}
+		healthChecker.UpdateSites(sites)
 		return nil
 	}
 	var reviewAI *ai.Client
 	if cfg.AI.Enabled && cfg.AI.ReasoningRuntimeConfig().APIKey != "" {
 		reviewAI = ai.NewClient(cfg.AI.ReasoningRuntimeConfig(), nil)
 	}
-	proxyServer.SetReviewQueue(&review.Queue{
+	// Own the lifetime of every background component started by runServe. The
+	// command context is not necessarily cancelled when one listener fails, so
+	// using it directly would leave schedulers and monitoring goroutines running
+	// while deferred cleanup closes their stores and sinks.
+	runtimeCtx, stopRuntime := context.WithCancel(ctx)
+	reviewQueue := &review.Queue{
 		Store:  store,
 		Client: reviewAI,
-		AutoAgree: func(siteID string) bool {
-			site, err := store.GetSite(context.Background(), siteID)
-			return err == nil && site != nil && site.Advanced.SemanticPolicy.AutoAgree
+		AutoAgree: func(ctx context.Context, siteID string) (bool, error) {
+			site, err := store.GetSite(ctx, siteID)
+			if err != nil {
+				return false, err
+			}
+			return site != nil && site.Advanced.SemanticPolicy.AutoAgree, nil
 		},
 		PromoteSeconds: func(siteID string) int {
-			site, err := store.GetSite(context.Background(), siteID)
+			site, err := store.GetSite(runtimeCtx, siteID)
 			if err != nil || site == nil {
 				return 0
 			}
 			return site.Advanced.SemanticPolicy.PromoteSeconds
-		},
-		ApplyBlock: func(ctx context.Context, item *storage.ReviewItem) (string, error) {
-			ruleID, err := review.AddPayloadRule(ctx, store, item)
-			if err != nil {
-				return "", err
-			}
-			sites, err := store.ListSites(ctx)
-			if err != nil {
-				return "", err
-			}
-			return ruleID, reloadSites(storage.SitesToConfig(sites))
 		},
 		Notify: func(ctx context.Context, title, message, target string) {
 			users, err := store.ListUsers(ctx)
@@ -358,13 +355,8 @@ func runServe(ctx context.Context) error {
 				})
 			}
 		},
-	})
-	healthChecker = proxy.NewHealthChecker(cfg.Sites, proxyServer.HealthRegistry())
-	// Own the lifetime of every background component started by runServe. The
-	// command context is not necessarily cancelled when one listener fails, so
-	// using it directly would leave schedulers and monitoring goroutines running
-	// while deferred cleanup closes their stores and sinks.
-	runtimeCtx, stopRuntime := context.WithCancel(ctx)
+	}
+	defer reviewQueue.Stop()
 	defer stopRuntime()
 	healthChecker.Start(runtimeCtx)
 	startRemoteWrite(runtimeCtx, cfg, store, sink, time.Now(), hub, pluginIndex.Registry())
@@ -522,6 +514,13 @@ func runServe(ctx context.Context) error {
 			return nil
 		},
 	})
+	// Bind before publishing the queue to any request handler.
+	reviewRules := apiHandler.ReviewPayloadRules()
+	reviewQueue.ApplyBlock = reviewRules.Apply
+	reviewQueue.RollbackBlock = reviewRules.Rollback
+	reviewQueue.FinalizeBlock = reviewRules.Finalize
+	reviewQueue.StartClaimRecovery(runtimeCtx)
+	proxyServer.SetReviewQueue(reviewQueue)
 	// The serving runtime owns renewal even if ACME is enabled later through
 	// settings. Each scan reads the live configuration and skips disabled ACME.
 	// Constructing an embedded router alone still starts no background worker.
@@ -668,11 +667,14 @@ func runServe(ctx context.Context) error {
 	stopServing()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	// Long-lived admin SSE clients return when their transport closes.
+	// Drain the hub before waiting for handlers, not after spending the
+	// entire shared shutdown deadline waiting on those same clients.
+	_ = hub.Shutdown(shutdownCtx)
 	_ = admin.Shutdown(shutdownCtx)
 	if productionDeps != nil && !isNilProductionDependency(productionDeps.CRP) {
 		_ = productionDeps.CRP.Shutdown(shutdownCtx)
 	}
-	_ = hub.Shutdown(shutdownCtx)
 	_ = proxyHTTP.Shutdown(shutdownCtx)
 	if tlsServer != nil {
 		_ = tlsServer.Shutdown(shutdownCtx)
@@ -1579,29 +1581,12 @@ func startRemoteWrite(ctx context.Context, cfg *config.Config, store storage.Sto
 	}()
 }
 
-type monitorLogCounter interface {
-	Count(context.Context, storage.LogFilter) (int64, bool, error)
-}
-
 func exactMonitorLogTotals(ctx context.Context, sink storage.LogSink) (requests, blocked, challenges int64, ok bool) {
-	counter, supported := sink.(monitorLogCounter)
-	if !supported {
+	totals, supported, err := storage.ReadLogTotals(ctx, sink)
+	if err != nil || !supported {
 		return 0, 0, 0, false
 	}
-	count := func(filter storage.LogFilter) (int64, bool) {
-		value, available, err := counter.Count(ctx, filter)
-		return value, err == nil && available && value >= 0
-	}
-	if requests, ok = count(storage.LogFilter{}); !ok {
-		return 0, 0, 0, false
-	}
-	if blocked, ok = count(storage.LogFilter{Action: "block"}); !ok {
-		return 0, 0, 0, false
-	}
-	if challenges, ok = count(storage.LogFilter{Action: "challenge"}); !ok {
-		return 0, 0, 0, false
-	}
-	return requests, blocked, challenges, true
+	return totals.Requests, totals.Blocked, totals.Challenges, true
 }
 
 func intFromMonitorTotal(value int64) int {
@@ -1657,6 +1642,16 @@ func buildPipeline(cfg *config.Config) (*engine.Pipeline, error) {
 		if !site.Enabled || !site.WAF.Enabled || site.WAF.Mode == "off" {
 			continue
 		}
+		switches := site.WAF.SemanticEngines
+		// The guard checks specific endpoints and request shapes, not whole
+		// semantic categories. It can only inherit or soften the site's mode.
+		if site.WAF.AttackGuard != "off" {
+			mode := site.WAF.Mode
+			if site.WAF.AttackGuard == "monitor" || config.EffectiveParanoiaLevel(site.WAF.ParanoiaLevel) == 0 {
+				mode = "monitor"
+			}
+			detectors = append(detectors, siteScopedDetector{siteID: site.ID, detector: attackguard.New(mode)})
+		}
 		if compiled, err := enginerules.FromConfig(site.WAF.CustomRules); err != nil {
 			return nil, err
 		} else if len(compiled) > 0 {
@@ -1676,7 +1671,6 @@ func buildPipeline(cfg *config.Config) (*engine.Pipeline, error) {
 				}),
 			})
 		}
-		switches := site.WAF.SemanticEngines
 		// Single decision path: staged Analyzer covers all enabled categories.
 		// Standalone SQL/XSS/RCE/LFI/XXE/SSRF detectors are intentionally not
 		// mounted here to avoid double-scan cost and divergent FP behavior.
@@ -1739,6 +1733,10 @@ func buildPipeline(cfg *config.Config) (*engine.Pipeline, error) {
 type siteScopedDetector struct {
 	siteID   string
 	detector engine.Detector
+}
+
+func (d siteScopedDetector) DetectionSiteID() string {
+	return d.siteID
 }
 
 func (d siteScopedDetector) ID() string {
@@ -2101,31 +2099,17 @@ func ensureAuthSecret(baseDir string) (string, error) {
 	return secret, nil
 }
 
+var errAuthSecretPending = errors.New("auth secret has invalid size 0")
+
 func readAuthSecretEventually(path string) (string, error) {
-	var lastErr error
 	for attempt := 0; attempt < 1000; attempt++ {
 		secret, err := readAuthSecret(path)
-		if err == nil {
-			return secret, nil
-		}
-		lastErr = err
-		if !authSecretMayStillBeWritten(path, err) {
-			return "", err
+		if !errors.Is(err, errAuthSecretPending) {
+			return secret, err
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
-	return "", lastErr
-}
-
-func authSecretMayStillBeWritten(path string, readErr error) bool {
-	if errors.Is(readErr, os.ErrNotExist) {
-		return false
-	}
-	if strings.Contains(readErr.Error(), "invalid size 0") {
-		return true
-	}
-	info, err := os.Lstat(path)
-	return err == nil && info.Mode().IsRegular() && info.Size() == 0
+	return "", errAuthSecretPending
 }
 
 func readAuthSecret(path string) (string, error) {
@@ -2135,6 +2119,12 @@ func readAuthSecret(path string) (string, error) {
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return "", fmt.Errorf("auth secret is not a regular file")
+	}
+	// Creation reserves the name before applying the ACL and writing bytes.
+	// Decide whether to retry from this same snapshot: a second stat could
+	// already see the completed file after observing a provisional Windows ACL.
+	if info.Size() == 0 {
+		return "", errAuthSecretPending
 	}
 	if err := validateAuthSecretFilePermissions(path, info); err != nil {
 		return "", err

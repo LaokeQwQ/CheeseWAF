@@ -16,16 +16,18 @@ func TestShapeMaskPoolKeepsSafeMargins(t *testing.T) {
 	}
 	for _, kind := range kinds {
 		t.Run(string(kind), func(t *testing.T) {
-			mask, err := imageengine.NewShapeMask(kind, 72, 7, imageengine.Limits{})
-			if err != nil {
-				t.Fatal(err)
-			}
-			bounds, ok := alphaBounds(mask.Alpha)
-			if !ok {
-				t.Fatal("mask is empty")
-			}
-			if bounds.Min.X < 7 || bounds.Min.Y < 7 || bounds.Max.X > 65 || bounds.Max.Y > 65 {
-				t.Fatalf("mask violates safe margin: %v", bounds)
+			for _, angle := range []int{-12, 0, 12} {
+				mask, err := imageengine.NewTiltedShapeMask(kind, 72, 7, angle, imageengine.Limits{})
+				if err != nil {
+					t.Fatal(err)
+				}
+				bounds, ok := alphaBounds(mask.Alpha)
+				if !ok || bounds.Dx() < 36 || bounds.Dy() < 36 {
+					t.Fatalf("angle %d°: mask too small: %v", angle, bounds)
+				}
+				if bounds.Min.X < 7 || bounds.Min.Y < 7 || bounds.Max.X > 65 || bounds.Max.Y > 65 {
+					t.Fatalf("angle %d°: mask violates safe margin: %v", angle, bounds)
+				}
 			}
 		})
 	}

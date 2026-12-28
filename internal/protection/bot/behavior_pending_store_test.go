@@ -249,3 +249,60 @@ func TestBehaviorPendingStoreRotatingOwnersCannotBypassPeerQuota(t *testing.T) {
 		t.Fatalf("rotated owner bypassed peer quota: %v", err)
 	}
 }
+
+func TestBehaviorHandoffLeaseDoesNotRenewOrDuplicateOriginal(t *testing.T) {
+	now := time.Unix(1000, 0)
+	s := newBehaviorPendingStore(1, 1, func() time.Time { return now })
+	first := pendingFixture("one", now.Add(time.Minute))
+	first.next = captcha.BehaviorRotate
+	if err := s.Add("first", first); err != nil {
+		t.Fatal(err)
+	}
+	reserve := func() (*behaviorPendingReservation, error) {
+		return s.reserve(first.owner, first.peer, first.expires, "first")
+	}
+	if _, err := reserve(); err == nil {
+		t.Fatal("transfer without a claim")
+	}
+	if _, ok := s.Claim("first", first.owner); !ok {
+		t.Fatal("missing original")
+	}
+	if _, err := s.reserve("other", first.peer, first.expires, "first"); err == nil {
+		t.Fatal("transfer to different owner")
+	}
+	if _, err := s.reserve(first.owner, first.peer, first.expires.Add(time.Second), "first"); err == nil {
+		t.Fatal("extended handoff deadline")
+	}
+	lease, err := reserve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Start(lease); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reserve(); err == nil {
+		t.Fatal("two leases for one claim")
+	}
+	now = now.Add(generationReservationTTL)
+	if s.Len() != 1 || len(s.reservations) != 0 || len(s.rates.records) != 2 {
+		t.Fatal("expired lease must restore only the slot, not the charged work")
+	}
+	got, ok := s.Claim("first", first.owner)
+	if !ok || got != first {
+		t.Fatal("lost original challenge")
+	}
+	if err := s.Commit(lease, "late", first); err == nil || s.Rollback(lease) {
+		t.Fatal("expired lease modified the new claim")
+	}
+	if _, ok := s.Claim("first", first.owner); ok {
+		t.Fatal("stale rollback released the new claim")
+	}
+	lease, err = reserve()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = first.expires
+	if s.Len() != 0 || s.Rollback(lease) || len(s.expirations) != 0 || len(s.ownerPending)+len(s.peerPending)+len(s.ownerReserved)+len(s.peerReserved) != 0 {
+		t.Fatal("expired challenge or capacity was resurrected")
+	}
+}

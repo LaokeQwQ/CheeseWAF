@@ -65,7 +65,11 @@ func datadogEventsEndpoint(cfg config.NotifierConfig) (string, error) {
 	}
 	parsed.Path = strings.TrimRight(parsed.Path, "/") + "/api/v1/events"
 	parsed.RawPath = ""
-	return parsed.String(), nil
+	endpoint := parsed.String()
+	if err := requireHTTPSForNotifierCredentials(endpoint, cfg); err != nil {
+		return "", err
+	}
+	return endpoint, nil
 }
 
 // datadogAlertType maps alert severities onto the alert_type values accepted

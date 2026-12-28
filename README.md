@@ -117,12 +117,15 @@ CheeseWAF Core Engine
 
 ## Features
 
-- **AST Semantic Analysis**: Restores syntax trees to catch SQL injection, XSS, and command execution without regex false positives or bypass flaws.
+- **AST Semantic Analysis**: Uses syntax and request context to detect SQL injection, XSS and command execution.
+- **Exploit probe guard**: Checks targeted combinations of headers, paths and parameters. A CVE label describes a request pattern, not the state of the origin.
+- **Origin concurrency limit**: Caps in-flight origin work per site without relying on IP addresses, fingerprints or traffic history.
 - **ALAP Asynchronous Review**: Evaluates ambiguous samples out-of-band via model APIs without increasing live proxy latency.
 - **0–5 Paranoia Levels**: Distinguishes between isolated exploit payloads and attacks embedded inside long text fields, with temporary escalation windows (`promote_seconds`).
 - **Access Control & Bot Defense**: Built-in IP allow/block lists, GeoIP blocking, client soft fingerprinting, slider CAPTCHAs, and sharded sliding-window rate limiting.
 - **Flexible Gateway Integration**: Operates as a standalone reverse proxy or sidecar integration for NGINX, Envoy, and Kubernetes Ingress via `adapterd`.
 - **Offline Security Plugins**: Supports CRP v1 offline packages with Ed25519 signature checks and rollback protection.
+- **Experimental EDR**: An optional local process correlates redacted events and proposes responses. It collects no host telemetry and never enforces a block.
 - **Tri-Interface Management**: Responsive Web UI, interactive terminal CLI (`waf-cli`), and REST API.
 - **Zero-Dependency Footprint**: Embedded SQLite engine operates out of the box with tens of megabytes of baseline memory.
 
@@ -139,21 +142,47 @@ flowchart TB
   IP -->|Matched Blocklist| Block[Block & Return Security Response]
   IP -->|Pass| Bot{Bot Defense / Rate Limit / Queue}
   Bot -->|Threshold Exceeded| Challenge[CAPTCHA Challenge / Queue]
-  Challenge -->|Verified| Sem
-  Bot -->|Pass| Sem[Semantic Analyzer Engine]
+  Challenge -->|Verified| AttackGuard[High-confidence Exploit Probe Guard]
+  Bot -->|Pass| AttackGuard
+  AttackGuard -->|No match or log only| Sem[Semantic Analyzer Engine]
+  AttackGuard -->|Policy blocks| Block
   Sem --> Shape{Payload Shape & Level Check}
   Shape -->|Isolated Attack Level 2-5| Block
   Shape -->|Embedded Payload Level 5| Block
   Shape -->|Embedded Payload Level 2-4| Pass[Pass to Origin & Async Enqueue]
-  Shape -->|Clean Traffic| Origin[Forward to Upstream Origin]
-  Pass --> Origin
+  Shape -->|Needs origin| Slots{Site origin capacity}
+  Pass --> Slots
+  Slots -->|Available or unlimited| Origin[Forward to origin]
+  Slots -->|Full| Busy[503 Retry later]
   Pass -.->|Async Enqueue| Queue[ALAP Review Queue]
   Sem -.->|Level 5 Blocked Sample| Queue
   Queue --> LLM[Invoke Configured Model]
+  LLM --> Review{Review outcome}
   Review -->|High / Critical| Rule[Auto-Generate Site Payload Rule]
   Review -->|Low Risk / FP| Dismiss[Archive or Add to Allowlist]
   Rule -.->|Hot Reload Site Custom Rule| Sem
 ```
+
+### Site protection and origin concurrency
+
+In the site detail page, start with logging and set the limit according to your origin's capacity. For YAML, merge the fields below into the existing site configuration, keeping `waf.enabled`, `mode`, `semantic_engines` and your other settings. The limit of `64` is an example.
+
+```yaml
+waf:
+  attack_guard: monitor
+  performance:
+    max_origin_inflight: 64
+```
+
+- `attack_guard` defaults to `inherit` (follow the site WAF). `monitor` logs matches, and `off` disables just this guard. At paranoia level 0 the guard only logs. Semantic detectors, custom rules and route policies remain independent. Look for `protection.attackguard.*` in detection logs when reviewing matches.
+- The guard checks selected request shapes associated with Log4Shell, Spring4Shell, Struts, Apache/Citrix traversal, ProxyShell, PHP-CGI and PHPUnit, as well as sensitive deployment files and cloud metadata URLs. It inspects up to 64 KiB each of the path, query and decoded body, and 8 KiB total of header values (4 KiB per value). Above 64 header names, only prioritized fields and the reserved header are inspected. The guard treats the [Next.js middleware header](https://github.com/vercel/next.js/security/advisories/GHSA-f82v-jwr5-mffw) as internal-only. If legitimate internal calls cross the same ingress, start with `monitor`. Keep patching the origin.
+- `max_origin_inflight` is unlimited if omitted or `0`. Values from 1 to 65536 apply per proxy instance and site ID, shared across site aliases. Cache hits and local responses do not count. Retries share one slot; WebSockets hold it until disconnect. When full, the proxy returns `503` with `Retry-After: 1` and `Cache-Control: no-store` and logs `origin_capacity`. The limit applies even with the WAF off.
+
+### Experimental EDR 1.1.0
+
+Linux release archives include `experimental/cheesewaf-edr-sidecar`. The installer neither installs nor starts it. From the extracted archive, run `./experimental/cheesewaf-edr-sidecar --describe` to see the protocol and six rules. Processing events requires a host that provides the data plane on file descriptors 3 and 4. A standard proxy does not automatically stream events to it. The [plugin repository](https://github.com/LaokeQwQ/CheeseSec_Plugin) provides the matching descriptor, not an installer.
+
+The correlator separates tenants, sites, hashed subjects and policy epochs. Two new five-minute rules correlate injection and protocol hits, or at least three rule hits and two failed challenges. Repeating an event ID within the retained window does not increase counts. Hints are drafts: even a `contain` suggestion changes no policy by itself.
 
 ### Default Network Listeners
 
@@ -627,11 +656,11 @@ waf-cli --config ./data/config/cheesewaf.yaml rules example --format yaml
 # Import custom rules (validates and deduplicates automatically)
 waf-cli --config ./data/config/cheesewaf.yaml rules import --site default --file custom_rules.yaml
 
-# Export active rules
+# Export the saved rules for this site
 waf-cli --config ./data/config/cheesewaf.yaml rules export --site default --format json
 ```
 
-Live policy files hot-reload automatically upon file changes or when receiving a `SIGHUP` signal. Listener, TLS, storage, logging, scheduler, and ACME runtime changes still require a service restart. If an imported rule contains syntax errors, the service continues running with its existing active rules.
+After a CLI import or a direct edit to the main configuration file, restart the service and verify the active rules. The service does not watch that file or reload it on `SIGHUP`. To update site rules without restarting, save them in the console. For system settings, check the `restart_required` field in the API response.
 
 ---
 

@@ -21,6 +21,9 @@ type SSETransport struct {
 }
 
 func (h *Hub) SSEHandler(w http.ResponseWriter, r *http.Request) {
+	if h == nil || r.Context().Err() != nil {
+		return
+	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
@@ -35,15 +38,19 @@ func (h *Hub) SSEHandler(w http.ResponseWriter, r *http.Request) {
 		done:    r.Context().Done(),
 		closed:  make(chan struct{}),
 	}
-	if err := transport.Send(r.Context(), ConnectedMessage("sse")); err != nil {
-		return
-	}
-	h.Add(transport)
-	defer h.Remove(transport)
+	h.add(transport, ConnectedMessage("sse"))
 	select {
 	case <-r.Context().Done():
 	case <-transport.closed:
 	}
+	h.Remove(transport)
+	// Remove, eviction and shutdown initiate Close asynchronously. Join both
+	// Close and the in-flight Send (including Flush and its deadline reset)
+	// before net/http reclaims the writer. Later sends see closed under mu.
+	_ = transport.Close()
+	transport.mu.Lock()
+	transport.w, transport.flusher = nil, nil
+	transport.mu.Unlock()
 }
 
 func (t *SSETransport) Send(ctx context.Context, msg *Message) error {
@@ -74,6 +81,12 @@ func (t *SSETransport) Send(ctx context.Context, msg *Message) error {
 		return err
 	}
 	defer func() { _ = controller.SetWriteDeadline(time.Time{}) }()
+	// Close may have interrupted us just before we armed the write deadline.
+	select {
+	case <-t.closed:
+		return context.Canceled
+	default:
+	}
 	if _, err := fmt.Fprintf(t.w, "event: %s\ndata: %s\n\n", msg.Type, data); err != nil {
 		return err
 	}
@@ -92,14 +105,20 @@ func (t *SSETransport) Receive(context.Context) (*Message, error) {
 
 func (t *SSETransport) Close() error {
 	t.closeOnce.Do(func() {
+		if t.closed != nil {
+			close(t.closed)
+		}
+		// An idle stream needs no interrupt. Setting an expired deadline
+		// would also affect the server's final response flush.
+		if t.mu.TryLock() {
+			t.mu.Unlock()
+			return
+		}
 		if t.w != nil {
 			err := http.NewResponseController(t.w).SetWriteDeadline(time.Now())
 			if err != nil && !errors.Is(err, http.ErrNotSupported) {
 				t.closeErr = err
 			}
-		}
-		if t.closed != nil {
-			close(t.closed)
 		}
 	})
 	return t.closeErr

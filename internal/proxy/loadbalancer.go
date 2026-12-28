@@ -11,24 +11,25 @@ import (
 )
 
 type LoadBalancer struct {
-	mu        sync.RWMutex
-	next      map[string]uint64
-	inflight  map[string]int
-	sites     []config.SiteConfig
-	byHost    map[string]config.SiteConfig
-	allByHost map[string]config.SiteConfig
-	health    *HealthRegistry
+	mu       sync.RWMutex
+	next     map[string]uint64
+	inflight map[string]int
+	hosts    siteHostIndex
+	health   *HealthRegistry
+}
+
+// An index is immutable after publication. Domains on the same site share
+// one config copy; the proxy publishes the index with its compiled runtimes.
+type siteHostIndex struct {
+	enabled, configured map[string]*config.SiteConfig
 }
 
 func NewLoadBalancer(sites []config.SiteConfig) *LoadBalancer {
-	lb := &LoadBalancer{
-		next:      map[string]uint64{},
-		inflight:  map[string]int{},
-		sites:     sites,
-		allByHost: map[string]config.SiteConfig{},
-	}
-	lb.rebuildHostIndexLocked()
-	return lb
+	return newLoadBalancer(newSiteHostIndex(sites))
+}
+
+func newLoadBalancer(hosts siteHostIndex) *LoadBalancer {
+	return &LoadBalancer{next: map[string]uint64{}, inflight: map[string]int{}, hosts: hosts}
 }
 
 func (lb *LoadBalancer) WithHealth(health *HealthRegistry) *LoadBalancer {
@@ -40,12 +41,16 @@ func (lb *LoadBalancer) UpdateSites(sites []config.SiteConfig, health *HealthReg
 	if lb == nil {
 		return
 	}
+	lb.updateHosts(newSiteHostIndex(sites), health)
+}
+
+func (lb *LoadBalancer) updateHosts(hosts siteHostIndex, health *HealthRegistry) {
 	lb.mu.Lock()
-	lb.sites = append([]config.SiteConfig(nil), sites...)
+	lb.hosts = hosts
 	lb.health = health
 	lb.next = map[string]uint64{}
-	lb.inflight = map[string]int{}
-	lb.rebuildHostIndexLocked()
+	// Attempts outlive configuration reloads. Track removes each upstream's
+	// counter when its last attempt finishes, even for a removed upstream.
 	lb.mu.Unlock()
 }
 
@@ -53,22 +58,13 @@ func (lb *LoadBalancer) UpdateSites(sites []config.SiteConfig, health *HealthReg
 // When no site matches, it returns an empty SiteConfig (ID == "") so callers can
 // reject the request instead of falling back to another tenant's site.
 func (lb *LoadBalancer) SiteForHost(host string) config.SiteConfig {
-	host = normalizeRequestHost(host)
 	if lb == nil {
 		return config.SiteConfig{}
 	}
 	lb.mu.RLock()
-	site, ok := lb.byHost[host]
-	if !ok {
-		if dot := strings.IndexByte(host, '.'); dot > 0 {
-			site, ok = lb.byHost["*"+host[dot:]]
-		}
-	}
+	index := lb.hosts.enabled
 	lb.mu.RUnlock()
-	if ok {
-		return site
-	}
-	return config.SiteConfig{}
+	return lookupSite(index, normalizeRequestHost(host))
 }
 
 // ConfiguredSiteForHost returns a site by domain even when the site is
@@ -76,22 +72,13 @@ func (lb *LoadBalancer) SiteForHost(host string) config.SiteConfig {
 // inspection uses this to distinguish "unknown host" from "configured but
 // disabled site" and avoid turning a disabled site into a hard block.
 func (lb *LoadBalancer) ConfiguredSiteForHost(host string) config.SiteConfig {
-	host = normalizeRequestHost(host)
 	if lb == nil {
 		return config.SiteConfig{}
 	}
 	lb.mu.RLock()
-	site, ok := lb.allByHost[host]
-	if !ok {
-		if dot := strings.IndexByte(host, '.'); dot > 0 {
-			site, ok = lb.allByHost["*"+host[dot:]]
-		}
-	}
+	index := lb.hosts.configured
 	lb.mu.RUnlock()
-	if ok {
-		return site
-	}
-	return config.SiteConfig{}
+	return lookupSite(index, normalizeRequestHost(host))
 }
 
 func normalizeRequestHost(host string) string {
@@ -105,10 +92,23 @@ func normalizeRequestHost(host string) string {
 	return strings.TrimSuffix(host, ".")
 }
 
-func (lb *LoadBalancer) rebuildHostIndexLocked() {
-	index := make(map[string]config.SiteConfig, len(lb.sites)*2)
-	all := make(map[string]config.SiteConfig, len(lb.sites)*2)
-	for _, site := range lb.sites {
+func lookupSite(index map[string]*config.SiteConfig, host string) config.SiteConfig {
+	site := index[host]
+	if site == nil {
+		if dot := strings.IndexByte(host, '.'); dot > 0 {
+			site = index["*"+host[dot:]]
+		}
+	}
+	if site == nil {
+		return config.SiteConfig{}
+	}
+	return *site
+}
+
+func newSiteHostIndex(sites []config.SiteConfig) siteHostIndex {
+	index := make(map[string]*config.SiteConfig, len(sites)*2)
+	all := make(map[string]*config.SiteConfig, len(sites)*2)
+	for _, site := range sites {
 		for _, domain := range site.Domains {
 			key := normalizeRequestHost(domain)
 			if key == "" {
@@ -118,19 +118,18 @@ func (lb *LoadBalancer) rebuildHostIndexLocked() {
 			// share a domain; the full index is only used for diagnostics and
 			// disabled-site adapter semantics.
 			if _, exists := all[key]; !exists || site.Enabled {
-				all[key] = site
+				all[key] = &site
 			}
 			if !site.Enabled {
 				continue
 			}
 			// First enabled site wins for a domain (stable with previous linear scan).
 			if _, exists := index[key]; !exists {
-				index[key] = site
+				index[key] = &site
 			}
 		}
 	}
-	lb.byHost = index
-	lb.allByHost = all
+	return siteHostIndex{enabled: index, configured: all}
 }
 
 func (lb *LoadBalancer) Next(site config.SiteConfig, clientIP string) (*url.URL, error) {
@@ -142,7 +141,7 @@ func (lb *LoadBalancer) nextExcluding(site config.SiteConfig, clientIP string, s
 	if len(skip) > 0 {
 		filtered := make([]config.UpstreamConfig, 0, len(candidates))
 		for _, candidate := range candidates {
-			if _, skipped := skip[normalizeUpstream(candidate.Address)]; skipped {
+			if _, skipped := skip[upstreamKeyFromAddress(candidate.Address)]; skipped {
 				continue
 			}
 			filtered = append(filtered, candidate)
@@ -246,7 +245,7 @@ func (lb *LoadBalancer) inflightLocked(address string) int {
 	if lb.inflight == nil {
 		return 0
 	}
-	return lb.inflight[normalizeUpstream(address)]
+	return lb.inflight[upstreamKeyFromAddress(address)]
 }
 
 func ipHashIndex(clientIP string, candidates []config.UpstreamConfig) int {
@@ -269,8 +268,24 @@ func rendezvousScore(clientIP, address string) uint64 {
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(clientIP))
 	_, _ = h.Write([]byte{0})
-	_, _ = h.Write([]byte(normalizeUpstream(address)))
+	_, _ = h.Write([]byte(upstreamKeyFromAddress(address)))
 	return h.Sum64()
+}
+
+// upstreamKeyFromAddress gives configured addresses the same identity used
+// for an in-flight target. Query, fragment and userinfo are intentionally not
+// part of upstream identity; path and RawPath are. Keep all consumers (health,
+// retry and least-conn) on this one canonicalization path.
+func upstreamKeyFromAddress(address string) string {
+	normalized := normalizeUpstream(address)
+	target, err := url.Parse(normalized)
+	if err != nil {
+		return normalized
+	}
+	if key := upstreamKeyFromURL(target); key != "" {
+		return key
+	}
+	return normalized
 }
 
 func upstreamKeyFromURL(target *url.URL) string {
@@ -281,11 +296,17 @@ func upstreamKeyFromURL(target *url.URL) string {
 	if host == "" {
 		return ""
 	}
-	scheme := strings.TrimSpace(target.Scheme)
-	if scheme == "" {
+	// Match normalizeUpstream without re-parsing the URL or retaining
+	// userinfo, query or fragment. RawPath preserves escaped separators.
+	scheme := strings.ToLower(strings.TrimSpace(target.Scheme))
+	switch scheme {
+	case "", "ws":
 		scheme = "http"
+	case "wss":
+		scheme = "https"
 	}
-	return normalizeUpstream(scheme + "://" + host)
+	key := url.URL{Scheme: scheme, Host: host, Path: target.Path, RawPath: target.RawPath}
+	return key.String()
 }
 
 func (lb *LoadBalancer) healthyUpstreams(site config.SiteConfig) []config.UpstreamConfig {

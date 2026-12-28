@@ -5,6 +5,8 @@ package activation
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -92,7 +94,7 @@ func TestEDRSidecarEmitsAuthBurstHint(t *testing.T) {
 		t.Fatalf("config: %v", err)
 	}
 	now := time.Date(2026, 10, 24, 12, 0, 0, 0, time.UTC)
-	var hint hostapi.Result
+	// Keep the original reduced host payload (no rule_family) working.
 	for i := range 10 {
 		event := edr.Event{
 			EventID: "evt-" + string(rune('a'+i)), EventType: "auth_failure",
@@ -109,24 +111,76 @@ func TestEDRSidecarEmitsAuthBurstHint(t *testing.T) {
 			t.Fatalf("event %d: %v", i, err)
 		}
 	}
-	// The sidecar runs in a child process, so under a loaded CI host the hint
-	// arrives after all events are queued. Wait for it instead of sampling the
-	// channel non-blocking and racing the scheduler.
-	for hint.Kind != hostapi.ResultHint {
+	checkHint := func(subject string, score int, disposition string, evidence string) {
+		t.Helper()
 		select {
-		case hint = <-session.Results():
+		case result, ok := <-session.Results():
+			if !ok || result.Kind != hostapi.ResultHint {
+				t.Fatalf("unexpected result %q (open=%v)", result.Kind, ok)
+			}
+			var decoded edr.Hint
+			if err := json.Unmarshal(result.Payload, &decoded); err != nil {
+				t.Fatal(err)
+			}
+			if decoded.PluginID != edr.PluginID || decoded.PluginVersion != edr.PluginVersion || decoded.PolicyEpoch != 7 ||
+				decoded.Subject.SubjectHash != subject || decoded.Risk.Score != score || decoded.Risk.ProposedDisposition != disposition ||
+				len(decoded.EvidenceRefs) != 1 || decoded.EvidenceRefs[0] != evidence {
+				t.Fatalf("unexpected advisory hint: %+v", decoded)
+			}
+			if err := session.SendHintReceipt(ctx, result.Sequence, true, ""); err != nil {
+				t.Fatal(err)
+			}
 		case <-ctx.Done():
-			t.Fatalf("no hint produced before the deadline: %#v", hint)
+			t.Fatal("no hint produced before the deadline")
 		}
 	}
-	var decoded map[string]any
-	if err := json.Unmarshal(hint.Payload, &decoded); err != nil {
-		t.Fatal(err)
+	checkHint(strings.Repeat("e", 64), 60, "review", "evidence:evt")
+
+	// A rejected event must not terminate the session or contribute to hints.
+	if err := session.SendEvent(ctx, json.RawMessage(`{"raw_request":"forbidden"}`)); !errors.Is(err, hostapi.ErrAckRejected) {
+		t.Fatalf("invalid event accepted: %v", err)
 	}
-	if decoded["plugin_id"] != edr.PluginID {
-		t.Fatalf("hint plugin = %v", decoded["plugin_id"])
-	}
-	if decoded["policy_epoch"] != float64(7) {
-		t.Fatalf("hint policy_epoch = %v", decoded["policy_epoch"])
+
+	// Exercise both new correlations over the real fd3/fd4 session using the
+	// full v1 shape. The host supplies an authenticated, ordered source stream.
+	seq := 0
+	for _, tc := range []struct {
+		subject     string
+		families    []string
+		score       int
+		disposition string
+	}{
+		{"a", []string{"injection", "protocol"}, 80, "review"},
+		{"b", []string{"injection", "bot", "injection", "bot", "injection"}, 85, "contain"},
+	} {
+		subject := strings.Repeat(tc.subject, 64)
+		var ref string
+		for _, family := range tc.families {
+			seq++
+			kind, challenge := "waf_rule_hit", "not-applicable"
+			if family == "bot" {
+				kind, challenge = "challenge_failed", "failed"
+			}
+			ref = fmt.Sprintf("evidence:waf:%d", seq)
+			raw, err := json.Marshal(map[string]any{
+				"api_version": "cheesewaf/waf-security-event/v1", "event_id": fmt.Sprintf("event:waf:%d", seq),
+				"event_type": kind, "observed_at": now.Add(time.Duration(seq) * time.Second),
+				"tenant_ref": "tenant-1", "site_ref": "site-1", "route_ref": "route:login",
+				"source_instance_ref": "instance:waf", "stream_ref": "stream:waf", "sequence": seq,
+				"subject_hash": subject, "severity": "medium", "count": 1, "window_seconds": 60,
+				"evidence_refs": []string{ref},
+				"metadata": map[string]string{
+					"rule_family": family, "method_class": "write", "status_class": "4xx",
+					"challenge_result": challenge, "auth_factor": "not-applicable",
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := session.SendEvent(ctx, raw); err != nil {
+				t.Fatalf("event %d: %v", seq, err)
+			}
+		}
+		checkHint(subject, tc.score, tc.disposition, ref)
 	}
 }

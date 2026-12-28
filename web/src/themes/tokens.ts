@@ -24,8 +24,8 @@ export const themeMeta: Record<
   ResolvedThemeName,
   { themeColor: string; colorScheme: 'light' | 'dark' }
 > = {
-  light: { themeColor: '#f6f8fb', colorScheme: 'light' },
-  dark: { themeColor: '#0d1117', colorScheme: 'dark' },
+  light: { themeColor: '#f5f7fb', colorScheme: 'light' },
+  dark: { themeColor: '#101318', colorScheme: 'dark' },
   blackGold: { themeColor: '#0a0a08', colorScheme: 'dark' },
   blueWhite: { themeColor: '#eef6ff', colorScheme: 'light' },
   pinkWhite: { themeColor: '#fdf6f9', colorScheme: 'light' },

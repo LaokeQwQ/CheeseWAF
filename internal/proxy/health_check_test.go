@@ -125,6 +125,27 @@ func TestHealthCheckerUsesStatusAndConfiguredThresholds(t *testing.T) {
 	}
 }
 
+func TestHealthRegistryUsesCanonicalUpstreamKey(t *testing.T) {
+	site := config.SiteConfig{ID: "health-key", WAF: config.WAFConfig{HealthCheck: config.HealthCheckConfig{
+		HealthyThreshold: 1, UnhealthyThreshold: 1,
+	}}, Upstreams: []config.UpstreamConfig{
+		{Address: "http://origin.test/catalog%2Fblue?key=1"},
+		{Address: "http://origin.test/catalog?key=2"},
+	}}
+	registry := NewHealthRegistry([]config.SiteConfig{site})
+	registry.SetForSite(site.ID, "http://origin.test/catalog%2Fblue?key=2", false)
+	if registry.HealthyForSite(site.ID, site.Upstreams[0].Address) {
+		t.Fatal("query variants of the same configured upstream must share health state")
+	}
+	if !registry.HealthyForSite(site.ID, site.Upstreams[1].Address) {
+		t.Fatal("a different escaped path must keep an independent health state")
+	}
+	registry.Set("http://origin.test/catalog%2Fblue?key=3", true)
+	if !registry.HealthyForSite(site.ID, site.Upstreams[0].Address) {
+		t.Fatal("global health update should use the same path-preserving key")
+	}
+}
+
 func TestHealthCheckerUsesWebSocketUpgradeForWSUpstreams(t *testing.T) {
 	var upgradeSeen atomic.Bool
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

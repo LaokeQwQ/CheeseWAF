@@ -78,12 +78,8 @@ run_regression_test() {
   fi
 }
 
-workflow_files=(
-  .github/workflows/ci.yml
-  .forgejo/workflows/ci.yml
-)
-
-for workflow in "${workflow_files[@]}"; do
+check_ci_workflow() {
+  local workflow="$1" governance_var
   [[ -r "$workflow" ]] || fail "missing workflow: ${workflow}"
   grep -A1 -Fx 'permissions:' "$workflow" | grep -Eq '^[[:space:]]+contents:[[:space:]]+read([[:space:]]*(#.*)?)?$' ||
     fail "${workflow} must set default permissions.contents to read"
@@ -149,9 +145,12 @@ for workflow in "${workflow_files[@]}"; do
     fail "${workflow} does not pin the benign minimum for the semantic gate"
   grep -Fq 'TPR_MIN_ATTACK:' "$workflow" ||
     fail "${workflow} does not pin the attack minimum for the semantic gate"
-done
+}
 
 github_workflow=.github/workflows/ci.yml
+check_ci_workflow "$github_workflow"
+grep -Fq 'node scripts/npm-audit-gate.mjs' "$github_workflow" ||
+  fail "GitHub web-audit must use the npm-audit-gate"
 grep -Fq 'publish_prerelease:' "$github_workflow" ||
   fail "${github_workflow} must expose an explicit publish_prerelease input"
 grep -Fq "if: github.event_name == 'workflow_dispatch' && inputs.publish_prerelease == true" "$github_workflow" ||
@@ -405,7 +404,7 @@ grep -Fq 'CHEESEWAF_REF_NAME: ${{ github.ref_name }}' .github/workflows/ci.yml |
   fail "release verification must pass the ref name through the environment"
 grep -Fq '"$CHEESEWAF_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-beta)?$' .github/workflows/ci.yml ||
   fail "versioned release verification must validate the environment ref as exact stable or beta version"
-if grep -nE '\[\[.*\$\{\{[[:space:]]*github\.' .github/workflows/ci.yml .forgejo/workflows/ci.yml; then
+if grep -nE '\[\[.*\$\{\{[[:space:]]*github\.' "$github_workflow"; then
   fail "workflow expressions must not be interpolated directly into shell conditionals"
 fi
 grep -Fq "if: \${{ !(github.ref_type == 'tag' && startsWith(github.ref_name, 'v')) }}" .github/workflows/ci.yml ||
@@ -578,8 +577,6 @@ grep -Fq '{{ .Env.CHEESEWAF_VERSION_PREFIX }}-PreTest' .goreleaser.yaml ||
   fail "GoReleaser snapshot version must read the product-version env"
 grep -Fq 'export CHEESEWAF_VERSION_PREFIX="$(cat scripts/ci/product-version)"' .github/workflows/ci.yml ||
   fail "GitHub Actions must export the product version before goreleaser"
-grep -Fq 'export CHEESEWAF_VERSION_PREFIX="$(cat scripts/ci/product-version)"' .forgejo/workflows/ci.yml ||
-  fail "Forgejo must export the product version before goreleaser"
 
 if grep -Fq '*SNAPSHOT*' scripts/ci/verify-release.sh; then
   fail "GoReleaser GUI skip must not depend on SNAPSHOT in the archive name"
@@ -602,6 +599,23 @@ grep -Fq 'CHEESEWAF_VERSION_PREFIX' scripts/ci/package-release.sh ||
 grep -Fq 'CHEESEWAF_VERSION_PREFIX' .goreleaser.yaml ||
   fail "GoReleaser must use the CHEESEWAF_VERSION_PREFIX env override"
 
+# Keep source, container and private dashboard builds on the same default
+# as the channel artifacts. Explicit release ldflags still take precedence.
+[[ "$(awk '$1 == "Version" && $2 == "=" { gsub(/"/, "", $3); print $3; exit }' internal/version/version.go)" == "$product_version" ]] ||
+  fail "internal/version default must match product-version"
+grep -Fqx "ARG VERSION=$product_version" deploy/docker/Dockerfile ||
+  fail "container default must match product-version"
+python3 - "$product_version" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+package = json.loads(Path("web/package.json").read_text(encoding="utf-8"))
+lock = json.loads(Path("web/package-lock.json").read_text(encoding="utf-8"))
+if not all(item["version"] == sys.argv[1] for item in (package, lock, lock["packages"][""])):
+    raise SystemExit("dashboard package and lock versions must match product-version")
+PY
+
 # Local build naming/ldflags must match the release naming contract and inject
 # the same version/commit/build-time/channel metadata as package-release.sh.
 grep -Fq 'cheesewaf-${goarch}-${goos}-${FILENAME_VERSION}' scripts/build-all.sh ||
@@ -617,29 +631,14 @@ grep -Fq 'internal/version.Channel=' scripts/build-all.sh ||
 grep -Fq 'bin/$(BINARY_NAME)-$$goarch-$$goos-$(subst +,-,$(VERSION))$$ext' Makefile ||
   fail "Makefile build-all must use cheesewaf-{arch}-{os}-{version} names"
 
-# Forgejo alignment: shared npm audit gate. actionlint only lints GitHub YAML;
-# Forgejo uses https://data.forgejo.org/... action URLs that actionlint cannot
-# parse, so Forgejo gets a YAML and action-reference gate of its own.
-grep -Fq 'bash scripts/ci/verify-forgejo-workflow.sh' .forgejo/workflows/ci.yml ||
-  fail "Forgejo ci-static must run the Forgejo workflow YAML gate"
-[[ -x scripts/ci/verify-forgejo-workflow.sh ]] ||
-  fail "Forgejo workflow YAML gate must be executable"
-bash scripts/ci/verify-forgejo-workflow.sh
-grep -Fq 'node scripts/npm-audit-gate.mjs' .forgejo/workflows/ci.yml ||
-  fail "Forgejo web-audit must use the shared npm-audit-gate"
-
-# GitHub and Forgejo must protect the same paths with the same owners.
-for codeowners in .github/CODEOWNERS .forgejo/CODEOWNERS; do
-  [[ -r "$codeowners" ]] || fail "missing ${codeowners}"
-  grep -Fqx '* @LaokeQwQ' "$codeowners" ||
-    fail "${codeowners} must declare @LaokeQwQ as the default owner"
-  for protected_path in /.forgejo/ /.github/ /deploy/ /scripts/ci/; do
-    grep -Fqx "${protected_path} @LaokeQwQ" "$codeowners" ||
-      fail "${codeowners} must protect ${protected_path}"
-  done
+codeowners=.github/CODEOWNERS
+[[ -r "$codeowners" ]] || fail "missing ${codeowners}"
+grep -Fqx '* @LaokeQwQ' "$codeowners" ||
+  fail "${codeowners} must declare @LaokeQwQ as the default owner"
+for protected_path in /.github/ /deploy/ /scripts/ci/; do
+  grep -Fqx "${protected_path} @LaokeQwQ" "$codeowners" ||
+    fail "${codeowners} must protect ${protected_path}"
 done
-cmp -s .github/CODEOWNERS .forgejo/CODEOWNERS ||
-  fail "GitHub and Forgejo CODEOWNERS declarations must stay identical"
 
 # Coverage gates must stay aligned with actual observed coverage so CI is not
 # guaranteed to fail.
@@ -649,13 +648,9 @@ cmp -s .github/CODEOWNERS .forgejo/CODEOWNERS ||
 # overrides the config file, which is how the gate ended up pinned at 20% while
 # only measuring 4 files. Check the intent (no CLI override + a real config
 # threshold + full-src measurement) rather than a hardcoded number.
-for workflow in .github/workflows/ci.yml .forgejo/workflows/ci.yml; do
-  if grep -Fq -- '--coverage.thresholds.' "$workflow"; then
-    fail "$workflow must not override coverage thresholds on the CLI (they belong in web/vitest.config.ts)"
-  fi
-  grep -Fq -- 'npm test -- --coverage' "$workflow" ||
-    fail "$workflow web-build must run the dashboard suite with coverage"
-done
+if grep -Fq -- '--coverage.thresholds.' "$github_workflow"; then
+  fail "$github_workflow must not override coverage thresholds on the CLI (they belong in web/vitest.config.ts)"
+fi
 grep -Fq "include: ['src/**/*.{ts,tsx}']" web/vitest.config.ts ||
   fail "vitest coverage must measure the whole src tree, not a hardcoded file list"
 for key in lines functions statements branches; do
@@ -723,8 +718,6 @@ grep -Fq 'signing_mode=1' .github/workflows/ci.yml ||
   fail "GitHub release CI must explicitly force signing when credentials exist"
 grep -Fq 'CHEESEWAF_REQUIRE_SIGNING="$signing_mode"' .github/workflows/ci.yml ||
   fail "GitHub release CI must pass its explicit signing mode"
-grep -Fq 'CHEESEWAF_REQUIRE_SIGNING=warn CHEESEWAF_SIGNING_SCOPE=all' .forgejo/workflows/ci.yml ||
-  fail "Forgejo branch release CI must keep signing advisory-only"
 grep -Fq 'signing_scope=all' .github/workflows/ci.yml ||
   fail "GitHub full-profile release verification must keep the all-platform signing scope"
 [[ "$(grep -A4 -F 'name: Verify GoReleaser snapshot' .github/workflows/ci.yml | grep -F 'CHEESEWAF_REQUIRE_SIGNING: "0"' | wc -l | tr -d '[:space:]')" == "1" ]] ||
@@ -748,11 +741,8 @@ grep -A24 -F 'name: Verify macOS disk images' .github/workflows/ci.yml | grep -F
 grep -A24 -F 'name: Verify macOS disk images' .github/workflows/ci.yml | grep -Fq 'signing_mode=warn' ||
   fail "Alpha and branch DMG verification must remain advisory"
 check_protected_tag_secret_scope .github/workflows/ci.yml MACOS_P12_BASE64
-if grep -Fq 'secrets.WINDOWS_CERT' .forgejo/workflows/ci.yml; then
-  fail "Forgejo branch and manual builds must not receive Windows signing secrets"
-fi
-grep -Fq 'apt-get install -y --no-install-recommends nsis zip' .forgejo/workflows/ci.yml ||
-  fail "Forgejo release packaging must install its archive tools"
+grep -Fq 'apt-get install -y --no-install-recommends nsis zip' "$github_workflow" ||
+  fail "GitHub desktop release packaging must install its archive tools"
 grep -Fq 'run_with_timeout 900 xcrun notarytool' scripts/ci/package-macos-dmg.sh ||
   fail "macOS notarization must have a bounded wait"
 grep -Fq 'security delete-keychain "$signing_keychain"' scripts/ci/package-macos-dmg.sh ||
@@ -845,6 +835,10 @@ if grep -E 'rate_limit:|requests_per_second:|ip_block:' README.md README_CN.md; 
   fail "README configuration examples contain obsolete keys"
 fi
 
+run_regression_test build-and-benchmark python3 -B scripts/ci/build-and-benchmark_test.py
+run_regression_test run-semantic-eval-shards python3 -B scripts/ci/run-semantic-eval-shards_test.py
+run_regression_test merge-semantic-eval-shards python3 -B scripts/ci/merge-semantic-eval-shards_test.py
+run_regression_test import-waf2026-controls python3 -B scripts/corpus/import_waf2026_controls_test.py
 run_regression_test generate-release-metadata bash scripts/ci/generate-release-metadata_test.sh
 run_regression_test rewrite-release-checksums bash scripts/ci/rewrite-release-checksums_test.sh
 run_regression_test package-release-profile bash scripts/ci/package-release_profile_test.sh

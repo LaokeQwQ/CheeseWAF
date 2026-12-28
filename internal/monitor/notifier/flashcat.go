@@ -86,7 +86,11 @@ func flashcatEventEndpoint(cfg config.NotifierConfig) (string, error) {
 	parsed.Path = path
 	parsed.RawPath = ""
 	parsed.Fragment = ""
-	return parsed.String(), nil
+	endpoint := parsed.String()
+	if err := requireHTTPSForNotifierCredentials(endpoint, cfg); err != nil {
+		return "", err
+	}
+	return endpoint, nil
 }
 
 // flashcatEventStatus maps CheeseWAF severities onto the case-sensitive

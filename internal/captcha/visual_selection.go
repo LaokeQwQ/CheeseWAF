@@ -5,16 +5,18 @@ import (
 	"image"
 	"image/color"
 	"image/draw"
+	"maps"
 	"math"
-	"strings"
+	"slices"
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/captcha/imageengine"
 )
 
 const (
-	selectionWidth  = 400
-	selectionHeight = 220
-	selectionCount  = 8
+	selectionWidth   = 400
+	selectionHeight  = 220
+	selectionCount   = 8
+	orderedTextCount = 3
 )
 
 type visualChoice struct {
@@ -41,7 +43,11 @@ const (
 	shapeSmile    visualShape = "smile"
 )
 
-var textGlyphs = []string{"A", "B", "E", "F", "H", "K", "M", "N", "R", "S", "T", "X", "Y", "2", "3", "4", "5", "6", "7", "8", "9"}
+// Use letters only here. The separate image challenge already covers digits.
+var textGlyphs = slices.Sorted(maps.Keys(letterStrokes))
+
+// Darker than the icons so thin strokes retain contrast over pale scenes.
+var letterInks = [...]uint32{0x194f9f, 0xa1213e, 0x096249, 0x8b480e, 0x622c95}
 
 var selectionPalette = []struct {
 	name string
@@ -75,7 +81,7 @@ func populateVisualTextClick(opts BehaviorOptions, tok *behaviorToken, p *Behavi
 	}
 	sizes := make([]image.Point, selectionCount)
 	for i := range sizes {
-		size, err := behaviorRandomInt(opts.Rand, 34, 54)
+		size, err := behaviorRandomInt(opts.Rand, 39, 54)
 		if err != nil {
 			return err
 		}
@@ -87,17 +93,18 @@ func populateVisualTextClick(opts BehaviorOptions, tok *behaviorToken, p *Behavi
 	}
 	choices := make([]visualChoice, selectionCount)
 	for i := range choices {
-		paletteIndex, err := behaviorRandomInt(opts.Rand, 0, len(selectionPalette)-1)
+		paletteIndex, err := behaviorRandomInt(opts.Rand, 0, len(letterInks)-1)
 		if err != nil {
 			return err
 		}
-		angle, err := behaviorRandomInt(opts.Rand, -28, 28)
+		angle, err := behaviorRandomInt(opts.Rand, -22, 22)
 		if err != nil {
 			return err
 		}
-		choices[i] = visualChoice{label: textGlyphs[perm[i]], rect: rects[i], color: selectionPalette[paletteIndex].fill, size: sizes[i].X - 18, angle: angle}
-		glyph := renderGlyph(choices[i].label, choices[i].size, choices[i].color, i%3)
-		rotated, err := imageengine.RotateScale(glyph, float64(angle), 1, engine.Limits)
+		choices[i] = visualChoice{label: textGlyphs[perm[i]], rect: rects[i]}
+		// Draw at twice the display size and resample once, during rotation.
+		glyph := renderGlyph(choices[i].label, 2*(sizes[i].X-18), letterInks[paletteIndex], i%3)
+		rotated, err := imageengine.RotateScale(glyph, float64(angle), .5, engine.Limits)
 		if err != nil {
 			return err
 		}
@@ -107,16 +114,70 @@ func populateVisualTextClick(opts BehaviorOptions, tok *behaviorToken, p *Behavi
 	if err := addSelectionForeground(engine, canvas, opts.Intensity, true); err != nil {
 		return err
 	}
-	target, err := behaviorRandomInt(opts.Rand, 0, len(choices)-1)
-	if err != nil {
-		return err
+	p.Kind = string(BehaviorTextClick)
+	if opts.OrderedText {
+		if err := populateOrderedText(opts, engine, choices, tok, p); err != nil {
+			return err
+		}
+	} else {
+		target, err := behaviorRandomInt(opts.Rand, 0, len(choices)-1)
+		if err != nil {
+			return err
+		}
+		tok.Mode = "point"
+		tok.Point = rectCenterCoordinate(choices[target].rect, selectionWidth, selectionHeight)
+		p.Prompt = fmt.Sprintf("请点击字符 %s", choices[target].label)
 	}
-	tok.Mode = "point"
-	tok.Point = rectCenterCoordinate(choices[target].rect, selectionWidth, selectionHeight)
-	p.Kind, p.Prompt = string(BehaviorTextClick), fmt.Sprintf("请点击字符 %s", choices[target].label)
 	p.Width, p.Height = selectionWidth, selectionHeight
 	p.Image, err = imageengine.PNGDataURI(quantizeSelectionImage(canvas), engine.Limits)
 	return err
+}
+
+// Show an ordered reference image. Only the server's sealed state contains
+// the corresponding hit areas. Use the full padded glyph rectangle so touch
+// users do not have to hit the exact centre of a rotated letter.
+func populateOrderedText(opts BehaviorOptions, engine *imageengine.Engine, choices []visualChoice, tok *behaviorToken, p *BehaviorPresentation) error {
+	order, err := randomPermutation(opts.Rand, len(choices))
+	if err != nil {
+		return err
+	}
+	const side = 144
+	cue := image.NewRGBA(image.Rect(0, 0, orderedTextCount*side, side))
+	tok.Mode = "ordered_text"
+	tok.Targets = make([][]int, orderedTextCount)
+	for i, index := range order[:orderedTextCount] {
+		choice := choices[index]
+		rect := choice.rect
+		tok.Targets[i] = []int{rect.Min.X, rect.Min.Y, rect.Max.X, rect.Max.Y}
+		glyph := renderGlyph(choice.label, 112, 0x152e45, 0)
+		start := image.Pt(i*side+(side-glyph.Bounds().Dx())/2, (side-glyph.Bounds().Dy())/2)
+		draw.Draw(cue, glyph.Bounds().Add(start), glyph, image.Point{}, draw.Over)
+	}
+	p.ClickCount = orderedTextCount
+	p.Prompt = "按提示顺序点击图中的字母"
+	p.Piece, err = imageengine.PNGDataURI(cue, engine.Limits)
+	return err
+}
+
+func verifyOrderedText(tok behaviorToken, r BehaviorResponse) bool {
+	if tok.Type != BehaviorTextClick || len(tok.Targets) != orderedTextCount || len(r.Points) != orderedTextCount ||
+		r.Point != nil || len(r.Track) != 0 || r.Proof != "" || r.Angle != 0 || r.Offset != 0 {
+		return false
+	}
+	for i, pt := range r.Points {
+		if pt.X < 0 || pt.Y < 0 || pt.X >= behaviorCoordinateMax || pt.Y >= behaviorCoordinateMax {
+			return false
+		}
+		box := tok.Targets[i]
+		if len(box) != 4 || box[0] < 0 || box[1] < 0 || box[2] > selectionWidth || box[3] > selectionHeight {
+			return false
+		}
+		x, y := pt.X*selectionWidth/behaviorCoordinateMax, pt.Y*selectionHeight/behaviorCoordinateMax
+		if x < box[0] || x >= box[2] || y < box[1] || y >= box[3] {
+			return false
+		}
+	}
+	return true
 }
 
 func populateVisualIconClick(opts BehaviorOptions, tok *behaviorToken, p *BehaviorPresentation) error {
@@ -194,24 +255,7 @@ func populateVisualIconClick(opts BehaviorOptions, tok *behaviorToken, p *Behavi
 }
 
 func visualSelectionCanvas(engine *imageengine.Engine) (*image.RGBA, error) {
-	from, err := randomBitmapColor(engine, 198, 232)
-	if err != nil {
-		return nil, err
-	}
-	to, err := randomBitmapColor(engine, 225, 248)
-	if err != nil {
-		return nil, err
-	}
-	base, err := (imageengine.GradientBackground{From: from, To: to}).Render(engine, selectionWidth, selectionHeight)
-	if err != nil {
-		return nil, err
-	}
-	dst := image.NewRGBA(base.Bounds())
-	draw.Draw(dst, dst.Bounds(), base, base.Bounds().Min, draw.Src)
-	if err := addSelectionBackground(engine, dst); err != nil {
-		return nil, err
-	}
-	return dst, nil
+	return sceneCanvas(engine, selectionWidth, selectionHeight, 185)
 }
 
 func quantizeSelectionImage(src *image.RGBA) *image.RGBA {
@@ -241,76 +285,9 @@ func quantizeSelectionChannel(value uint8) uint8 {
 	return uint8(quantized)
 }
 
-func addSelectionBackground(engine *imageengine.Engine, dst *image.RGBA) error {
-	// Broad, low-contrast structure raises segmentation cost while preserving readability.
-	grid := color.RGBA{R: 70, G: 88, B: 112, A: 30}
-	for x := -selectionHeight; x < selectionWidth; x += 23 {
-		drawThickSelectionLine(dst, x, 0, x+selectionHeight, selectionHeight, 1, grid)
-	}
-	for y := 17; y < selectionHeight; y += 31 {
-		drawThickSelectionLine(dst, 0, y, selectionWidth, y, 1, color.RGBA{R: 255, G: 255, B: 255, A: 38})
-	}
-	backgroundPalette := []color.RGBA{
-		{R: 45, G: 112, B: 192, A: 36},
-		{R: 190, G: 74, B: 104, A: 34},
-		{R: 90, G: 146, B: 92, A: 32},
-		{R: 151, G: 98, B: 184, A: 34},
-	}
-	for i := 0; i < 7; i++ {
-		x, err := imageengine.RandomInt(engine.Random, -30, selectionWidth+30)
-		if err != nil {
-			return err
-		}
-		y, err := imageengine.RandomInt(engine.Random, -24, selectionHeight+24)
-		if err != nil {
-			return err
-		}
-		width, err := imageengine.RandomInt(engine.Random, 36, 74)
-		if err != nil {
-			return err
-		}
-		shade := backgroundPalette[i%len(backgroundPalette)]
-		shade.A = 32
-		for stripe := -width; stripe <= width; stripe += 9 {
-			drawThickSelectionLine(dst, x+stripe, y-width/2, x+stripe+width/2, y+width/2, 1, shade)
-		}
-	}
-	for band := 0; band < 3; band++ {
-		y, err := imageengine.RandomInt(engine.Random, 8, selectionHeight-18)
-		if err != nil {
-			return err
-		}
-		shade := backgroundPalette[(band+1)%len(backgroundPalette)]
-		shade.A = 26
-		drawThickSelectionLine(dst, -20, y, selectionWidth+20, y+38, 3, shade)
-	}
-	for i := 0; i < 72; i++ {
-		x, err := imageengine.RandomInt(engine.Random, -12, selectionWidth)
-		if err != nil {
-			return err
-		}
-		y, err := imageengine.RandomInt(engine.Random, 0, selectionHeight)
-		if err != nil {
-			return err
-		}
-		length, err := imageengine.RandomInt(engine.Random, 9, 28)
-		if err != nil {
-			return err
-		}
-		rise, err := imageengine.RandomInt(engine.Random, -9, 10)
-		if err != nil {
-			return err
-		}
-		shade := backgroundPalette[i%len(backgroundPalette)]
-		shade.A = 42
-		drawLine(dst, x, y, x+length, y+rise, shade)
-	}
-	return imageengine.AddNoise(dst, engine.Random, imageengine.NoiseOptions{Dots: 18, Lines: 2, MaxAlpha: 36})
-}
-
 func addSelectionForeground(engine *imageengine.Engine, dst *image.RGBA, intensity int, textMode bool) error {
 	intensity = maxBehavior(1, minBehavior(intensity, 6))
-	curves, alpha := 2, uint8(108)
+	curves, alpha := 2, uint8(72)
 	if !textMode {
 		curves, alpha = 1, 62
 	}
@@ -344,7 +321,7 @@ func addSelectionForeground(engine *imageengine.Engine, dst *image.RGBA, intensi
 		previousY := baseY
 		for x := 0; x < selectionWidth; x += 3 {
 			y := baseY + int(float64(amplitude)*math.Sin(float64(x+phase)*2*math.Pi/float64(period)))
-			drawThickSelectionLine(dst, maxBehavior(0, x-3), previousY, x, y, 2-i%2, shade)
+			drawThickSelectionLine(dst, maxBehavior(0, x-3), previousY, x, y, 1, shade)
 			previousY = y
 		}
 	}
@@ -414,104 +391,113 @@ func rectCenterCoordinate(rect image.Rectangle, width, height int) BehaviorPoint
 	return BehaviorPoint{X: (rect.Min.X + rect.Dx()/2) * behaviorCoordinateMax / width, Y: (rect.Min.Y + rect.Dy()/2) * behaviorCoordinateMax / height}
 }
 
-func renderGlyph(label string, size int, fill color.RGBA, style int) *image.RGBA {
-	pattern := glyphPattern(label)
-	unit := maxBehavior(3, size/8)
-	width, height := 5*unit+unit*2, 7*unit+unit*2
-	dst := image.NewRGBA(image.Rect(0, 0, width, height))
-	for y, row := range pattern {
-		for x := 0; x < 5; x++ {
-			if row&(1<<uint(4-x)) == 0 {
-				continue
-			}
-			x0, y0 := unit+x*unit, unit+y*unit
-			if style == 1 {
-				x0 += (6 - y) * unit / 5
-			}
-			draw.Draw(dst, image.Rect(x0, y0, x0+unit+style%2, y0+unit), image.NewUniform(fill), image.Point{}, draw.Src)
-			if style == 2 {
-				draw.Draw(dst, image.Rect(x0+1, y0+1, x0+unit, y0+unit), image.NewUniform(color.RGBA{R: fill.R / 2, G: fill.G / 2, B: fill.B / 2, A: 120}), image.Point{}, draw.Over)
-			}
+// The cue and board share the same hand-drawn capitals. Round joins keep
+// diagonal strokes continuous on small screens, even after tilting a glyph.
+// Coordinates are on an 8 by 12 grid; the outer margin accommodates slant.
+var letterStrokes = map[string][][]image.Point{
+	"A": {{{0, 12}, {4, 0}, {8, 12}}, {{2, 8}, {6, 8}}},
+	"B": {{{0, 0}, {5, 0}, {7, 1}, {8, 3}, {7, 5}, {5, 6}, {0, 6}}, {{0, 0}, {0, 12}, {5, 12}, {7, 11}, {8, 9}, {7, 7}, {5, 6}}},
+	"C": {{{8, 2}, {6, 0}, {3, 0}, {1, 1}, {0, 4}, {0, 8}, {1, 11}, {3, 12}, {6, 12}, {8, 10}}},
+	"D": {{{0, 0}, {4, 0}, {7, 2}, {8, 5}, {8, 7}, {7, 10}, {4, 12}, {0, 12}, {0, 0}}},
+	"E": {{{8, 0}, {0, 0}, {0, 12}, {8, 12}}, {{0, 6}, {6, 6}}},
+	"F": {{{8, 0}, {0, 0}, {0, 12}}, {{0, 6}, {6, 6}}},
+	"H": {{{0, 0}, {0, 12}}, {{8, 0}, {8, 12}}, {{0, 6}, {8, 6}}},
+	"J": {{{2, 0}, {8, 0}}, {{6, 0}, {6, 9}, {5, 11}, {3, 12}, {1, 11}, {0, 9}}},
+	"K": {{{0, 0}, {0, 12}}, {{8, 0}, {0, 8}}, {{3, 5}, {8, 12}}},
+	"L": {{{0, 0}, {0, 12}, {8, 12}}},
+	"M": {{{0, 12}, {0, 0}, {4, 7}, {8, 0}, {8, 12}}},
+	"N": {{{0, 12}, {0, 0}, {8, 12}, {8, 0}}},
+	"P": {{{0, 12}, {0, 0}, {5, 0}, {7, 1}, {8, 3}, {7, 6}, {5, 7}, {0, 7}}},
+	"R": {{{0, 12}, {0, 0}, {5, 0}, {7, 1}, {8, 3}, {7, 6}, {5, 7}, {0, 7}}, {{4, 7}, {8, 12}}},
+	"S": {{{8, 1}, {6, 0}, {2, 0}, {0, 2}, {0, 4}, {2, 5}, {6, 7}, {8, 8}, {8, 10}, {6, 12}, {2, 12}, {0, 11}}},
+	"T": {{{0, 0}, {8, 0}}, {{4, 0}, {4, 12}}},
+	"U": {{{0, 0}, {0, 8}, {1, 11}, {3, 12}, {5, 12}, {7, 11}, {8, 8}, {8, 0}}},
+	"V": {{{0, 0}, {4, 12}, {8, 0}}},
+	"W": {{{-1, 0}, {1, 12}, {4, 5}, {7, 12}, {9, 0}}},
+	"X": {{{0, 0}, {8, 12}}, {{8, 0}, {0, 12}}},
+	"Y": {{{0, 0}, {4, 6}, {8, 0}}, {{4, 6}, {4, 12}}},
+	"Z": {{{0, 0}, {8, 0}, {0, 12}, {8, 12}}},
+}
+
+func renderGlyph(label string, size int, ink uint32, style int) *image.RGBA {
+	dst := image.NewRGBA(image.Rect(0, 0, size, size))
+	pen := scene{dst: dst, scale: float64(size) / 16}
+	width, slant := 2.05, 0.0
+	switch style {
+	case 1:
+		slant = .16
+	case 2:
+		width, slant = 2.35, -.08
+	}
+	project := func(p image.Point) (float64, float64) {
+		return 4 + float64(p.X) + slant*float64(6-p.Y), 2 + float64(p.Y)
+	}
+	for _, stroke := range letterStrokes[label] {
+		x, y := project(stroke[0])
+		for _, p := range stroke[1:] {
+			nx, ny := project(p)
+			pen.line(ink, x, y, nx, ny, width)
+			x, y = nx, ny
 		}
 	}
 	return dst
 }
 
-func glyphPattern(label string) [7]uint8 {
-	patterns := map[string][7]uint8{
-		"A": {14, 17, 17, 31, 17, 17, 17}, "B": {30, 17, 17, 30, 17, 17, 30},
-		"E": {31, 16, 16, 30, 16, 16, 31}, "F": {31, 16, 16, 30, 16, 16, 16},
-		"H": {17, 17, 17, 31, 17, 17, 17}, "K": {17, 18, 20, 24, 20, 18, 17},
-		"M": {17, 27, 21, 21, 17, 17, 17}, "N": {17, 25, 21, 19, 17, 17, 17},
-		"R": {30, 17, 17, 30, 20, 18, 17}, "S": {15, 16, 16, 14, 1, 1, 30},
-		"T": {31, 4, 4, 4, 4, 4, 4}, "X": {17, 17, 10, 4, 10, 17, 17},
-		"Y": {17, 17, 10, 4, 4, 4, 4}, "2": {14, 17, 1, 2, 4, 8, 31},
-		"3": {30, 1, 1, 14, 1, 1, 30}, "4": {2, 6, 10, 18, 31, 2, 2},
-		"5": {31, 16, 16, 30, 1, 1, 30}, "6": {14, 16, 16, 30, 17, 17, 14},
-		"7": {31, 1, 2, 4, 8, 8, 8}, "8": {14, 17, 17, 14, 17, 17, 14},
-		"9": {14, 17, 17, 15, 1, 1, 14},
-	}
-	return patterns[strings.ToUpper(label)]
-}
-
+// Use the same silhouettes in both selection and scratch challenges.
+// Draw at double resolution so small details survive rotation on mobile.
 func drawVisualShape(dst *image.RGBA, cx, cy, size, angle int, shape visualShape, fill color.RGBA) {
-	local := image.NewRGBA(image.Rect(0, 0, size+18, size+18))
-	lcx, lcy := local.Bounds().Dx()/2, local.Bounds().Dy()/2
-	for y := 0; y < local.Bounds().Dy(); y++ {
-		for x := 0; x < local.Bounds().Dx(); x++ {
-			dx, dy := float64(x-lcx), float64(y-lcy)
-			inside := visualShapeContains(shape, dx, dy, float64(size)/2)
-			if inside {
-				local.SetRGBA(x, y, fill)
-			}
-		}
+	const paper = 0xfff9e9
+	ink := uint32(fill.R)<<16 | uint32(fill.G)<<8 | uint32(fill.B)
+	shadow, light := sceneMix(ink, 0x071e36, .32), sceneMix(ink, paper, .33)
+	side := int(math.Ceil(float64(size) * 2.4))
+	local := image.NewRGBA(image.Rect(0, 0, side, side))
+	pen := scene{dst: local, w: 24, h: 24, scale: float64(side) / 24}
+	switch shape {
+	case shapeCircle:
+		pen.oval(ink, 12, 12, 10, 10)
+	case shapeSquare:
+		pen.rect(ink, 4, 4, 16, 16)
+	case shapeDiamond:
+		pen.poly(ink, 12, 1, 20, 12, 12, 23, 4, 12)
+	case shapeTriangle:
+		pen.poly(ink, 12, 2, 22, 20, 2, 20)
+	case shapeCube:
+		pen.poly(ink, 3, 7, 12, 2, 21, 7, 21, 17, 12, 22, 3, 17)
+		pen.poly(light, 3, 7, 12, 2, 21, 7, 12, 12)
+		pen.poly(shadow, 12, 12, 21, 7, 21, 17, 12, 22)
+	case shapeCone:
+		pen.poly(ink, 12, 1, 21, 18, 3, 18)
+		pen.poly(shadow, 12, 1, 21, 18, 15, 18)
+		pen.oval(shadow, 12, 18, 9, 3.5)
+		pen.oval(light, 12, 18, 8, 2.5)
+	case shapePackage:
+		pen.rect(ink, 3, 9, 18, 12)
+		pen.rect(shadow, 3, 9, 18, 3)
+		pen.rect(light, 2, 6, 20, 4)
+		pen.rect(paper, 10.5, 6, 3, 15)
+		pen.oval(ink, 9, 4.5, 3.6, 2.8)
+		pen.oval(ink, 15, 4.5, 3.6, 2.8)
+		pen.oval(paper, 9, 4.5, 1.65, 1.15)
+		pen.oval(paper, 15, 4.5, 1.65, 1.15)
+	case shapeStar:
+		pen.poly(ink, 12, 1, 15, 8, 23, 9, 17, 14, 19, 22, 12, 18, 5, 22, 7, 14, 1, 9, 9, 8)
+	case shapeHeart:
+		pen.oval(ink, 7.5, 9, 5.5, 5.5)
+		pen.oval(ink, 16.5, 9, 5.5, 5.5)
+		pen.poly(ink, 3, 12, 12, 8, 21, 12, 12, 22)
+	case shapeSmile:
+		pen.oval(ink, 12, 12, 10, 10)
+		pen.oval(paper, 8.5, 9, 1.25, 1.85)
+		pen.oval(paper, 15.5, 9, 1.25, 1.85)
+		pen.line(paper, 7.5, 14, 9.5, 16, 1.65)
+		pen.line(paper, 9.5, 16, 12, 16.8, 1.65)
+		pen.line(paper, 12, 16.8, 14.5, 16, 1.65)
+		pen.line(paper, 14.5, 16, 16.5, 14, 1.65)
 	}
-	if shape == shapeSmile {
-		drawSmileDetails(local, lcx, lcy, size)
-	}
-	rotated, err := imageengine.RotateScale(local, float64(angle), 1, imageengine.DefaultLimits())
+	rotated, err := imageengine.RotateScale(local, float64(angle), .5, imageengine.DefaultLimits())
 	if err != nil {
 		return
 	}
 	at := image.Pt(cx-rotated.Bounds().Dx()/2, cy-rotated.Bounds().Dy()/2)
-	draw.Draw(dst, rotated.Bounds().Sub(rotated.Bounds().Min).Add(at), rotated, rotated.Bounds().Min, draw.Over)
-}
-
-func visualShapeContains(shape visualShape, x, y, r float64) bool {
-	ax, ay := math.Abs(x), math.Abs(y)
-	switch shape {
-	case shapeCircle, shapeSmile:
-		return x*x+y*y <= r*r
-	case shapeSquare, shapePackage:
-		return ax <= r*.78 && ay <= r*.78
-	case shapeDiamond:
-		return ax+ay <= r
-	case shapeTriangle, shapeCone:
-		return y >= -r*.82 && y <= r*.82 && ax <= (y+r*.82)*.62
-	case shapeStar:
-		a := math.Atan2(y, x)
-		limit := r * (.58 + .34*math.Cos(5*a))
-		return math.Hypot(x, y) <= limit
-	case shapeHeart:
-		nx, ny := x/(r*.72), -y/(r*.72)
-		v := nx*nx + ny*ny - 1
-		return v*v*v-nx*nx*ny*ny*ny <= 0
-	case shapeCube:
-		return ax <= r*.72 && ay <= r*.72 || (ax+ay <= r*1.18 && y < 0)
-	default:
-		return false
-	}
-}
-
-func drawSmileDetails(dst *image.RGBA, cx, cy, size int) {
-	dark := color.RGBA{R: 36, G: 43, B: 51, A: 230}
-	r := maxBehavior(2, size/16)
-	drawSoftCircle(dst, cx-size/6, cy-size/8, r, dark)
-	drawSoftCircle(dst, cx+size/6, cy-size/8, r, dark)
-	for x := -size / 5; x <= size/5; x++ {
-		y := int(float64(size)/9 - math.Sqrt(math.Max(0, float64(size*size)/40-float64(x*x)))/3)
-		if image.Pt(cx+x, cy+y+size/8).In(dst.Bounds()) {
-			dst.SetRGBA(cx+x, cy+y+size/8, dark)
-		}
-	}
+	draw.Draw(dst, rotated.Bounds().Add(at), rotated, rotated.Bounds().Min, draw.Over)
 }

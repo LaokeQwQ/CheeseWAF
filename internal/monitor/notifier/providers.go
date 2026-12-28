@@ -30,6 +30,9 @@ func (p *textProvider) Notify(ctx context.Context, alert monitor.Alert) error {
 	if err != nil {
 		return fmt.Errorf("notifier %q: %w", p.cfg.ID, err)
 	}
+	if err := requireHTTPSForNotifierCredentials(endpoint, p.cfg); err != nil {
+		return fmt.Errorf("notifier %q: %w", p.cfg.ID, err)
+	}
 	body, err := json.Marshal(p.payload(alert))
 	if err != nil {
 		return fmt.Errorf("notifier %q could not encode payload: %w", p.cfg.ID, err)
@@ -134,6 +137,36 @@ func notifierHeaders(cfg config.NotifierConfig, name, value string) map[string]s
 	return headers
 }
 
+// requireHTTPSForNotifierCredentials is a provider-layer defense in depth for
+// callers that construct a notifier without first validating config. Custom
+// header names are arbitrary, so every non-empty configured header is treated
+// as potentially sensitive. Credential-free HTTP integrations remain valid.
+func requireHTTPSForNotifierCredentials(endpoint string, cfg config.NotifierConfig) error {
+	parsed, err := url.Parse(strings.TrimSpace(endpoint))
+	if err != nil || !parsed.IsAbs() || parsed.Host == "" {
+		return errors.New("endpoint must be an absolute URL")
+	}
+	// URL userinfo is turned into Basic Authorization by net/http. Treat it as
+	// a credential even when a provider was constructed directly without the
+	// config validator, just like explicit tokens and custom headers.
+	if parsed.User == nil && strings.TrimSpace(cfg.Token) == "" && !hasConfiguredNotifierHeaders(cfg.Headers) && parsed.RawQuery == "" {
+		return nil
+	}
+	if !strings.EqualFold(parsed.Scheme, "https") {
+		return errors.New("endpoint must use HTTPS when credentials, custom headers, URL userinfo, or a URL query are configured")
+	}
+	return nil
+}
+
+func hasConfiguredNotifierHeaders(headers map[string]string) bool {
+	for _, value := range headers {
+		if value != "" {
+			return true
+		}
+	}
+	return false
+}
+
 // bearerValue renders an Authorization header value, or an empty string when
 // no token is configured, so callers never send a bare "Bearer" scheme.
 func bearerValue(token string) string {
@@ -188,7 +221,11 @@ func dingTalkEndpoint(cfg config.NotifierConfig) (string, error) {
 		return "", err
 	}
 	if cfg.Token == "" {
-		return parsed.String(), nil
+		endpoint := parsed.String()
+		if err := requireHTTPSForNotifierCredentials(endpoint, cfg); err != nil {
+			return "", err
+		}
+		return endpoint, nil
 	}
 	if !strings.EqualFold(parsed.Scheme, "https") {
 		return "", errors.New("endpoint must use HTTPS when a secret is configured")
@@ -200,7 +237,11 @@ func dingTalkEndpoint(cfg config.NotifierConfig) (string, error) {
 	query.Set("timestamp", timestamp)
 	query.Set("sign", base64.StdEncoding.EncodeToString(mac.Sum(nil)))
 	parsed.RawQuery = query.Encode()
-	return parsed.String(), nil
+	endpoint := parsed.String()
+	if err := requireHTTPSForNotifierCredentials(endpoint, cfg); err != nil {
+		return "", err
+	}
+	return endpoint, nil
 }
 
 func telegramEndpoint(cfg config.NotifierConfig) (string, error) {
@@ -225,7 +266,11 @@ func telegramEndpoint(cfg config.NotifierConfig) (string, error) {
 		path += "/sendMessage"
 	}
 	parsed.Path = path
-	return parsed.String(), nil
+	endpoint := parsed.String()
+	if err := requireHTTPSForNotifierCredentials(endpoint, cfg); err != nil {
+		return "", err
+	}
+	return endpoint, nil
 }
 
 // alertTitle is the heading every provider uses for a single alert, so the

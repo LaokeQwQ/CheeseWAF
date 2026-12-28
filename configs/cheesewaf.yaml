@@ -190,6 +190,7 @@ sites:
         enabled: true
         mode: block
         paranoia_level: 3
+        # attack_guard: inherit  # inherit, monitor, off
         semantic_engines:
             sql: true
             xss: true
@@ -257,6 +258,7 @@ sites:
         performance:
             max_body_bytes: 8388608
             max_header_bytes: 1048576
+            # max_origin_inflight: 0  # 0: unlimited; 1..65536: concurrent requests to origin per site
             proxy_timeout: 30s
         response:
             enabled: true
@@ -338,13 +340,13 @@ protection:
         captcha_failure_window: 10m0s
         captcha_block_duration: 15m0s
         captcha_escalation_types:
-            - pow
             - shape_slider
+            - rotate
             - text_click
         captcha_binding_mode: strict_ip_ua
         captcha_policy_version: "1"
         captcha_max_attempts: 5
-        image_captcha_length: 6
+        image_captcha_length: 4
         image_captcha_width: 220
         image_captcha_height: 86
         image_captcha_audio_limit: 6

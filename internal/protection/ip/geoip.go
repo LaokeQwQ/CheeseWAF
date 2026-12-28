@@ -8,7 +8,7 @@ import (
 	"strings"
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/config"
-	"github.com/oschwald/maxminddb-golang"
+	"github.com/oschwald/maxminddb-golang/v2"
 )
 
 type GeoIPPolicy struct {
@@ -136,10 +136,7 @@ func NewGeoIPPolicy(cfg config.GeoIPConfig) (*GeoIPPolicy, error) {
 	}
 	if strings.TrimSpace(cfg.PrecisionDatabase) != "" {
 		ranges, err := loadPrecisionDatabase(cfg.PrecisionDatabase)
-		if err != nil {
-			if os.IsNotExist(err) {
-				return policy, nil
-			}
+		if err != nil && !os.IsNotExist(err) {
 			return nil, err
 		}
 		policy.precise = ranges
@@ -169,43 +166,47 @@ func (p *GeoIPPolicy) Country(clientIP string) string {
 }
 
 func (p *GeoIPPolicy) Lookup(clientIP string) GeoIPLocation {
-	location := GeoIPLocation{}
 	if p == nil {
-		return location
+		return GeoIPLocation{}
 	}
-	parsed := net.ParseIP(clientIP)
-	if parsed == nil {
-		return location
+	addr, err := netip.ParseAddr(clientIP)
+	if err != nil || addr.Zone() != "" {
+		return GeoIPLocation{}
 	}
-	if country := p.countryFromCIDR(parsed); country != "" {
+	addr = addr.Unmap()
+	location := p.lookupMMDB(addr)
+	if country := p.countryFromCIDR(addr); country != "" {
 		location.CountryCode = country
 		location.Source = "cidr"
 	}
-	precise, hasPrecise := p.precisionLocation(parsed)
+	for _, precise := range p.precisionIndex.match(addr) {
+		location = mergeLocation(location, precise)
+	}
+	return location
+}
+
+func (p *GeoIPPolicy) lookupMMDB(addr netip.Addr) GeoIPLocation {
 	if p.reader == nil {
-		if hasPrecise {
-			return mergeLocation(location, precise)
-		}
-		return location
+		return GeoIPLocation{}
+	}
+	result := p.reader.Lookup(addr)
+	// Decode also returns nil for a miss; only label actual records as MMDB.
+	if !result.Found() {
+		return GeoIPLocation{}
 	}
 	var record geoIPRecord
-	if err := p.reader.Lookup(parsed, &record); err != nil {
-		if hasPrecise {
-			return mergeLocation(location, precise)
-		}
-		return location
+	if err := result.Decode(&record); err != nil {
+		return GeoIPLocation{}
 	}
-	countryCode := normalizeCountry(record.Country.ISOCode)
-	countryName := localizedName(record.Country.Names)
-	if countryCode == "" {
-		countryCode = normalizeCountry(record.RegisteredCountry.ISOCode)
-		countryName = localizedName(record.RegisteredCountry.Names)
+	location := GeoIPLocation{
+		CountryCode: normalizeCountry(record.Country.ISOCode),
+		CountryName: localizedName(record.Country.Names),
+		Source:      "mmdb",
 	}
 	if location.CountryCode == "" {
-		location.CountryCode = countryCode
-		location.Source = "mmdb"
+		location.CountryCode = normalizeCountry(record.RegisteredCountry.ISOCode)
+		location.CountryName = localizedName(record.RegisteredCountry.Names)
 	}
-	location.CountryName = countryName
 	location.Continent = strings.ToUpper(strings.TrimSpace(record.Continent.Code))
 	location.City = localizedName(record.City.Names)
 	if len(record.Subdivisions) > 0 {
@@ -223,12 +224,6 @@ func (p *GeoIPPolicy) Lookup(clientIP string) GeoIPLocation {
 	location.TimeZone = record.Location.TimeZone
 	location.ASN = record.AutonomousSystemNumber
 	location.ASNOrg = record.AutonomousSystemOrganization
-	if location.Source == "" && (location.CountryCode != "" || location.City != "" || location.Region != "" || location.Latitude != 0 || location.Longitude != 0 || location.ASN != 0) {
-		location.Source = "mmdb"
-	}
-	if hasPrecise {
-		location = mergeLocation(location, precise)
-	}
 	return location
 }
 
@@ -251,31 +246,12 @@ func (p *GeoIPPolicy) Blocked(clientIP string) bool {
 	return blocked
 }
 
-func (p *GeoIPPolicy) countryFromCIDR(ip net.IP) string {
-	address, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return ""
-	}
-	matches := p.countryIndex.match(address.Unmap())
+func (p *GeoIPPolicy) countryFromCIDR(addr netip.Addr) string {
+	matches := p.countryIndex.match(addr)
 	if len(matches) == 0 {
 		return ""
 	}
 	return matches[len(matches)-1]
-}
-func (p *GeoIPPolicy) precisionLocation(ip net.IP) (GeoIPLocation, bool) {
-	address, ok := netip.AddrFromSlice(ip)
-	if !ok {
-		return GeoIPLocation{}, false
-	}
-	matches := p.precisionIndex.match(address.Unmap())
-	if len(matches) == 0 {
-		return GeoIPLocation{}, false
-	}
-	location := GeoIPLocation{}
-	for _, item := range matches {
-		location = mergeLocation(location, item)
-	}
-	return location, true
 }
 
 func (l GeoIPLocation) Metadata() map[string]any {

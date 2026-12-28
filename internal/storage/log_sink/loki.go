@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -360,6 +361,40 @@ func (s *LokiSink) Count(ctx context.Context, filter storage.LogFilter) (int64, 
 	return total, true, nil
 }
 
+func (s *LokiSink) LogTotals(ctx context.Context) (storage.LogTotals, bool, error) {
+	end := time.Now().UTC()
+	window, err := s.queryWindow(storage.LogFilter{StartTime: end.Add(-lokiDefaultQueryWindow), EndTime: end})
+	if err != nil {
+		return storage.LogTotals{}, false, err
+	}
+	span := window.end.Sub(window.start)
+	if span < time.Millisecond {
+		span = time.Millisecond
+	}
+	rangeExpr := fmt.Sprintf("[%dms]", span.Milliseconds())
+	countExpr := func(action, label string) string {
+		selector := window.selector
+		if action != "" {
+			selector += " " + strings.Join(lokiLineFilters(storage.LogFilter{Action: action}), " ")
+		}
+		return fmt.Sprintf(`label_replace(sum(count_over_time(%s%s)), "cw_totals", "%s", "", "")`, selector, rangeExpr, label)
+	}
+	// One instant query evaluates the three counts at the same point in time.
+	query := strings.Join([]string{countExpr("", "requests"), countExpr("block", "blocked"), countExpr("challenge", "challenges")}, " or ")
+	out, err := s.queryInstant(ctx, query, window.end)
+	if err != nil {
+		return storage.LogTotals{}, false, err
+	}
+	totals, err := lokiTotalsFromResult(out)
+	if err != nil {
+		return storage.LogTotals{}, false, err
+	}
+	if totals.Requests < 0 || totals.Blocked < 0 || totals.Challenges < 0 || totals.Blocked > totals.Requests-totals.Challenges {
+		return storage.LogTotals{}, false, errors.New("inconsistent log totals")
+	}
+	return totals, true, nil
+}
+
 func lokiCountableFilter(filter storage.LogFilter) bool {
 	if strings.TrimSpace(filter.Search) != "" || len(filter.Tags) > 0 {
 		return false
@@ -486,6 +521,7 @@ type lokiQueryResult struct {
 // lokiResultEntry covers both API shapes: range queries return per-stream
 // values, while instant queries (used for counts) return a single value pair.
 type lokiResultEntry struct {
+	Metric map[string]string `json:"metric"`
 	Stream map[string]string `json:"stream"`
 	Values []json.RawMessage `json:"values"`
 	Value  []json.RawMessage `json:"value"`
@@ -633,30 +669,60 @@ func (s *LokiSink) count(ctx context.Context, window lokiQueryWindow) (int64, er
 		span = time.Millisecond
 	}
 	query := fmt.Sprintf("sum(count_over_time(%s[%dms]))", window.selector, span.Milliseconds())
+	out, err := s.queryInstant(ctx, query, window.end)
+	if err != nil {
+		return 0, err
+	}
+	return lokiCountFromResult(out)
+}
+
+func (s *LokiSink) queryInstant(ctx context.Context, query string, at time.Time) (lokiQueryResult, error) {
 	form := url.Values{}
 	form.Set("query", query)
-	form.Set("time", strconv.FormatInt(window.end.UnixNano(), 10))
+	form.Set("time", strconv.FormatInt(at.UnixNano(), 10))
 	endpoint := s.base + lokiQueryPath + "?" + form.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return 0, err
+		return lokiQueryResult{}, err
 	}
 	s.applyHeaders(req)
 	req.Header.Set("Accept", "application/json")
 	resp, err := s.client.Do(req)
 	if err != nil {
-		return 0, err
+		return lokiQueryResult{}, err
 	}
 	defer netguard.DrainAndClose(resp.Body)
 	if resp.StatusCode >= 300 {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, lokiMaxErrorBodyBytes))
-		return 0, fmt.Errorf("loki returned %s: %s", resp.Status, strings.TrimSpace(string(body)))
+		return lokiQueryResult{}, fmt.Errorf("loki returned %s: %s", resp.Status, strings.TrimSpace(string(body)))
 	}
 	var out lokiQueryResult
 	if err := decodeBoundedLogQueryJSON(resp.Body, &out); err != nil {
-		return 0, fmt.Errorf("decode loki count: %w", err)
+		return lokiQueryResult{}, fmt.Errorf("decode loki instant query: %w", err)
 	}
-	return lokiCountFromResult(out)
+	if out.Status != "" && !strings.EqualFold(out.Status, "success") {
+		return lokiQueryResult{}, fmt.Errorf("loki query returned status %q", out.Status)
+	}
+	return out, nil
+}
+
+func lokiTotalsFromResult(out lokiQueryResult) (storage.LogTotals, error) {
+	var totals storage.LogTotals
+	for _, result := range out.Data.Result {
+		count, err := lokiValueCount(result.Value)
+		if err != nil {
+			return storage.LogTotals{}, err
+		}
+		switch result.Metric["cw_totals"] {
+		case "requests":
+			totals.Requests += count
+		case "blocked":
+			totals.Blocked += count
+		case "challenges":
+			totals.Challenges += count
+		}
+	}
+	return totals, nil
 }
 
 func lokiCountFromResult(out lokiQueryResult) (int64, error) {
@@ -666,10 +732,17 @@ func lokiCountFromResult(out lokiQueryResult) (int64, error) {
 	if len(out.Data.Result) == 0 || len(out.Data.Result[0].Value) < 2 {
 		return 0, nil
 	}
+	return lokiValueCount(out.Data.Result[0].Value)
+}
+
+func lokiValueCount(pair []json.RawMessage) (int64, error) {
+	if len(pair) < 2 {
+		return 0, errors.New("decode loki count value: expected timestamp and value")
+	}
 	var text string
-	if err := json.Unmarshal(out.Data.Result[0].Value[1], &text); err != nil {
+	if err := json.Unmarshal(pair[1], &text); err != nil {
 		var number float64
-		if err := json.Unmarshal(out.Data.Result[0].Value[1], &number); err != nil {
+		if err := json.Unmarshal(pair[1], &number); err != nil {
 			return 0, fmt.Errorf("decode loki count value: %w", err)
 		}
 		return int64(number + 0.5), nil

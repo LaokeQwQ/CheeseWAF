@@ -6,9 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"strings"
+	"net/url"
 	"time"
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/config"
@@ -18,9 +17,6 @@ import (
 
 const (
 	notifierTimeout = 10 * time.Second
-	// Error bodies are read only to explain a failure; a hostile endpoint must
-	// not be able to turn that into an unbounded download.
-	maxErrorBodyBytes = 4 << 10
 )
 
 // Deliverer delivers alerts through one endpoint template rendered from the
@@ -117,16 +113,29 @@ func (d *Deliverer) Notify(ctx context.Context, alert monitor.Alert) error {
 
 	response, err := d.client.Do(request)
 	if err != nil {
-		return fmt.Errorf("notifier pack %q delivery failed: %w", d.providerID, err)
+		// http.Client wraps transport errors in *url.Error, whose Error string
+		// includes the full request URL. Notifier endpoint overrides may carry
+		// provider credentials in query parameters, so retain the transport
+		// cause without exposing that URL to logs or API errors.
+		return fmt.Errorf("notifier pack %q delivery failed: %w", d.providerID, sanitizeDeliveryError(err))
 	}
 	defer netguard.DrainAndClose(response.Body)
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		if detail := readErrorBody(response.Body); detail != "" {
-			return fmt.Errorf("notifier pack %q returned %s: %s", d.providerID, response.Status, detail)
-		}
+		// The response is controlled by the remote endpoint. It may echo a
+		// path-based webhook token, custom header, or other request material,
+		// none of which can be reliably detected from the URL alone. Keep the
+		// error useful without copying remote-controlled content into logs.
 		return fmt.Errorf("notifier pack %q returned %s", d.providerID, response.Status)
 	}
 	return nil
+}
+
+func sanitizeDeliveryError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		return urlErr.Err
+	}
+	return err
 }
 
 // endpointPolicy keeps pack egress on https even when the operator allows a
@@ -139,15 +148,4 @@ func endpointPolicy(allowPrivate bool) netguard.URLPolicy {
 		AllowedSchemes: []string{"https"},
 		AllowPrivate:   allowPrivate,
 	}
-}
-
-func readErrorBody(body io.Reader) string {
-	if body == nil {
-		return ""
-	}
-	data, err := io.ReadAll(io.LimitReader(body, maxErrorBodyBytes))
-	if err != nil {
-		return ""
-	}
-	return strings.TrimSpace(string(data))
 }

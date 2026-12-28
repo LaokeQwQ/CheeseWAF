@@ -5,30 +5,18 @@ export type FabPosition = {
 
 export const AI_FAB_SIZE = 46;
 export const AI_FAB_MARGIN = 12;
-/** Matches default CSS anchors (right / bottom) so first drag does not jump. */
-export const AI_FAB_DEFAULT_RIGHT = 14;
-export const AI_FAB_DEFAULT_BOTTOM = 18;
 export const AI_FAB_POS_KEY = 'cheesewaf-ai-fab-pos';
 
-export function defaultFabPosition(size = AI_FAB_SIZE, margin = AI_FAB_MARGIN): FabPosition {
-  if (typeof window === 'undefined') {
-    return { left: margin, top: margin };
-  }
-  return {
-    left: Math.max(margin, window.innerWidth - size - AI_FAB_DEFAULT_RIGHT),
-    top: Math.max(margin, window.innerHeight - size - AI_FAB_DEFAULT_BOTTOM),
-  };
-}
-
-export function clampFabPosition(pos: FabPosition, size = AI_FAB_SIZE, margin = AI_FAB_MARGIN): FabPosition {
+export function clampFabPosition(pos: FabPosition, toolbarBottom = 0): FabPosition {
   if (typeof window === 'undefined') {
     return pos;
   }
-  const maxLeft = Math.max(margin, window.innerWidth - size - margin);
-  const maxTop = Math.max(margin, window.innerHeight - size - margin);
+  const minTop = Math.max(0, toolbarBottom) + AI_FAB_MARGIN;
+  const maxLeft = Math.max(AI_FAB_MARGIN, window.innerWidth - AI_FAB_SIZE - AI_FAB_MARGIN);
+  const maxTop = Math.max(minTop, window.innerHeight - AI_FAB_SIZE - AI_FAB_MARGIN);
   return {
-    left: Math.min(maxLeft, Math.max(margin, pos.left)),
-    top: Math.min(maxTop, Math.max(margin, pos.top)),
+    left: Math.min(maxLeft, Math.max(AI_FAB_MARGIN, pos.left)),
+    top: Math.min(maxTop, Math.max(minTop, pos.top)),
   };
 }
 
@@ -54,12 +42,17 @@ export function loadFabPosition(): FabPosition | null {
   }
 }
 
-export function saveFabPosition(pos: FabPosition) {
+/** Missing coordinates always mean the button lives in the toolbar. */
+export function saveFabPosition(pos: FabPosition | null) {
   if (typeof window === 'undefined') {
     return;
   }
   try {
-    window.localStorage.setItem(AI_FAB_POS_KEY, JSON.stringify(clampFabPosition(pos)));
+    if (pos) {
+      window.localStorage.setItem(AI_FAB_POS_KEY, JSON.stringify(clampFabPosition(pos)));
+    } else {
+      window.localStorage.removeItem(AI_FAB_POS_KEY);
+    }
   } catch {
     // ignore quota / private mode
   }

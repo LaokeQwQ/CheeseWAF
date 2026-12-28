@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+
+	"github.com/LaokeQwQ/CheeseWAF/internal/engine/decoder"
 )
 
 type Finding struct {
@@ -197,7 +199,7 @@ func decodedSourceVariants(ctx context.Context, source string) ([]string, error)
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		decoded, changed := decodePercentLayer(current)
+		decoded, changed := decoder.DecodePercentLayer(current)
 		if !changed || len(decoded) > maxScanBytes {
 			break
 		}
@@ -239,38 +241,6 @@ var base64TokenPattern = regexp.MustCompile(`[A-Za-z0-9+/_-]{24,}={0,2}`)
 
 func base64Tokens(source string) []string {
 	return base64TokenPattern.FindAllString(source, maxBase64Tokens)
-}
-
-func decodePercentLayer(source string) (string, bool) {
-	decoded := make([]byte, 0, len(source))
-	changed := false
-	for index := 0; index < len(source); index++ {
-		if source[index] == '%' && index+2 < len(source) {
-			high, highOK := hexNibble(source[index+1])
-			low, lowOK := hexNibble(source[index+2])
-			if highOK && lowOK {
-				decoded = append(decoded, high<<4|low)
-				index += 2
-				changed = true
-				continue
-			}
-		}
-		decoded = append(decoded, source[index])
-	}
-	return string(decoded), changed
-}
-
-func hexNibble(value byte) (byte, bool) {
-	switch {
-	case value >= '0' && value <= '9':
-		return value - '0', true
-	case value >= 'a' && value <= 'f':
-		return value - 'a' + 10, true
-	case value >= 'A' && value <= 'F':
-		return value - 'A' + 10, true
-	default:
-		return 0, false
-	}
 }
 
 func mostlyText(value []byte) bool {

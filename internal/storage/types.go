@@ -7,6 +7,10 @@ import (
 	"time"
 )
 
+// ReviewDecisionClaimLease bounds how long an abandoned decision reservation
+// blocks a retry. Active manual and automatic decisions renew their lease.
+const ReviewDecisionClaimLease = 2 * time.Minute
+
 // LogEntry represents a single WAF log entry (attack or access).
 // WAF 日志条目（攻击日志或访问日志）。
 type LogEntry struct {
@@ -166,10 +170,40 @@ type ReviewStore interface {
 	ClaimReviewItem(ctx context.Context, id, decision string) (*ReviewDecisionClaim, error)
 	ReleaseReviewItem(ctx context.Context, id, token string) error
 	CompleteReviewItem(ctx context.Context, id, token string, decision ReviewDecision) (*ReviewItem, error)
+	// DecidePendingReviewItem only finalizes an automatic decision while the
+	// item is still pending and unclaimed by a manual reviewer.
+	DecidePendingReviewItem(ctx context.Context, id string, decision ReviewDecision) (*ReviewItem, error)
 	DecideReviewItem(ctx context.Context, id string, decision ReviewDecision) (*ReviewItem, error)
 	UpsertSitePromote(ctx context.Context, siteID string, until time.Time) error
 	ListSitePromotes(ctx context.Context) (map[string]time.Time, error)
 	DeleteSitePromote(ctx context.Context, siteID string) error
+}
+
+// ReviewClaimRecoveryStore lets a worker recover an abandoned automatic
+// decision without treating an in-memory queue as a durable handoff.
+// Listing returns only ID and SiteID, ordered by ID after the exclusive cursor.
+// Reclaim returns the full current row under a new lease, or nil if it is no
+// longer pending with an expired automatic reservation.
+type ReviewClaimRecoveryStore interface {
+	ListExpiredReviewClaims(ctx context.Context, before time.Time, afterID string, batchSize int) ([]ReviewItem, error)
+	ReclaimExpiredReviewItem(ctx context.Context, id string) (*ReviewDecisionClaim, error)
+}
+
+// ReviewAutomaticClaimStore marks claims created by the automatic review
+// worker. Startup recovery must never reinterpret an expired manual decision
+// claim as permission to run AutoAgree.
+type ReviewAutomaticClaimStore interface {
+	ClaimReviewItemForAutomation(ctx context.Context, id, decision string) (*ReviewDecisionClaim, error)
+}
+
+// ReviewClaimOwnershipStore lets cleanup distinguish a live reservation from
+// an expired/replaced token before undoing an external side effect.
+type ReviewClaimOwnershipStore interface {
+	OwnsReviewItemClaim(ctx context.Context, id, token string, now time.Time) (bool, error)
+}
+
+type ReviewClaimRenewalStore interface {
+	RenewReviewItemClaim(ctx context.Context, id, token string) (bool, error)
 }
 
 type ReviewItem struct {
@@ -228,6 +262,9 @@ type ReviewDecision struct {
 type ReviewDecisionClaim struct {
 	Item  *ReviewItem
 	Token string
+	// ExpiresAt is the persisted lease deadline. Long-running callers should
+	// renew before expiry; completing/releasing with an old token is fenced.
+	ExpiresAt time.Time
 }
 
 // NotificationStore manages persistent, user-scoped management notifications.
@@ -442,12 +479,13 @@ type SiteACMEConfig struct {
 }
 
 type OriginConfig struct {
-	Scheme        string `json:"scheme"`
-	PassHost      bool   `json:"pass_host"`
-	HostHeader    string `json:"host_header"`
-	ProxyTimeout  string `json:"proxy_timeout"`
-	MaxBodyBytes  int64  `json:"max_body_bytes"`
-	MaxHeaderSize int    `json:"max_header_size"`
+	Scheme            string `json:"scheme"`
+	PassHost          bool   `json:"pass_host"`
+	HostHeader        string `json:"host_header"`
+	ProxyTimeout      string `json:"proxy_timeout"`
+	MaxBodyBytes      int64  `json:"max_body_bytes"`
+	MaxHeaderSize     int    `json:"max_header_size"`
+	MaxOriginInflight int    `json:"max_origin_inflight,omitempty"`
 }
 
 type SiteHealthCheckConfig struct {
@@ -460,18 +498,20 @@ type SiteHealthCheckConfig struct {
 }
 
 type SiteProtectionConfig struct {
-	SemanticSQL   bool  `json:"semantic_sql"`
-	SemanticXSS   bool  `json:"semantic_xss"`
-	SemanticRCE   bool  `json:"semantic_rce"`
-	SemanticLFI   bool  `json:"semantic_lfi"`
-	SemanticXXE   bool  `json:"semantic_xxe"`
-	SemanticSSRF  bool  `json:"semantic_ssrf"`
-	SemanticNoSQL bool  `json:"semantic_nosql"`
-	SemanticSSTI  bool  `json:"semantic_ssti"`
-	Bot           *bool `json:"bot,omitempty"`
-	RateLimit     *bool `json:"ratelimit,omitempty"`
-	ACL           *bool `json:"acl,omitempty"`
-	APISecurity   *bool `json:"apisec,omitempty"`
+	AttackGuard      string `json:"attack_guard,omitempty"`
+	SemanticSQL      bool   `json:"semantic_sql"`
+	SemanticXSS      bool   `json:"semantic_xss"`
+	SemanticRCE      bool   `json:"semantic_rce"`
+	SemanticLFI      bool   `json:"semantic_lfi"`
+	SemanticXXE      bool   `json:"semantic_xxe"`
+	SemanticSSRF     bool   `json:"semantic_ssrf"`
+	SemanticNoSQL    bool   `json:"semantic_nosql"`
+	SemanticSSTI     bool   `json:"semantic_ssti"`
+	SemanticWebshell bool   `json:"semantic_webshell,omitempty"`
+	Bot              *bool  `json:"bot,omitempty"`
+	RateLimit        *bool  `json:"ratelimit,omitempty"`
+	ACL              *bool  `json:"acl,omitempty"`
+	APISecurity      *bool  `json:"apisec,omitempty"`
 }
 
 type SiteProtectionPolicy struct {

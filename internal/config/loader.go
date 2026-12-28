@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"fmt"
@@ -13,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 const AdminSessionTTL = 24 * time.Hour
@@ -223,14 +224,14 @@ func Default() Config {
 				CAPTCHAChallengeTTL:    2 * time.Minute,
 				CAPTCHAFailureWindow:   10 * time.Minute,
 				CAPTCHABlockDuration:   15 * time.Minute,
-				CAPTCHAEscalationTypes: []string{"pow", "shape_slider", "text_click"},
+				CAPTCHAEscalationTypes: []string{"shape_slider", "rotate", "text_click"},
 				// Prefer strict IP+UA binding by default so clearance cookies cannot
 				// be shared across a /24 (campus/VPC NAT). Operators may still set
 				// captcha_binding_mode: ip_prefix_ua when needed.
 				CAPTCHABindingMode:         "strict_ip_ua",
 				CAPTCHAPolicyVersion:       "1",
 				CAPTCHAMaxAttempts:         5,
-				ImageCAPTCHALength:         6,
+				ImageCAPTCHALength:         4,
 				ImageCAPTCHAWidth:          220,
 				ImageCAPTCHAHeight:         86,
 				ImageCAPTCHAAudioLimit:     6,
@@ -434,11 +435,18 @@ func Default() Config {
 const MaxConfigFileBytes = 16 * 1024 * 1024 // 16MB to prevent YAML bomb attacks
 
 func Load(path string) (*Config, error) {
-	cfg := Default()
 	if path == "" {
+		cfg := Default()
 		return &cfg, nil
 	}
+	contents, err := readConfigFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return decodeConfig(path, contents, true)
+}
 
+func readConfigFile(path string) ([]byte, error) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, fmt.Errorf("stat config %s: %w", path, err)
@@ -451,7 +459,7 @@ func Load(path string) (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read config %s: %w", path, err)
 	}
-	contents, readErr := io.ReadAll(file)
+	contents, readErr := io.ReadAll(io.LimitReader(file, MaxConfigFileBytes+1))
 	closeErr := file.Close()
 	if readErr != nil {
 		return nil, fmt.Errorf("read config %s: %w", path, readErr)
@@ -459,11 +467,28 @@ func Load(path string) (*Config, error) {
 	if closeErr != nil {
 		return nil, fmt.Errorf("close config %s: %w", path, closeErr)
 	}
-	if err := yaml.Unmarshal(contents, &cfg); err != nil {
+	if len(contents) > MaxConfigFileBytes {
+		return nil, fmt.Errorf("config file %s exceeds max size (%d bytes)", path, MaxConfigFileBytes)
+	}
+	return contents, nil
+}
+
+func decodeConfig(path string, contents []byte, allowEmpty bool) (*Config, error) {
+	defaults := Default()
+	// Decode through a pointer to distinguish YAML null from an explicit
+	// empty mapping ({}). The decoder returns EOF for a comments-only file.
+	cfg := &defaults
+	err := yaml.NewDecoder(bytes.NewReader(contents)).Decode(&cfg)
+	if err == io.EOF || (err == nil && cfg == nil) {
+		if !allowEmpty {
+			return nil, fmt.Errorf("config %s has no document", path)
+		}
+		cfg = &defaults
+	} else if err != nil {
 		return nil, fmt.Errorf("parse config %s: %w", path, err)
 	}
-	applyDefaults(&cfg)
-	if err := Validate(&cfg); err != nil {
+	applyDefaults(cfg)
+	if err := Validate(cfg); err != nil {
 		return nil, err
 	}
 	if clean, err := SanitizeBlockPageHTML(cfg.BlockPage.CustomHTML); err != nil {
@@ -471,7 +496,7 @@ func Load(path string) (*Config, error) {
 	} else {
 		cfg.BlockPage.CustomHTML = clean
 	}
-	return &cfg, nil
+	return cfg, nil
 }
 
 func Save(path string, cfg *Config) error {
@@ -638,7 +663,15 @@ func Watch(ctx context.Context, path string, interval time.Duration, onChange fu
 			if digest == lastDigest || digest == failedDigest {
 				continue
 			}
-			cfg, err := Load(path)
+			// Keep polling unchanged files with a streaming digest. On a change
+			// parse only bytes matching that digest: the file may have been
+			// replaced or briefly truncated by an in-place writer. An empty
+			// document must not replace a running policy with defaults.
+			contents, err := readConfigFile(path)
+			if err != nil || fmt.Sprintf("%x", sha256.Sum256(contents)) != digest {
+				continue
+			}
+			cfg, err := decodeConfig(path, contents, false)
 			if err != nil {
 				log.Printf("config watch: load %s failed, keeping previous configuration: %v", path, err)
 				failedDigest = digest

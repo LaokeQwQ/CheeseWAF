@@ -117,12 +117,15 @@ CheeseWAF 核心服务
 
 ## 功能特性
 
-- **AST 语义分析**：还原语法树识别 SQL 注入、XSS 与命令执行，避开正则表达式的误报与绕过缺陷。
+- **AST 语义分析**：结合语法结构与请求上下文识别 SQL 注入、XSS 与命令执行。
+- **漏洞探测防护**：检查特定请求头、路径和参数组合，识别与已知漏洞相关的探测请求。CVE 标签描述命中原因，不表示源站存在该漏洞。
+- **回源并发上限**：按站点限制正在回源的请求数，不依赖 IP、指纹或历史画像。
 - **ALAP 异步复核**：后台异步调用大模型研判存疑样本，不增加线上代理延迟。
 - **0～5 级防护等级**：区分整段恶意载荷与长文本夹杂特征，支持时间窗口临时升档（`promote_seconds`）。
 - **访问控制与防刷**：内置 IP 黑白名单、地理位置封禁、客户端软指纹、滑动验证码与滑动窗口限流。
 - **灵活网关接入**：既能独立做反向代理，也能通过 `adapterd` 接入现有 NGINX、Envoy 和 Kubernetes Ingress。
 - **离线安全插件**：支持 CRP v1 离线资源包，采用 Ed25519 签名验证与防回退保护。
+- **实验性 EDR**：可选的本地进程只关联脱敏事件并提出处置建议，不采集主机遥测，不自动封禁。
 - **多端管理入口**：提供 Web 控制台、终端交互式工具（`waf-cli`）与 REST API。
 - **轻量开箱即用**：内置 SQLite 引擎，启动无需额外数据库，内存占用几十 MB 起步。
 
@@ -139,21 +142,47 @@ flowchart TB
   IP -->|命中黑名单| Block[阻断并返回拦截响应]
   IP -->|放行| Bot{Bot 识别 / 限流 / 排队室}
   Bot -->|触发阈值| Challenge[验证码挑战 / 排队]
-  Challenge -->|验证通过| Sem
-  Bot -->|放行| Sem[语义分析引擎]
+  Challenge -->|验证通过| AttackGuard[高置信漏洞探测防护]
+  Bot -->|放行| AttackGuard
+  AttackGuard -->|未命中或仅记录| Sem[语义分析引擎]
+  AttackGuard -->|按策略拦截| Block
   Sem --> Shape{载荷形态与等级判断}
   Shape -->|独立特征 2～5 级| Block
   Shape -->|夹杂特征 5 级| Block
   Shape -->|夹杂特征 2～4 级| Pass[放行回源并异步入队]
-  Shape -->|安全流量| Origin[转发至后端源站]
-  Pass --> Origin
+  Shape -->|需回源| Slots{站点回源名额}
+  Pass --> Slots
+  Slots -->|可用或不限| Origin[转发至后端源站]
+  Slots -->|已满| Busy[503 稍后重试]
   Pass -.->|异步入队| Queue[ALAP 待确认审查队列]
   Sem -.->|5 级拦截样本| Queue
   Queue --> LLM[调用配置的大语言模型]
+  LLM --> Review{复核结果}
   Review -->|高危判定| Rule[自动生成站点载荷规则]
   Review -->|低危或误报| Dismiss[归档或添加白名单]
   Rule -.->|动态热更新站点规则| Sem
 ```
+
+### 站点防护与回源并发
+
+在站点详情页先设为仅记录，按源站容量调整回源上限，`64` 只是示例。使用 YAML 时，请把下列字段合并到现有站点配置中，保留 `waf.enabled`、`mode`、`semantic_engines` 和已有的其他设置。
+
+```yaml
+waf:
+  attack_guard: monitor
+  performance:
+    max_origin_inflight: 64
+```
+
+- `attack_guard` 默认 `inherit`，跟随站点 WAF；`monitor` 只记录本组命中，`off` 只关闭本组规则。站点防护等级为 0 时本组只记录。语义检测、自定义规则和路由策略仍按各自配置处理。命中日志的 `protection.attackguard.*` 标识可用于排查误报。
+- 除了敏感文件和云元数据地址，规则还检查 Log4Shell、Spring4Shell、Struts、Apache/Citrix 路径穿越、ProxyShell、PHP-CGI、PHPUnit 等特定请求形态。路径、查询串和解码后的请求体分别最多检查 64 KiB，请求头值合计最多 8 KiB，单个值最多 4 KiB。请求头名称超过 64 个时，只检查优先字段和保留头。公网入口会检查 [Next.js 保留的中间件请求头](https://github.com/vercel/next.js/security/advisories/GHSA-f82v-jwr5-mffw)；若内部请求也走该入口，先用 `monitor` 确认影响。规则不能替代源站补丁。
+- `max_origin_inflight` 为 `0` 或未设置时不限，正整数范围为 1～65536。每个代理实例按站点 ID 计数，多个域名共用名额。缓存命中和本地响应不占用名额，重试共用一个名额，WebSocket 断开后才释放。满额时返回 `503`、`Retry-After: 1` 和 `Cache-Control: no-store`，日志分类为 `origin_capacity`。关闭 WAF 不会关闭该限制。
+
+### 实验性 EDR 1.1.0
+
+Linux 正式版压缩包提供 `experimental/cheesewaf-edr-sidecar`。安装脚本不会自动安装或启动它。解压后运行 `./experimental/cheesewaf-edr-sidecar --describe` 可查看协议和六条规则。实际运行需要宿主通过 fd 3/4 提供事件通道；普通代理不会自动向它发送流量。[插件仓](https://github.com/LaokeQwQ/CheeseSec_Plugin)提供对齐的描述文件，不负责启动进程。
+
+关联器按租户、站点、主体哈希和策略代次隔离。新增的两条规则分别关联 5 分钟内的注入与协议事件，以及至少 3 次规则命中和 2 次挑战失败。相同事件 ID 在保留窗口内只计一次。输出是风险提示草稿，包括 `contain` 在内的建议都不会直接改变防护策略。
 
 ### 默认网络监听
 
@@ -625,11 +654,11 @@ waf-cli --config ./data/config/cheesewaf.yaml rules example --format yaml
 # 导入站点规则（导入前会自动执行校验与去重）
 waf-cli --config ./data/config/cheesewaf.yaml rules import --site default --file custom_rules.yaml
 
-# 导出站点当前生效规则
+# 导出站点已保存的规则
 waf-cli --config ./data/config/cheesewaf.yaml rules export --site default --format json
 ```
 
-配置文件修改后会自动热重载，亦可通过发送 `SIGHUP` 信号触发即时加载。若新规则语法错误，服务会自动保持现有规则运行，不会中断业务。
+用命令行导入规则或直接修改主配置文件后，请重启服务并核对生效的规则。服务不监听主配置文件，收到 `SIGHUP` 信号也不会重新加载配置。要在运行时更新站点规则，请在控制台保存。修改系统设置时，请根据接口返回的 `restart_required` 判断是否需要重启。
 
 ---
 

@@ -453,7 +453,8 @@ func TestVerifyLoginCAPTCHASliderMissingTrackDoesNotConsumeProof(t *testing.T) {
 	cfg.Console.Login.CAPTCHA.Enabled = true
 	cfg.Console.Login.CAPTCHA.Mode = "slider"
 	cfg.Console.Login.CAPTCHA.Slider.Tolerance = cfg.Console.Login.CAPTCHA.Slider.Width
-	h := &Handler{Config: &cfg, Secret: "slider-precondition-secret"}
+	now := time.Now().UTC()
+	h := &Handler{Config: &cfg, Secret: "slider-precondition-secret", now: func() time.Time { return now }}
 
 	challengeRequest := httptest.NewRequest(http.MethodPost, "/api/auth/captcha", bytes.NewBufferString(`{"mode":"slider"}`))
 	challengeRequest.RemoteAddr = "192.0.2.42:41234"
@@ -502,6 +503,7 @@ func TestVerifyLoginCAPTCHASliderMissingTrackDoesNotConsumeProof(t *testing.T) {
 	if malformed := verify(""); malformed.Code != http.StatusUnauthorized {
 		t.Fatalf("missing track returned %d, want 401: %s", malformed.Code, malformed.Body.String())
 	}
+	now = now.Add(cfg.Console.Login.CAPTCHA.Slider.MinDrag + 80*time.Millisecond)
 	if valid := verify(validTrack); valid.Code != http.StatusOK {
 		t.Fatalf("precondition failure consumed proof: %d %s", valid.Code, valid.Body.String())
 	}

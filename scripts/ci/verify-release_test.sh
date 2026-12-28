@@ -236,6 +236,9 @@ server_ok="${tmp}/server-ok"
 mkdir -p "${server_ok}/pkg/systemd"
 make_package "${server_ok}/pkg" stable stable no 0.1.0 "$server_commit"
 printf '[Service]\nExecStart=/usr/local/bin/cheesewaf serve\n' >"${server_ok}/pkg/systemd/cheesewaf.service"
+mkdir -p "${server_ok}/pkg/experimental"
+printf 'fixture\n' >"${server_ok}/pkg/experimental/cheesewaf-edr-sidecar"
+chmod +x "${server_ok}/pkg/experimental/cheesewaf-edr-sidecar"
 printf 'CheeseWAF release artifacts\nversion: 0.1.0\nrelease_tag: v0.1.0\nrelease_kind: stable\ncommit: %s\n' \
   "$server_commit" >"${server_ok}/release-manifest.txt"
 tar -C "$server_ok" -czf "${server_ok}/cheesewaf-amd64-linux-0.1.0.tar.gz" pkg
@@ -246,10 +249,22 @@ if ! CHEESEWAF_REQUIRE_SIGNING=1 CHEESEWAF_SIGNING_SCOPE=server run_static "$ser
   fail "server signing scope must allow a release without platform signing tools"
 fi
 
+missing_edr="${tmp}/missing-edr"
+cp -R "$server_ok" "$missing_edr"
+rm "${missing_edr}/pkg/experimental/cheesewaf-edr-sidecar"
+tar -C "$missing_edr" -czf "${missing_edr}/cheesewaf-arm64-linux-0.1.0.tar.gz" pkg
+rewrite_sums "$missing_edr"
+if CHEESEWAF_REQUIRE_SIGNING=1 CHEESEWAF_SIGNING_SCOPE=server run_static "$missing_edr"; then
+  fail "server releases must carry the experimental EDR sidecar on every architecture"
+fi
+
 server_beta="${tmp}/server-beta"
 mkdir -p "${server_beta}/pkg/systemd"
 make_package "${server_beta}/pkg" master beta no 0.1.0-beta "$server_commit"
 printf '[Service]\nExecStart=/usr/local/bin/cheesewaf serve\n' >"${server_beta}/pkg/systemd/cheesewaf.service"
+mkdir -p "${server_beta}/pkg/experimental"
+printf 'fixture\n' >"${server_beta}/pkg/experimental/cheesewaf-edr-sidecar"
+chmod +x "${server_beta}/pkg/experimental/cheesewaf-edr-sidecar"
 printf 'CheeseWAF release artifacts\nversion: 0.1.0-beta\nrelease_tag: v0.1.0-beta\nrelease_kind: beta\ncommit: %s\n' \
   "$server_commit" >"${server_beta}/release-manifest.txt"
 tar -C "$server_beta" -czf "${server_beta}/cheesewaf-amd64-linux-0.1.0-beta.tar.gz" pkg

@@ -202,6 +202,106 @@ func TestLoadBalancerMatchesIPv6LiteralHosts(t *testing.T) {
 	}
 }
 
+func TestUpstreamKeyPreservesConfiguredPathOnly(t *testing.T) {
+	for _, tc := range []struct{ raw, want string }{
+		{"//origin.test", "http://origin.test"},
+		{"https://origin.test:8443", "https://origin.test:8443"},
+		{"ws://origin.test/", "http://origin.test/"},
+		{"wss://user@origin.test/team%2Fblue/?page=2#section", "https://origin.test/team%2Fblue/"},
+		{"http://[fe80::1%25eth0]:8080/books", "http://[fe80::1%25eth0]:8080/books"},
+	} {
+		target, err := url.Parse(tc.raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := upstreamKeyFromURL(target); got != tc.want {
+			t.Errorf("upstream key for %q = %q, want %q", tc.raw, got, tc.want)
+		}
+		if target.String() != tc.raw {
+			t.Errorf("key generation changed target %q", tc.raw)
+		}
+	}
+}
+
+func TestUpstreamKeySeparatesPathsAcrossReloadAndRetry(t *testing.T) {
+	const first = "https://origin.test/catalog/"
+	const second = "https://origin.test/catalog"
+	site := config.SiteConfig{
+		ID: "paths", LoadBalance: "least_conn",
+		Upstreams: []config.UpstreamConfig{{Address: first}, {Address: second}},
+	}
+	sites := []config.SiteConfig{site}
+	health := NewHealthRegistry(sites)
+	lb := NewLoadBalancer(sites).WithHealth(health)
+	busy, err := lb.Next(site, "")
+	if err != nil || busy.String() != first {
+		t.Fatalf("initial selection = %v, %v; want %s", busy, err, first)
+	}
+	release := lb.Track(busy)
+	lb.UpdateSites(sites, health)
+	idle, err := lb.Next(site, "")
+	release()
+	if err != nil || idle.String() != second {
+		t.Errorf("least_conn after reload = %v, %v; want %s", idle, err, second)
+	}
+
+	skip := map[string]struct{}{upstreamKeyFromURL(busy): {}}
+	retry, err := lb.nextExcluding(site, "", skip)
+	if err != nil || retry.String() != second {
+		t.Errorf("retry = %v, %v; want %s", retry, err, second)
+	} else {
+		skip[upstreamKeyFromURL(retry)] = struct{}{}
+		if _, err := lb.nextExcluding(site, "", skip); err != ErrNoUpstream {
+			t.Errorf("all upstreams tried: got %v, want ErrNoUpstream", err)
+		}
+	}
+
+	server := &Server{health: health}
+	server.markUpstreamForSite(site.ID, busy, false)
+	health.UpdateSites(sites)
+	if health.HealthyForSite(site.ID, first) || !health.HealthyForSite(site.ID, second) {
+		t.Error("passive health observation should apply only to the selected path after reload")
+	}
+}
+
+func TestConfiguredUpstreamKeyMatchesTrackedTargetForLeastConnAndRetry(t *testing.T) {
+	first := "http://a.test/catalog%2Fblue?key=1"
+	second := "http://b.test/catalog?key=2"
+	site := config.SiteConfig{ID: "query-key", LoadBalance: "least_conn", Upstreams: []config.UpstreamConfig{
+		{Address: first}, {Address: second},
+	}}
+	lb := NewLoadBalancer([]config.SiteConfig{site})
+	busy, err := url.Parse(first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	release := lb.Track(busy)
+	defer release()
+	if got := lb.inflightLocked(first); got != 1 {
+		t.Fatalf("inflight for tracked upstream = %d, want 1", got)
+	}
+	selected, err := lb.Next(site, "")
+	if err != nil || selected.Host != "b.test" {
+		t.Fatalf("least_conn selection = %v, %v; want b.test", selected, err)
+	}
+	retry, err := lb.nextExcluding(site, "", map[string]struct{}{upstreamKeyFromURL(busy): {}})
+	if err != nil || retry.Host != "b.test" {
+		t.Fatalf("retry selection = %v, %v; want b.test", retry, err)
+	}
+}
+
+func TestConfiguredUpstreamKeyNormalizesAddressForms(t *testing.T) {
+	for _, tc := range []struct{ address, want string }{
+		{"origin.test/catalog%2Fblue?key=1#frag", "http://origin.test/catalog%2Fblue"},
+		{"ws://origin.test/catalog?key=1", "http://origin.test/catalog"},
+		{"wss://user@origin.test/catalog?key=1", "https://origin.test/catalog"},
+	} {
+		if got := upstreamKeyFromAddress(tc.address); got != tc.want {
+			t.Errorf("upstreamKeyFromAddress(%q) = %q, want %q", tc.address, got, tc.want)
+		}
+	}
+}
+
 func TestLoadBalancerNormalizesWebSocketUpstreamSchemes(t *testing.T) {
 	site := config.SiteConfig{ID: "ws", Enabled: true, Upstreams: []config.UpstreamConfig{
 		{Address: "ws://127.0.0.1:8080"},

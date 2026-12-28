@@ -166,6 +166,28 @@ func TestSQLiteMigrateRollsBackFailedMigration(t *testing.T) {
 	}
 }
 
+func TestSQLiteMigrateIndexesAutomaticReviewRecovery(t *testing.T) {
+	store, err := OpenSQLite(filepath.Join(t.TempDir(), "pending-auto.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	ctx := t.Context()
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.db.ExecContext(ctx, `DROP INDEX idx_review_pending_auto_claims; PRAGMA user_version=9`); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var partial int
+	if err := store.db.QueryRowContext(ctx, `SELECT partial FROM pragma_index_list('review_items') WHERE name='idx_review_pending_auto_claims'`).Scan(&partial); err != nil || partial != 1 {
+		t.Fatalf("missing partial index on upgrade: partial=%d err=%v", partial, err)
+	}
+}
+
 func TestSQLiteMigrateRejectsNewerSchemaVersion(t *testing.T) {
 	store, err := OpenSQLite(filepath.Join(t.TempDir(), "future.db"))
 	if err != nil {

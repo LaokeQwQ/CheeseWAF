@@ -1,6 +1,6 @@
 import { lazy, Suspense, type ReactNode, useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
+import { Navigate, Route, Routes, useLocation } from 'react-router';
 import { bootstrapSessionFromLegacyToken, fetchSession, isAuthenticatedFlag } from '../api/client';
 import { AppErrorBoundary } from '../components/AppErrorBoundary';
 import SetupPage from '../pages/Setup/SetupPage';

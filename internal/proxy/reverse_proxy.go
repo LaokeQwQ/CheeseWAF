@@ -19,6 +19,32 @@ var ErrNoUpstream = errors.New("no upstream available")
 
 const maxSharedTransports = 16
 
+// Match httputil.ReverseProxy's default copy size. Store array pointers so
+// returning a buffer to sync.Pool does not allocate a boxed slice header.
+const proxyCopyBufferSize = 32 << 10
+
+type proxyCopyBufferPool struct {
+	pool sync.Pool
+}
+
+var sharedCopyBuffers proxyCopyBufferPool
+
+func (p *proxyCopyBufferPool) Get() []byte {
+	if buf, ok := p.pool.Get().(*[proxyCopyBufferSize]byte); ok {
+		return buf[:]
+	}
+	return make([]byte, proxyCopyBufferSize)
+}
+
+func (p *proxyCopyBufferPool) Put(buf []byte) {
+	if len(buf) != proxyCopyBufferSize || cap(buf) != proxyCopyBufferSize {
+		return
+	}
+	// The next borrower may be serving a different site.
+	clear(buf)
+	p.pool.Put((*[proxyCopyBufferSize]byte)(buf))
+}
+
 var sharedTransports = struct {
 	sync.Mutex
 	items map[time.Duration]*http.Transport
@@ -74,6 +100,7 @@ func newReverseProxyWithOptions(target *url.URL, timeout time.Duration, trustedC
 		timeout = 30 * time.Second
 	}
 	proxy.Transport = transportForTimeout(timeout)
+	proxy.BufferPool = &sharedCopyBuffers
 	proxy.Director = nil
 	proxy.Rewrite = func(pr *httputil.ProxyRequest) {
 		r := pr.Out

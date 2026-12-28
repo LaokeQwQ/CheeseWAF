@@ -22,11 +22,11 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowLeft, CheckCircle2, CircleAlert, Clock3, KeyRound, LockKeyhole, Network, Plus, Save, ShieldCheck, Trash2 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useNavigate, useParams } from 'react-router-dom';
+import { useNavigate, useParams } from 'react-router';
 import { APIRequestError, deleteSite, fetchACMEProviders, fetchSite, issueSiteACMECertificate, updateSite } from '../../api/client';
 import { useServerDraft } from '../../hooks/useServerDraft';
 import type { ACMEDNSProvider, ACMEEvent, ACMEIssueRequest, Site, SiteAdvanced, SiteRewriteRule } from '../../types/api';
-import { asCSV, normalizeSite, splitList } from './siteModel';
+import { asCSV, MAX_ORIGIN_INFLIGHT, normalizeSite, splitList } from './siteModel';
 import './SiteDetailPage.css';
 
 type EnvRow = { id: string; key: string; value: string };
@@ -245,6 +245,7 @@ export default function SiteDetailPage() {
     setAcmeEvents(initialACMEEvents());
     acmeMutation.mutate(payload);
   };
+  const originInflight = site.advanced.origin.max_origin_inflight ?? 0;
   const saveSite = () => {
     const problem = validateSiteDraft(site, t);
     if (problem) {
@@ -410,6 +411,18 @@ export default function SiteDetailPage() {
                   <span>{t('sites.maxHeader')}</span>
                   <ByteUnitInput value={site.advanced.origin.max_header_size} minBytes={1024} defaultUnit="KB" onChange={(value) => updateAdvanced('origin', { max_header_size: value })} />
                   <em>{t('sites.maxHeaderHint')}</em>
+                </label>
+                <label className="wide-field">
+                  <span>{t('sites.maxOriginInflight')}</span>
+                  <Input
+                    type="number"
+                    min={0}
+                    max={MAX_ORIGIN_INFLIGHT}
+                    step={1}
+                    value={Number.isNaN(originInflight) ? '' : originInflight}
+                    onChange={(e) => updateAdvanced('origin', { max_origin_inflight: e.currentTarget.valueAsNumber })}
+                  />
+                  <em>{t('sites.maxOriginInflightHint')}</em>
                 </label>
               </div>
             </section>
@@ -608,7 +621,7 @@ export default function SiteDetailPage() {
                 <span>{t('sites.detectorsHint')}</span>
               </header>
               <div className="site-protection-switch-grid">
-                {[
+                {([
                   ['semantic_sql', 'SQLi'],
                   ['semantic_xss', 'XSS'],
                   ['semantic_rce', 'RCE'],
@@ -617,17 +630,33 @@ export default function SiteDetailPage() {
                   ['semantic_ssrf', 'SSRF'],
                   ['semantic_nosql', 'NoSQLi'],
                   ['semantic_ssti', 'SSTI'],
-                ].map(([key, label]) => (
-                  <label className="switch-line" key={String(key)}>
+                  ['semantic_webshell', t('securityCategories.webshell')],
+                ] as const).map(([key, label]) => (
+                  <label className="switch-line" key={key}>
                     <span>{label}</span>
                     <Switch
-                      checked={site.advanced.protection[key as keyof Site['advanced']['protection']] ?? true}
-                      onCheckedChange={(value) => updateAdvanced('protection', { [key]: value } as Partial<Site['advanced']['protection']>)}
+                      checked={site.advanced.protection[key] ?? (key !== 'semantic_webshell')}
+                      onCheckedChange={(value) => updateAdvanced('protection', { [key]: value })}
                     />
                   </label>
                 ))}
               </div>
               <div className="site-detail-grid mt-4">
+                <label className="wide-field">
+                  <span>{t('sites.attackGuard')}</span>
+                  <Select
+                    value={site.advanced.protection.attack_guard || 'inherit'}
+                    onValueChange={(value) => updateAdvanced('protection', { attack_guard: value === 'monitor' || value === 'off' ? value : 'inherit' })}
+                  >
+                    <SelectTrigger><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem className={protectionOverrideOptionClassName} value="inherit">{t('sites.attackGuardInherit')}</SelectItem>
+                      <SelectItem className={protectionOverrideOptionClassName} value="monitor">{t('sites.attackGuardMonitor')}</SelectItem>
+                      <SelectItem className={protectionOverrideOptionClassName} value="off">{t('sites.modeOff')}</SelectItem>
+                    </SelectContent>
+                  </Select>
+                  <em>{t('sites.attackGuardHint')}</em>
+                </label>
                 {([
                   ['bot', t('protection.bot')],
                   ['ratelimit', t('protection.ratelimit')],
@@ -1014,6 +1043,10 @@ function validateSiteDraft(site: Site, t: (key: string) => string) {
   }
   if (!Number.isInteger(site.listen_port) || site.listen_port < 1 || site.listen_port > 65535) {
     return t('sites.validationListen');
+  }
+  const originInflight = site.advanced.origin.max_origin_inflight ?? 0;
+  if (!Number.isInteger(originInflight) || originInflight < 0 || originInflight > MAX_ORIGIN_INFLIGHT) {
+    return t('sites.validationOriginInflight');
   }
   if (site.enable_ssl && site.advanced.certificate.mode === 'file' && (!site.cert_file?.trim() || !site.key_file?.trim())) {
     return t('sites.validationCertFile');

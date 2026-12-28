@@ -7,8 +7,8 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
-	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -636,6 +636,61 @@ func TestValidateNotifierEndpointGuard(t *testing.T) {
 	}
 }
 
+func TestValidateNotifierCustomHeadersRequireHTTPS(t *testing.T) {
+	newConfig := func(endpoint string, headers map[string]string) Config {
+		cfg := Default()
+		cfg.Monitor.Notifiers = []NotifierConfig{{
+			ID:       "custom-auth",
+			Type:     "webhook",
+			Endpoint: endpoint,
+			Headers:  headers,
+			Enabled:  true,
+		}}
+		return cfg
+	}
+
+	// Credential-free public HTTP remains a supported compatibility path.
+	cfg := newConfig("http://hooks.example.com/notify", nil)
+	if err := Validate(&cfg); err != nil {
+		t.Fatalf("public HTTP without custom headers must remain valid: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name     string
+		endpoint string
+		headers  map[string]string
+		wantErr  bool
+	}{
+		{name: "custom header on HTTP", endpoint: "http://hooks.example.com/notify", headers: map[string]string{"X-Provider-Credential": "secret"}, wantErr: true},
+		{name: "query on HTTP", endpoint: "http://hooks.example.com/notify?integration_key=secret", wantErr: true},
+		{name: "empty header on HTTP", endpoint: "http://hooks.example.com/notify", headers: map[string]string{"X-Provider-Credential": ""}},
+		{name: "custom header on HTTPS", endpoint: "https://hooks.example.com/notify", headers: map[string]string{"X-Provider-Credential": "secret"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := newConfig(tc.endpoint, tc.headers)
+			err := Validate(&cfg)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("Validate() error = %v, wantErr %v", err, tc.wantErr)
+			}
+		})
+	}
+
+	// Email's Headers map carries SMTP metadata (for example from/username),
+	// not HTTP request headers, and therefore is not subject to this rule.
+	cfg = Default()
+	cfg.Monitor.Notifiers = []NotifierConfig{{
+		ID:       "email",
+		Type:     "email",
+		Endpoint: "smtp://smtp.example.com:587",
+		To:       "ops@example.com",
+		Headers:  map[string]string{"from": "waf@example.com", "username": "smtp-user"},
+		Enabled:  true,
+	}}
+	if err := Validate(&cfg); err != nil {
+		t.Fatalf("SMTP metadata should not require an HTTP endpoint: %v", err)
+	}
+}
+
 func TestValidateMapBoundaryURLGuard(t *testing.T) {
 	for _, rawURL := range []string{
 		"http://maps.example.com/china-boundary.geojson",
@@ -1015,112 +1070,141 @@ func TestCloneDeepCopiesNestedStateAndPreservesRuntimeFields(t *testing.T) {
 	}
 }
 
-func TestWatchAppliesValidChangeAndIgnoresInvalidLoad(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "cheesewaf.yaml")
-	cfg := Default()
-	if err := Save(path, &cfg); err != nil {
-		t.Fatal(err)
+// Use a virtual clock so the writer and the watcher never depend on CPU
+// scheduling. Wait for the baseline read and for each tick to finish.
+func startTestConfigWatch(t *testing.T, path string, onChange func(*Config) error) (tick, stop func()) {
+	t.Helper()
+	const interval = 20 * time.Millisecond
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() { done <- Watch(ctx, path, interval, onChange) }()
+	synctest.Wait()
+	return func() { time.Sleep(interval); synctest.Wait() }, func() {
+		cancel()
+		if err := <-done; err != context.Canceled {
+			t.Errorf("watch exited with %v", err)
+		}
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	var mu sync.Mutex
-	var applied []string
-	go func() {
-		_ = Watch(ctx, path, 20*time.Millisecond, func(next *Config) error {
+}
+
+func TestWatchAppliesValidChangeAndIgnoresInvalidLoad(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "cheesewaf.yaml")
+		cfg := Default()
+		if err := Save(path, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		var applied []string
+		tick, stop := startTestConfigWatch(t, path, func(next *Config) error {
 			id := "none"
 			if next != nil && len(next.Sites) > 0 && len(next.Sites[0].WAF.CustomRules) > 0 {
 				id = next.Sites[0].WAF.CustomRules[0].ID
 			}
-			mu.Lock()
 			applied = append(applied, id)
-			mu.Unlock()
 			return nil
 		})
-	}()
-	time.Sleep(50 * time.Millisecond)
-	// Watch re-reads the file on its own tick. Discard anything applied while
-	// it established its baseline: the assertion below is about the invalid
-	// write, not about an initial apply of the unchanged file.
-	mu.Lock()
-	applied = nil
-	mu.Unlock()
-	if err := os.WriteFile(path, []byte("sites: ["), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	// A failed load can never reach onChange, so a bounded observation window
-	// is enough; a fixed 80ms window raced the watcher tick under CI load.
-	time.Sleep(500 * time.Millisecond)
-	mu.Lock()
-	if len(applied) != 0 {
-		mu.Unlock()
-		t.Fatalf("invalid load must not apply: %v", applied)
-	}
-	mu.Unlock()
-	cfg.Sites[0].WAF.CustomRules = []CustomRuleConfig{{
-		ID: "watch-rule", Name: "watch", Pattern: "watch-token", Location: "uri", Action: "block", Severity: "low", Enabled: true, Priority: 8,
-	}}
-	if err := Save(path, &cfg); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(15 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		ok := len(applied) > 0 && applied[len(applied)-1] == "watch-rule"
-		mu.Unlock()
-		if ok {
-			return
+		defer stop()
+		tick()
+		// An in-place writer can be preempted after truncate and before
+		// writing the new YAML. Neither phase may reset the running policy.
+		for _, content := range []string{"", "  \n", "# waiting for the write\n", "---\n", "null", "sites: ["} {
+			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			tick()
+			tick()
+			if len(applied) != 0 {
+				t.Fatalf("content %q must not apply: %v", content, applied)
+			}
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	mu.Lock()
-	defer mu.Unlock()
-	t.Fatalf("valid change not applied: %v", applied)
+		cfg.Sites[0].WAF.CustomRules = []CustomRuleConfig{{
+			ID: "watch-rule", Name: "watch", Pattern: "watch-token", Location: "uri", Action: "block", Severity: "low", Enabled: true, Priority: 8,
+		}}
+		if err := Save(path, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		tick()
+		tick()
+		if !reflect.DeepEqual(applied, []string{"watch-rule"}) {
+			t.Fatalf("expected only the valid change, got %v", applied)
+		}
+	})
+}
+
+func TestWatchAllowsExplicitDefaultsButStartupStillAcceptsEmptyConfig(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "cheesewaf.yaml")
+		for _, data := range []string{"", "# comment only", "null"} {
+			if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if cfg, err := Load(path); err != nil || cfg == nil || cfg.Server.Listen != Default().Server.Listen {
+				t.Fatalf("initial config %q did not preserve defaults: %v", data, err)
+			}
+		}
+		var applied []string
+		tick, stop := startTestConfigWatch(t, path, func(next *Config) error {
+			applied = append(applied, next.Server.Listen)
+			return nil
+		})
+		defer stop()
+		if err := os.WriteFile(path, []byte("{}"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tick()
+		if !reflect.DeepEqual(applied, []string{Default().Server.Listen}) {
+			t.Fatalf("explicit defaults not applied: %v", applied)
+		}
+	})
 }
 
 func TestWatchKeepsLastGoodWhenApplyFails(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "cheesewaf.yaml")
-	cfg := Default()
-	if err := Save(path, &cfg); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	var mu sync.Mutex
-	success := 0
-	failed := 0
-	go func() {
-		_ = Watch(ctx, path, 20*time.Millisecond, func(next *Config) error {
+	synctest.Test(t, func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "cheesewaf.yaml")
+		cfg := Default()
+		if err := Save(path, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		initial, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		success, failed := 0, 0
+		tick, stop := startTestConfigWatch(t, path, func(next *Config) error {
 			if next != nil && len(next.Sites) > 0 && len(next.Sites[0].WAF.CustomRules) > 0 {
-				mu.Lock()
 				failed++
-				mu.Unlock()
 				return errWatchApply
 			}
-			mu.Lock()
 			success++
-			mu.Unlock()
 			return nil
 		})
-	}()
-	time.Sleep(50 * time.Millisecond)
-	cfg.Sites[0].WAF.CustomRules = []CustomRuleConfig{{
-		ID: "bad-apply", Name: "bad", Pattern: "x", Location: "uri", Action: "block", Severity: "low", Enabled: true, Priority: 1,
-	}}
-	if err := Save(path, &cfg); err != nil {
-		t.Fatal(err)
-	}
-	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) {
-		mu.Lock()
-		done := failed > 0
-		mu.Unlock()
-		if done {
-			cancel()
-			return
+		defer stop()
+		cfg.Sites[0].WAF.CustomRules = []CustomRuleConfig{{
+			ID: "bad-apply", Name: "bad", Pattern: "x", Location: "uri", Action: "block", Severity: "low", Enabled: true, Priority: 1,
+		}}
+		if err := Save(path, &cfg); err != nil {
+			t.Fatal(err)
 		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	t.Fatal("apply failure was not observed")
+		tick()
+		tick()
+		// Restoring the previous good bytes must not re-apply them.
+		if err := writeFileAtomic(path, initial, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tick()
+		if failed != 1 || success != 0 {
+			t.Fatalf("apply failure attempts=%d successes=%d", failed, success)
+		}
+		cfg.Sites[0].WAF.CustomRules = nil
+		cfg.Sites[0].Name = "updated"
+		if err := Save(path, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		tick()
+		if failed != 1 || success != 1 {
+			t.Fatalf("valid edit after failure: attempts=%d successes=%d", failed, success)
+		}
+	})
 }
 
 var errWatchApply = errString("keep previous")

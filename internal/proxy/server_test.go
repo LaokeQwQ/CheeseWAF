@@ -24,7 +24,7 @@ import (
 	"github.com/LaokeQwQ/CheeseWAF/internal/protection/ip"
 	"github.com/LaokeQwQ/CheeseWAF/internal/protection/tamper"
 	"github.com/LaokeQwQ/CheeseWAF/internal/storage"
-	"nhooyr.io/websocket"
+	"github.com/coder/websocket"
 )
 
 type pipelineErrorStub struct {
@@ -431,6 +431,7 @@ func TestServerReleasesRuntimeLockDuringWebSocket(t *testing.T) {
 	cfg := config.Default()
 	cfg.Sites[0].Upstreams = []config.UpstreamConfig{{Address: upstream.URL, Weight: 1}}
 	cfg.Sites[0].WAF.WebSocketEnabled = true
+	cfg.Sites[0].WAF.Performance.MaxOriginInflight = 1
 	cfg.Protection.IP.Whitelist = nil
 	cfg.Protection.IP.Blacklist = nil
 	server, err := NewServer(&cfg, engine.NewPipeline(), noopSink{})
@@ -447,6 +448,12 @@ func TestServerReleasesRuntimeLockDuringWebSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer conn.Close(websocket.StatusNormalClosure, "done")
+
+	rec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, frontend.URL+"/other", nil))
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("live WebSocket did not hold an origin slot: status=%d", rec.Code)
+	}
 
 	updatesDone := make(chan error, 1)
 	go func() {
