@@ -78,6 +78,8 @@ type Server struct {
 	health           *HealthRegistry
 	edgeRuntime      atomic.Pointer[edgeRuntime]
 	siteUpdateMu     sync.Mutex
+	originMu         sync.Mutex
+	originInflight   map[string]int // active proxy requests by configured site ID
 	siteRuntimes     atomic.Pointer[siteRuntimeSet]
 	apiSchema        *apisec.Validator
 	apiLimit         *apisec.RateLimiter
@@ -126,6 +128,9 @@ func newSiteRuntimeSet(sites []config.SiteConfig) (*siteRuntimeSet, error) {
 		// site to overwrite another site's compiled policies.
 		if site.ID != "" && set.byID[site.ID] != nil {
 			return nil, fmt.Errorf("duplicate site ID %q", site.ID)
+		}
+		if err := site.WAF.ValidateAdmission(); err != nil {
+			return nil, fmt.Errorf("site %q %w", site.Name, err)
 		}
 		trustedProxy, err := engine.NewTrustedProxyPolicy(
 			site.WAF.AccessControl.TrustedCIDRs,
@@ -233,6 +238,7 @@ func NewServerWithClock(cfg *config.Config, pipeline *engine.Pipeline, sink stor
 		logSink:          sink,
 		renderer:         renderer,
 		lb:               newLoadBalancer(siteRuntimes.hosts).WithHealth(health),
+		originInflight:   make(map[string]int),
 		access:           access,
 		geoip:            geoip,
 		intel:            intel,
@@ -561,6 +567,34 @@ func (s *Server) HTTPServer() *http.Server {
 		WriteTimeout:      0, // withIdleWriteTimeout applies a rolling deadline to response writes.
 		IdleTimeout:       s.config.Server.IdleTimeout,
 		MaxHeaderBytes:    maxHeaderBytes(s.config),
+	}
+}
+
+// Count requests, not attempts. The server owns the counters so a site reload
+// (even one that enables a limit for the first time) cannot reset active work.
+// Keys come solely from configured site IDs and disappear on the last release.
+func (s *Server) tryAcquireOrigin(siteID string, limit int) bool {
+	s.originMu.Lock()
+	defer s.originMu.Unlock()
+	// An upload can span a reload. Apply the current limit to new admissions
+	// while leaving the request's route and inspection snapshot unchanged.
+	if latest := s.siteRuntimes.Load().byID[siteID]; latest != nil {
+		limit = latest.site.WAF.Performance.MaxOriginInflight
+	}
+	if limit > 0 && s.originInflight[siteID] >= limit {
+		return false
+	}
+	s.originInflight[siteID]++
+	return true
+}
+
+func (s *Server) releaseOrigin(siteID string) {
+	s.originMu.Lock()
+	defer s.originMu.Unlock()
+	if s.originInflight[siteID] <= 1 {
+		delete(s.originInflight, siteID)
+	} else {
+		s.originInflight[siteID]--
 	}
 }
 
@@ -1029,6 +1063,21 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		s.writeLog(r.Context(), reqCtx, "cache_hit", cached.Status, start, nil)
 		return
 	}
+	// Cache hits and local responses never need an origin slot. Hold just one
+	// for the entire request, including failover attempts or a WebSocket tunnel.
+	if !s.tryAcquireOrigin(site.ID, site.WAF.Performance.MaxOriginInflight) {
+		w.Header().Set("Retry-After", "1")
+		w.Header().Set("Cache-Control", "no-store")
+		http.Error(w, http.StatusText(http.StatusServiceUnavailable), http.StatusServiceUnavailable)
+		s.writeLog(r.Context(), reqCtx, "error", http.StatusServiceUnavailable, start, &storage.LogEntry{
+			Category: "origin_capacity",
+			Severity: engine.SeverityInfo.String(),
+			Message:  "site origin request capacity reached",
+		})
+		return
+	}
+	defer s.releaseOrigin(site.ID)
+
 	if IsWebSocketUpgrade(r) {
 		target, err := s.lb.Next(site, reqCtx.ClientIP)
 		if err != nil {

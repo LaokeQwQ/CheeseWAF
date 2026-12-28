@@ -477,12 +477,13 @@ type SiteACMEConfig struct {
 }
 
 type OriginConfig struct {
-	Scheme        string `json:"scheme"`
-	PassHost      bool   `json:"pass_host"`
-	HostHeader    string `json:"host_header"`
-	ProxyTimeout  string `json:"proxy_timeout"`
-	MaxBodyBytes  int64  `json:"max_body_bytes"`
-	MaxHeaderSize int    `json:"max_header_size"`
+	Scheme            string `json:"scheme"`
+	PassHost          bool   `json:"pass_host"`
+	HostHeader        string `json:"host_header"`
+	ProxyTimeout      string `json:"proxy_timeout"`
+	MaxBodyBytes      int64  `json:"max_body_bytes"`
+	MaxHeaderSize     int    `json:"max_header_size"`
+	MaxOriginInflight int    `json:"max_origin_inflight,omitempty"`
 }
 
 type SiteHealthCheckConfig struct {
@@ -495,18 +496,19 @@ type SiteHealthCheckConfig struct {
 }
 
 type SiteProtectionConfig struct {
-	SemanticSQL   bool  `json:"semantic_sql"`
-	SemanticXSS   bool  `json:"semantic_xss"`
-	SemanticRCE   bool  `json:"semantic_rce"`
-	SemanticLFI   bool  `json:"semantic_lfi"`
-	SemanticXXE   bool  `json:"semantic_xxe"`
-	SemanticSSRF  bool  `json:"semantic_ssrf"`
-	SemanticNoSQL bool  `json:"semantic_nosql"`
-	SemanticSSTI  bool  `json:"semantic_ssti"`
-	Bot           *bool `json:"bot,omitempty"`
-	RateLimit     *bool `json:"ratelimit,omitempty"`
-	ACL           *bool `json:"acl,omitempty"`
-	APISecurity   *bool `json:"apisec,omitempty"`
+	AttackGuard   string `json:"attack_guard,omitempty"`
+	SemanticSQL   bool   `json:"semantic_sql"`
+	SemanticXSS   bool   `json:"semantic_xss"`
+	SemanticRCE   bool   `json:"semantic_rce"`
+	SemanticLFI   bool   `json:"semantic_lfi"`
+	SemanticXXE   bool   `json:"semantic_xxe"`
+	SemanticSSRF  bool   `json:"semantic_ssrf"`
+	SemanticNoSQL bool   `json:"semantic_nosql"`
+	SemanticSSTI  bool   `json:"semantic_ssti"`
+	Bot           *bool  `json:"bot,omitempty"`
+	RateLimit     *bool  `json:"ratelimit,omitempty"`
+	ACL           *bool  `json:"acl,omitempty"`
+	APISecurity   *bool  `json:"apisec,omitempty"`
 }
 
 type SiteProtectionPolicy struct {

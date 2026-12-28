@@ -99,6 +99,7 @@ func TestServerReleasesAbortedAttempt(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			cfg := reviewProxyConfig(upstream.URL)
 			cfg.Sites[0].LoadBalance = "least_conn"
+			cfg.Sites[0].WAF.Performance.MaxOriginInflight = 1
 			cfg.Sites[0].WAF.WebSocketEnabled = true
 			cfg.Edge.Cache.Enabled = mode == "capture"
 			srv, err := NewServer(&cfg, engine.NewPipeline(), noopSink{})
@@ -116,6 +117,9 @@ func TestServerReleasesAbortedAttempt(t *testing.T) {
 				req.Header.Set("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
 			}
 			w := abortResponseWriter{httptest.NewRecorder(), func() {
+				if srv.originInflight[cfg.Sites[0].ID] != 1 {
+					t.Errorf("expected one origin slot during write: %v", srv.originInflight)
+				}
 				if srv.lb.inflight[upstream.URL] != 1 {
 					t.Errorf("expected one active attempt during write: %v", srv.lb.inflight)
 				}
@@ -137,6 +141,9 @@ func TestServerReleasesAbortedAttempt(t *testing.T) {
 				}()
 				srv.Handler().ServeHTTP(w, req)
 			}()
+			if len(srv.originInflight) != 0 {
+				t.Fatalf("origin slot retained after abort: %v", srv.originInflight)
+			}
 			if len(srv.lb.inflight) != 0 {
 				t.Fatalf("attempt retained after abort: %v", srv.lb.inflight)
 			}

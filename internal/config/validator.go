@@ -29,6 +29,20 @@ var ErrBotRedisBackendUnavailable = errors.New("bot Redis challenge backend is n
 
 var ErrProductionStorageUnavailable = errors.New("production storage unavailable: controlplane.DurableStore cannot satisfy storage.Store; management PostgreSQL, Coordinator and native-raft cluster/epoch backend are not wired as one startup unit; refusing SQLite fallback")
 
+// ValidateAdmission also runs when a site is hot-reloaded without a full Config.
+func (w *WAFConfig) ValidateAdmission() error {
+	switch w.AttackGuard {
+	case "", "inherit", "monitor", "off":
+	default:
+		return fmt.Errorf("invalid waf.attack_guard %q: expected inherit, monitor or off", w.AttackGuard)
+	}
+	const maxOriginInflight = 1 << 16
+	if n := w.Performance.MaxOriginInflight; n < 0 || n > maxOriginInflight {
+		return fmt.Errorf("waf.performance.max_origin_inflight must be between 0 and %d", maxOriginInflight)
+	}
+	return nil
+}
+
 // ValidateBotChallengeBackend keeps the public configuration contract honest:
 // Policy currently owns an in-process challenge lifecycle only.
 func ValidateBotChallengeBackend(value string) error {
@@ -364,6 +378,9 @@ func Validate(cfg *Config) error {
 	seenDomains := make(map[string]string)
 	for i := range cfg.Sites {
 		site := &cfg.Sites[i]
+		if err := site.WAF.ValidateAdmission(); err != nil {
+			return fmt.Errorf("site %q %w", site.Name, err)
+		}
 		if !site.Enabled {
 			continue
 		}
