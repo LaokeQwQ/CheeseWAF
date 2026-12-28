@@ -89,6 +89,13 @@ func TestManagementAPITokenAuthenticationDoesNotHoldConfigLockAcrossHandler(t *t
 	}}
 	h := New(Options{Config: &cfg})
 	wrapped := middleware.ManagementAPIOrSessionMiddleware(nil, nil, h.AuthenticateManagementAPIToken)(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// This handler is the only user of the fixture. Check the writer lock
+		// directly, rather than timing config cloning, validation and key setup
+		// under the race detector on a shared runner.
+		if !h.configMutationMu.TryLock() {
+			t.Fatal("management-token authentication retained the configuration lock")
+		}
+		h.configMutationMu.Unlock()
 		if _, err := h.commitConfigMutation(func(*config.Config) error { return nil }, nil); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -98,19 +105,10 @@ func TestManagementAPITokenAuthenticationDoesNotHoldConfigLockAcrossHandler(t *t
 	req := httptest.NewRequest(http.MethodPut, "/api/system", nil)
 	req.Header.Set("Authorization", "Bearer "+raw)
 
-	done := make(chan *httptest.ResponseRecorder, 1)
-	go func() {
-		recorder := httptest.NewRecorder()
-		wrapped.ServeHTTP(recorder, req)
-		done <- recorder
-	}()
-	select {
-	case recorder := <-done:
-		if recorder.Code != http.StatusNoContent {
-			t.Fatalf("write handler returned %d: %s", recorder.Code, recorder.Body.String())
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("management-token write handler deadlocked on the configuration lock")
+	recorder := httptest.NewRecorder()
+	wrapped.ServeHTTP(recorder, req)
+	if recorder.Code != http.StatusNoContent {
+		t.Fatalf("write handler returned %d: %s", recorder.Code, recorder.Body.String())
 	}
 }
 
