@@ -289,6 +289,7 @@ var migrationStatements = []string{
 	`CREATE INDEX IF NOT EXISTS idx_notifications_user_read ON notifications(user_id,is_read)`,
 	`CREATE INDEX IF NOT EXISTS idx_review_items_site_status ON review_items(site_id,status,created_at DESC)`,
 	`CREATE INDEX IF NOT EXISTS idx_review_items_category_time ON review_items(category,created_at DESC)`,
+	`CREATE INDEX IF NOT EXISTS idx_review_pending_auto_claims ON review_items(id) WHERE status='pending' AND decision_claim<>'' AND decision_claim_auto=TRUE`,
 	`CREATE INDEX IF NOT EXISTS idx_totp_consumed_expires ON totp_consumed(expires_at)`,
 	`CREATE INDEX IF NOT EXISTS idx_user_username_repairs_user_time ON user_username_repairs(user_id,created_at DESC)`,
 	`CREATE OR REPLACE FUNCTION cheesewaf_reject_repair_mutation() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'user username repair audit is append-only'; END; $$`,

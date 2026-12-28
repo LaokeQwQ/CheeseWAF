@@ -179,12 +179,14 @@ type ReviewStore interface {
 	DeleteSitePromote(ctx context.Context, siteID string) error
 }
 
-// ReviewClaimRecoveryStore is implemented by durable stores that support
-// reclaiming an abandoned automatic-review lease. It stays separate from
-// ReviewStore so lightweight test stores and external adapters remain source
-// compatible; callers can use it when the capability is available.
+// ReviewClaimRecoveryStore lets a worker recover an abandoned automatic
+// decision without treating an in-memory queue as a durable handoff.
+// Listing returns only ID and SiteID, ordered by ID after the exclusive cursor.
+// Reclaim returns the full current row under a new lease, or nil if it is no
+// longer pending with an expired automatic reservation.
 type ReviewClaimRecoveryStore interface {
-	RecoverExpiredReviewClaims(ctx context.Context, before time.Time, batchSize int) ([]ReviewItem, error)
+	ListExpiredReviewClaims(ctx context.Context, before time.Time, afterID string, batchSize int) ([]ReviewItem, error)
+	ReclaimExpiredReviewItem(ctx context.Context, id string) (*ReviewDecisionClaim, error)
 }
 
 // ReviewAutomaticClaimStore marks claims created by the automatic review

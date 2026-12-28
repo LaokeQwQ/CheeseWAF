@@ -654,11 +654,11 @@ waf-cli --config ./data/config/cheesewaf.yaml rules example --format yaml
 # 导入站点规则（导入前会自动执行校验与去重）
 waf-cli --config ./data/config/cheesewaf.yaml rules import --site default --file custom_rules.yaml
 
-# 导出站点当前生效规则
+# 导出站点已保存的规则
 waf-cli --config ./data/config/cheesewaf.yaml rules export --site default --format json
 ```
 
-配置文件修改后会自动热重载，亦可通过发送 `SIGHUP` 信号触发即时加载。若新规则语法错误，服务会自动保持现有规则运行，不会中断业务。
+用命令行导入规则或直接修改主配置文件后，请重启服务并核对生效的规则。服务不监听主配置文件，收到 `SIGHUP` 信号也不会重新加载配置。要在运行时更新站点规则，请在控制台保存。修改系统设置时，请根据接口返回的 `restart_required` 判断是否需要重启。
 
 ---
 

@@ -10,6 +10,8 @@ import (
 	"time"
 )
 
+var _ storage.ReviewClaimRecoveryStore = (*Store)(nil)
+
 const reviewColumns = "id,trace_id,site_id,client_ip,method,uri,category,severity,payload,protection_level,shape,source,param_name,fingerprint,status,ai_verdict,decided_by_subject,decided_by_name,decided_by_role,decided_at,decision,applied_rule_id,created_at"
 const reviewItemByIDSQL = "SELECT " + reviewColumns + " FROM review_items WHERE id=?"
 
@@ -167,7 +169,15 @@ func (s *Store) claimReviewItem(ctx context.Context, id, decision string, automa
 	token := uuid.NewString()
 	now := time.Now().UTC()
 	expiresAt := now.Add(storage.ReviewDecisionClaimLease)
-	item, err := s.updateReviewItem(ctx, id, "UPDATE review_items SET decision_claim=?,decision_claim_expires_at=?,decision_claim_auto=? WHERE id=? AND (decision_claim='' OR decision_claim_expires_at IS NULL OR decision_claim_expires_at<=?) AND (status='pending' OR (status='blocked' AND ? IN ('block_payload','block_uri','block_ip','block_fingerprint') AND COALESCE(decision,'') <> ?))", token, expiresAt, automatic, id, now, decision, decision)
+	// An expired pending automatic claim may already own a published rule.
+	// Only ReclaimExpiredReviewItem may take it over. Legacy blocked rows
+	// are not eligible for recovery and remain open to manual follow-up.
+	item, err := s.updateReviewItem(ctx, id, `UPDATE review_items SET decision_claim=?,decision_claim_expires_at=?,decision_claim_auto=?
+		WHERE id=? AND (decision_claim='' OR (
+			NOT ? AND (decision_claim_auto=FALSE OR status='blocked') AND (decision_claim_expires_at IS NULL OR decision_claim_expires_at<=?)))
+		AND (status='pending' OR (NOT ? AND status='blocked' AND
+			? IN ('block_payload','block_uri','block_ip','block_fingerprint') AND COALESCE(decision,'') <> ?))`,
+		token, expiresAt, automatic, id, automatic, now, automatic, decision, decision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errors.New("review item disappeared after claim")
 	}
@@ -177,48 +187,49 @@ func (s *Store) claimReviewItem(ctx context.Context, id, decision string, automa
 	return &storage.ReviewDecisionClaim{Item: item, Token: token, ExpiresAt: expiresAt}, nil
 }
 
-func (s *Store) RecoverExpiredReviewClaims(ctx context.Context, before time.Time, limit int) ([]storage.ReviewItem, error) {
+func (s *Store) expiredAutoClaimSQL() string {
+	expiry := "decision_claim_expires_at IS NULL OR decision_claim_expires_at<=?"
+	if s.sqliteCompat {
+		expiry = "decision_claim_expires_at IS NULL OR decision_claim_expires_at='' OR decision_claim_expires_at<=?"
+	}
+	return "status='pending' AND decision_claim<>'' AND decision_claim_auto=TRUE AND (" + expiry + ")"
+}
+
+func (s *Store) ListExpiredReviewClaims(ctx context.Context, before time.Time, afterID string, limit int) ([]storage.ReviewItem, error) {
 	if s == nil || s.db == nil || ctx == nil {
 		return nil, ErrInvalidStore
 	}
 	if limit <= 0 || limit > 100 {
 		limit = 100
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	expiryCondition := "decision_claim_expires_at IS NULL OR decision_claim_expires_at<=?"
-	if s.sqliteCompat {
-		expiryCondition = "decision_claim_expires_at IS NULL OR decision_claim_expires_at='' OR decision_claim_expires_at<=?"
-	}
-	rows, err := tx.QueryContext(ctx, rebind(`WITH expired AS (
-		SELECT id FROM review_items
-		WHERE status='pending' AND decision_claim<>'' AND decision_claim_auto=TRUE AND (`+expiryCondition+`)
-		ORDER BY decision_claim_expires_at,id LIMIT ?
-	) UPDATE review_items SET decision_claim='',decision_claim_expires_at=?,decision_claim_auto=FALSE
-	WHERE id IN (SELECT id FROM expired) AND status='pending' AND decision_claim<>'' AND decision_claim_auto=TRUE AND (`+expiryCondition+`)
-	RETURNING `+reviewColumns), before.UTC(), limit, s.clearClaimExpiry(), before.UTC())
+	rows, err := s.query(ctx, "SELECT id,site_id FROM review_items WHERE "+s.expiredAutoClaimSQL()+" AND id>? ORDER BY id LIMIT ?", before.UTC(), afterID, limit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := make([]storage.ReviewItem, 0, min(limit, 20))
+	var items []storage.ReviewItem
 	for rows.Next() {
-		item, err := scanReview(rows)
-		if err != nil {
+		var item storage.ReviewItem
+		if err := rows.Scan(&item.ID, &item.SiteID); err != nil {
 			return nil, err
 		}
-		items = append(items, *item)
+		items = append(items, item)
 	}
-	if err := rows.Err(); err != nil {
+	return items, rows.Err()
+}
+
+func (s *Store) ReclaimExpiredReviewItem(ctx context.Context, id string) (*storage.ReviewDecisionClaim, error) {
+	if s == nil || s.db == nil || ctx == nil {
+		return nil, ErrInvalidStore
+	}
+	now := time.Now().UTC()
+	token := uuid.NewString()
+	expiresAt := now.Add(storage.ReviewDecisionClaimLease)
+	item, err := s.updateReviewItem(ctx, id, "UPDATE review_items SET decision_claim=?,decision_claim_expires_at=? WHERE id=? AND "+s.expiredAutoClaimSQL(), token, expiresAt, id, now)
+	if err != nil || item == nil {
 		return nil, err
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return items, nil
+	return &storage.ReviewDecisionClaim{Item: item, Token: token, ExpiresAt: expiresAt}, nil
 }
 
 func (s *Store) OwnsReviewItemClaim(ctx context.Context, id, token string, now time.Time) (bool, error) {
@@ -279,7 +290,7 @@ func (s *Store) ReleaseReviewItem(ctx context.Context, id, token string) error {
 	if strings.TrimSpace(id) == "" || strings.TrimSpace(token) == "" {
 		return errors.New("review decision claim is required")
 	}
-	res, e := s.exec(ctx, "UPDATE review_items SET decision_claim='',decision_claim_expires_at=?,decision_claim_auto=FALSE WHERE id=? AND decision_claim=?", s.clearClaimExpiry(), id, token)
+	res, e := s.exec(ctx, "UPDATE review_items SET decision_claim='',decision_claim_expires_at=?,decision_claim_auto=FALSE WHERE id=? AND decision_claim=? AND (decision_claim_auto=FALSE OR decision_claim_expires_at>?)", s.clearClaimExpiry(), id, token, time.Now().UTC())
 	if e != nil {
 		return e
 	}

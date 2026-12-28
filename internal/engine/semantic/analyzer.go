@@ -1976,19 +1976,7 @@ func bodyInputsWithProtocolProfile(r *http.Request, body []byte, profile semanti
 		status.mark(formParseIncompleteReason)
 		return []InputPoint{{Source: "body.raw", Name: "body", Raw: clipRawBytes(body), Layers: rawLayersOnly}}, status
 	case "application/json":
-		jsonStatus := flattenJSONInputsWithStatus("body.json", "", body, &inputs)
-		status.merge(jsonStatus)
-		duplicate, duplicateStatus := jsonHasDuplicateKeys(body)
-		status.merge(duplicateStatus)
-		if duplicate || duplicateStatus.omitted {
-			// The decoder walk is last-wins. Keep an explicit raw-body candidate so
-			// a first-occurrence payload is inspected even when duplicate scanning
-			// stops before it can establish whether keys repeat.
-			if duplicate {
-				status.mark(jsonDuplicateKeyReason)
-			}
-			inputs = append(inputs, InputPoint{Source: "body.json.raw", Name: "body", Raw: clipRawBytes(body), Layers: rawLayersOnly})
-		}
+		inputs, status = appendJSONBodyInputs(body, inputs)
 		if len(inputs) > 0 {
 			return withBodyCoverageStatus(body, inputs, status), status
 		}
@@ -2014,18 +2002,7 @@ func bodyInputsWithProtocolProfile(r *http.Request, body []byte, profile semanti
 		return withBodyCoverageStatus(body, []InputPoint{{Source: "body.raw", Name: "body", Raw: raw, Layers: rawLayersOnly}}, status), status
 	}
 	if json.Valid(body) {
-		status.merge(flattenJSONInputsWithStatus("body.json", "", body, &inputs))
-		duplicate, duplicateStatus := jsonHasDuplicateKeys(body)
-		status.merge(duplicateStatus)
-		if duplicate || duplicateStatus.omitted {
-			// The decoder walk is last-wins. Preserve an explicit raw-body
-			// candidate for duplicates and incomplete duplicate scans under other
-			// media types, too.
-			if duplicate {
-				status.mark(jsonDuplicateKeyReason)
-			}
-			inputs = append(inputs, InputPoint{Source: "body.json.raw", Name: "body", Raw: clipRawBytes(body), Layers: rawLayersOnly})
-		}
+		inputs, status = appendJSONBodyInputs(body, inputs)
 	}
 	if len(inputs) == 0 {
 		// A small malformed/non-JSON body is fully represented by its bounded raw
@@ -2046,6 +2023,23 @@ func bodyInputsWithProtocolProfile(r *http.Request, body []byte, profile semanti
 		status.mark(multipartCoverageIncompleteReason)
 	}
 	return withBodyCoverageStatus(body, inputs, status), status
+}
+
+// appendJSONBodyInputs shares the JSON field budget, duplicate detection and
+// fallback coverage with protocols that also retain a document candidate.
+func appendJSONBodyInputs(body []byte, inputs []InputPoint) ([]InputPoint, traversalStatus) {
+	status := flattenJSONInputsWithStatus("body.json", "", body, &inputs)
+	duplicate, duplicateStatus := jsonHasDuplicateKeys(body)
+	status.merge(duplicateStatus)
+	if duplicate || duplicateStatus.omitted {
+		// The decoder walk is last-wins. Keep a raw view for first occurrences
+		// when keys repeat or the bounded scan cannot rule out duplicates.
+		if duplicate {
+			status.mark(jsonDuplicateKeyReason)
+		}
+		inputs = append(inputs, InputPoint{Source: "body.json.raw", Name: "body", Raw: clipRawBytes(body), Layers: rawLayersOnly})
+	}
+	return inputs, status
 }
 
 func isDeclaredMultipartContentType(header string) bool {

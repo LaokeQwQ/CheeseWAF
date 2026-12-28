@@ -551,7 +551,9 @@ port_is_available() {
 base_port=""
 for ((attempt = 0; attempt < 40; attempt++)); do
   random_port="$(od -An -N2 -tu2 /dev/urandom | tr -d '[:space:]')"
-  candidate=$((20000 + random_port % 40000))
+  # Keep the three listeners in 20000..29999, below the default ephemeral
+  # range on GitHub runners. A client socket can own a port without listening.
+  candidate=$((20000 + random_port % 9998))
   if port_is_available "$candidate" &&
     port_is_available $((candidate + 1)) &&
     port_is_available $((candidate + 2)); then

@@ -6,7 +6,7 @@ import type { LoginCAPTCHAResponse, LoginOptions } from '../../types/api';
 
 const api = vi.hoisted(() => ({
   APIRequestError: class APIRequestError extends Error {
-    constructor(public code: string, public status?: number) {
+    constructor(public code: string, public status?: number, public data?: unknown) {
       super(code);
     }
   },
@@ -30,10 +30,12 @@ vi.mock('cap-widget', () => ({}));
 
 const translate = (key: string, values?: Record<string, unknown>) => values ? `${key}:${JSON.stringify(values)}` : key;
 
+let translateCurrent = translate;
+
 vi.mock('react-i18next', () => ({
   initReactI18next: { type: '3rdParty', init: () => undefined },
   useTranslation: () => ({
-    t: translate,
+    t: translateCurrent,
   }),
 }));
 
@@ -153,6 +155,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  translateCurrent = translate;
   vi.useRealTimers();
   cleanup();
   vi.unstubAllGlobals();
@@ -175,13 +178,28 @@ function fillUsername() {
   fireEvent.change(screen.getByRole('textbox', { name: 'login.username' }), { target: { value: 'Cheese' } });
 }
 
+function confirmWithKeyboard(slider: HTMLElement) {
+  const start = performance.now();
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(start);
+  try {
+    fireEvent.keyDown(slider, { key: 'PageUp' });
+    clock.mockReturnValue(start + 130);
+    fireEvent.keyDown(slider, { key: 'PageUp' });
+    clock.mockReturnValue(start + 270);
+    fireEvent.keyDown(slider, { key: 'ArrowLeft' });
+    clock.mockReturnValue(start + 420);
+    fireEvent.keyDown(slider, { key: 'Enter' });
+  } finally {
+    clock.mockRestore();
+  }
+}
+
 async function verifyCaptcha(receipt = 'captcha-receipt') {
   api.verifyLoginCaptcha.mockResolvedValueOnce({ valid: true, receipt });
   const gate = await screen.findByRole('button', { name: /login\.captchaState\.ready/ });
   fireEvent.click(gate);
   const slider = await screen.findByRole('slider');
-  fireEvent.keyDown(slider, { key: 'End' });
-  fireEvent.keyDown(slider, { key: 'Enter' });
+  confirmWithKeyboard(slider);
   await waitFor(() => expect(api.verifyLoginCaptcha).toHaveBeenCalledTimes(1));
   await screen.findByText('login.captchaWidgetVerified');
   expect(document.querySelector('.auth-captcha-success-slot')).not.toBeNull();
@@ -677,6 +695,27 @@ describe('Login Cap CAPTCHA provider', () => {
     expect(screen.queryByText('private detail')).toBeNull();
   });
 
+  it('drops a rate-limited Cap token and does not submit the old token after retry', async () => {
+    api.fetchLoginCaptcha.mockResolvedValueOnce(capCaptcha('old')).mockResolvedValueOnce(capCaptcha('new'));
+    api.verifyLoginCaptcha.mockRejectedValueOnce(new api.APIRequestError('CAPTCHA_RATE_LIMITED', 429, { retry_after_seconds: 2 }));
+    renderLogin();
+    fillUsername();
+    fireEvent.click(await screen.findByRole('button', { name: 'login.captchaState.ready' }));
+    await waitFor(() => expect(document.querySelector('cap-widget')).not.toBeNull());
+    vi.useFakeTimers();
+    await act(async () => { solveCapWidget(); });
+    expect(document.querySelector('cap-widget')).toBeNull();
+    const refresh = screen.getByRole('button', { name: 'login.captchaRefresh' });
+    expect(refresh.hasAttribute('disabled')).toBe(true);
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000); });
+    expect(refresh.hasAttribute('disabled')).toBe(false);
+    expect(api.fetchLoginCaptcha).toHaveBeenCalledTimes(1);
+    await act(async () => { fireEvent.click(refresh); });
+    expect(screen.getByTestId('cap-widget-container').getAttribute('data-challenge-id')).toBe('new');
+    expect(api.verifyLoginCaptcha).toHaveBeenCalledTimes(1);
+    expect(api.login).not.toHaveBeenCalled();
+  });
+
   it('aborts an in-flight Cap verification when the username changes', async () => {
     const pendingVerify = deferred<{ valid: boolean; receipt: string }>();
     api.fetchLoginCaptcha.mockResolvedValue(capCaptcha('cap-pending'));
@@ -726,6 +765,31 @@ describe('Login slider controls', () => {
     return screen.findByRole('slider');
   }
 
+  it('records real key adjustments and requires a fresh confirmation if the first one is too soon', async () => {
+    const slider = await openSlider();
+    const now = vi.spyOn(performance, 'now').mockReturnValue(100);
+    api.verifyLoginCaptcha.mockResolvedValue({ valid: true, receipt: 'keyboard' });
+    fireEvent.keyDown(slider, { key: 'PageUp' });
+    now.mockReturnValue(130);
+    fireEvent.keyDown(slider, { key: 'PageUp' });
+    now.mockReturnValue(170);
+    fireEvent.keyDown(slider, { key: 'ArrowLeft' });
+    fireEvent.keyDown(slider, { key: 'Enter' });
+    expect(screen.getByText('login.sliderAdjust')).toBeTruthy();
+    now.mockReturnValue(320);
+    expect(api.verifyLoginCaptcha).not.toHaveBeenCalled();
+    await act(async () => { fireEvent.keyDown(slider, { key: ' ' }); });
+    expect(api.verifyLoginCaptcha).toHaveBeenCalledTimes(1);
+    const { x, drag_ms, track } = api.verifyLoginCaptcha.mock.calls[0][0].slider;
+    expect([x, drag_ms]).toEqual([55, 220]);
+    expect(JSON.parse(track)).toEqual([
+      { type: 'down', x: 28, t: 0 },
+      { type: 'move', x: 56, t: 30 },
+      { type: 'move', x: 55, t: 70 },
+      { type: 'up', x: 55, t: 220 },
+    ]);
+  });
+
   it('returns focus to the gate and issues only one replacement when reopening via submit', async () => {
     const slider = await openSlider();
     const gate = screen.getByRole('button', { name: /login\.captchaState\.ready/ });
@@ -773,6 +837,40 @@ describe('Login slider controls', () => {
     expect(next.getAttribute('aria-disabled')).toBe('false');
     expect(document.activeElement).toBe(next);
     expect(screen.queryByRole('alert')).toBeNull();
+  });
+
+  it('keeps actual samples across a long pointer drag within the track size limit', async () => {
+    const thumb = await openSlider();
+    const track = thumb.closest<HTMLElement>('.auth-slider-track')!;
+    track.setPointerCapture = vi.fn();
+    track.hasPointerCapture = vi.fn().mockReturnValue(true);
+    track.releasePointerCapture = vi.fn();
+    vi.spyOn(track, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 20, 320, 40));
+    vi.spyOn(thumb, 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 20, 42, 36));
+    const now = vi.spyOn(performance, 'now').mockReturnValue(50);
+    api.verifyLoginCaptcha.mockResolvedValue({ valid: true, receipt: 'pointer' });
+    fireEvent.pointerDown(thumb, { pointerId: 1, clientX: 20, clientY: 40 });
+    for (let x = 1; x <= 205; x++) {
+      now.mockReturnValue(50 + x * 4);
+      fireEvent.pointerMove(track, { pointerId: 1, clientX: 20 + x, clientY: x === 40 ? 5200 : 40 + x % 7 });
+    }
+    now.mockReturnValue(900);
+    await act(async () => { fireEvent.pointerUp(track, { pointerId: 1, clientX: 226, clientY: 41 }); });
+    expect(track.releasePointerCapture).toHaveBeenCalledWith(1);
+    expect(api.verifyLoginCaptcha).toHaveBeenCalledTimes(1);
+    const movement = api.verifyLoginCaptcha.mock.calls[0][0].slider;
+    expect(new TextEncoder().encode(movement.track).length).toBeLessThanOrEqual(4096);
+    const samples = JSON.parse(movement.track);
+    expect(samples.length).toBeLessThanOrEqual(64);
+    expect(samples[0]).toEqual({ type: 'down', x: 0, y: 20, t: 0 });
+    expect(samples.at(-1)).toEqual({ type: 'up', x: 206, y: 21, t: 850 });
+    expect(movement.drag_ms).toBe(850);
+    const moves = samples.slice(1, -1);
+    expect(moves[0].x).toBeLessThan(10);
+    expect(moves.at(-1).x).toBeGreaterThan(195);
+    for (const { x, y, t } of moves) {
+      expect([y, t]).toEqual([20 + x % 7, x * 4]);
+    }
   });
 
   it('uses the rendered track dimensions once per drag and cancels without submitting', async () => {
@@ -831,6 +929,282 @@ describe('Login slider controls', () => {
   });
 });
 
+describe('Login CAPTCHA cooldown and receipt lifetime', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    api.fetchLoginCaptcha.mockImplementation(async () => captcha('challenge-' + api.fetchLoginCaptcha.mock.calls.length));
+  });
+
+  async function advance(ms: number) {
+    await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  }
+
+  async function prepare() {
+    const view = renderLogin();
+    await advance(0);
+    fillUsername();
+    fireEvent.change(screen.getByLabelText('login.password'), { target: { value: 'test' } });
+    await advance(301);
+    return view;
+  }
+
+  async function confirm() {
+    fireEvent.click(screen.getByRole('button', { name: 'login.captchaState.ready' }));
+    confirmWithKeyboard(screen.getByRole('slider'));
+    await advance(0);
+  }
+
+  it('keeps a verified receipt and its deadline if Escape closes the success animation', async () => {
+    api.verifyLoginCaptcha.mockResolvedValue({ valid: true, receipt: 'verified', expires_in_ms: 1800 });
+    await prepare();
+    await confirm();
+    expect(screen.getByRole('status').textContent).toBe('login.captchaState.verified');
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    await advance(1);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    await advance(1798);
+    expect(screen.getByRole('button', { name: 'login.captchaState.verified' }).hasAttribute('disabled')).toBe(true);
+    await advance(1);
+    expect(screen.getByRole('button', { name: 'login.captchaState.expired' })).toBeTruthy();
+    expect(api.fetchLoginCaptcha).toHaveBeenCalledTimes(1);
+    expect(api.login).not.toHaveBeenCalled();
+  });
+
+  it('keeps the original receipt deadline across a translated render and a mobile breakpoint', async () => {
+    api.verifyLoginCaptcha.mockResolvedValue({ valid: true, receipt: 'verified', expires_in_ms: 2500 });
+    const view = await prepare();
+    await confirm();
+    await advance(1200);
+    translateCurrent = (key) => 'changed:' + key;
+    view.rerender(<MemoryRouter><LoginPage /></MemoryRouter>);
+    await advance(400);
+    expect(screen.getByRole('button', { name: 'changed:login.captchaState.verified' })).toBeTruthy();
+    act(() => { mobileMediaListener?.(); });
+    await advance(899);
+    expect(screen.getByRole('button', { name: 'changed:login.captchaState.verified' })).toBeTruthy();
+    await advance(1);
+    expect(screen.getByRole('button', { name: 'changed:login.captchaState.expired' })).toBeTruthy();
+    expect(api.fetchLoginCaptcha).toHaveBeenCalledTimes(1);
+    expect(api.verifyLoginCaptcha).toHaveBeenCalledTimes(1);
+  });
+
+  it('describes keyboard controls visibly and announces an in-progress check', async () => {
+    api.verifyLoginCaptcha.mockReturnValueOnce(deferred<never>().promise);
+    await prepare();
+    fireEvent.click(screen.getByRole('button', { name: 'login.captchaState.ready' }));
+    const slider = screen.getByRole('slider');
+    const hint = screen.getByText('login.sliderKeyboardHint');
+    expect(hint.id).toBeTruthy();
+    expect(slider.getAttribute('aria-describedby')).toBe(hint.id);
+    expect(hint.closest('[hidden], [aria-hidden="true"], .sr-only')).toBeNull();
+    confirmWithKeyboard(slider);
+    await advance(0);
+    const description = screen.getByRole('dialog').querySelector('[aria-live="polite"]');
+    expect(description?.textContent).toBe('login.captchaState.checking');
+    expect(slider.getAttribute('aria-disabled')).toBe('true');
+  });
+
+  it('requires fresh configuration instead of looping or submitting if CAPTCHA was disabled after load', async () => {
+    api.fetchLoginCaptcha.mockResolvedValue({ enabled: false });
+    await prepare();
+    expect(screen.getByRole('alert').textContent).toBe('login.captchaOptionsChanged');
+    expect(screen.queryByRole('button', { name: /login.captchaState/ })).toBeNull();
+    expect(screen.getByRole('button', { name: 'login.submit' }).hasAttribute('disabled')).toBe(true);
+    fireEvent.submit(screen.getByRole('form'));
+    fireEvent.change(screen.getByLabelText('login.username'), { target: { value: 'Other' } });
+    act(() => { mobileMediaListener?.(); });
+    await advance(3000);
+    expect(api.fetchLoginCaptcha).toHaveBeenCalledTimes(1);
+    expect(api.verifyLoginCaptcha).not.toHaveBeenCalled();
+    expect(api.login).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('uses the issued slider challenge (combined: %s), not a cached configuration flag', async (combined) => {
+    const digestResult = deferred<ArrayBuffer>();
+    const digest = vi.fn().mockReturnValue(digestResult.promise);
+    vi.stubGlobal('crypto', { subtle: { digest } });
+    api.fetchLoginOptions.mockResolvedValue({
+      ...options, captcha: { ...options.captcha, slider: { ...options.captcha.slider, pow_enabled: !combined } },
+    });
+    const challenge = { algorithm: 'SHA-256', challenge: '00'.repeat(32), salt: 'fixture', signature: 'fixture-signature', max_number: 1 };
+    api.fetchLoginCaptcha.mockResolvedValue({ ...captcha('issued-slider'), challenge: combined ? challenge : undefined });
+    api.verifyLoginCaptcha.mockResolvedValue({ valid: true, receipt: 'issued-receipt' });
+    api.login.mockReturnValueOnce(deferred<never>().promise);
+    await prepare();
+    if (combined) {
+      const gate = screen.getByRole('button', { name: 'login.captchaState.solving' });
+      expect(gate.hasAttribute('disabled')).toBe(true);
+      expect(api.verifyLoginCaptcha).not.toHaveBeenCalled();
+      await act(async () => { digestResult.resolve(new ArrayBuffer(32)); });
+    }
+    expect(digest).toHaveBeenCalledTimes(combined ? 1 : 0);
+    await confirm();
+    expect(api.verifyLoginCaptcha).toHaveBeenCalledTimes(1);
+    await advance(1100);
+    fireEvent.click(screen.getByRole('button', { name: 'login.submit' }));
+    await advance(0);
+    expect(api.login).toHaveBeenCalledTimes(1);
+    const verification = api.verifyLoginCaptcha.mock.calls[0][0];
+    const submitted = api.login.mock.calls[0][3];
+    expect(verification.slider.token).toBe('issued-slider');
+    expect(submitted.receipt).toBe('issued-receipt');
+    expect(submitted.slider).toBeUndefined();
+    for (const payload of [verification, submitted]) {
+      expect(payload.mode).toBe('slider');
+      expect(payload.challenge).toBe(combined ? challenge.challenge : undefined);
+      expect(payload.signature).toBe(combined ? challenge.signature : undefined);
+    }
+  });
+
+  it('honors a 429 across account changes and remounts without reissuing or blocking passkeys', async () => {
+    vi.spyOn(webauthn, 'isPasskeySupported').mockReturnValue(true);
+    api.fetchPasskeyOptions.mockResolvedValue({ enabled: true });
+    api.fetchLoginCaptcha.mockRejectedValueOnce(new api.APIRequestError('CAPTCHA_RATE_LIMITED', 429, { retry_after_seconds: 4 }));
+    const view = await prepare();
+    expect(screen.getByRole('button', { name: 'login.captchaState.cooldown' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('button', { name: 'login.submit' }).hasAttribute('disabled')).toBe(true);
+    expect(screen.getByRole('button', { name: 'login.passkey' }).hasAttribute('disabled')).toBe(false);
+    fireEvent.submit(screen.getByRole('form'));
+    fireEvent.change(screen.getByLabelText('login.username'), { target: { value: 'Other' } });
+    await advance(500);
+    view.unmount();
+    await prepare();
+    await advance(3000);
+    expect(screen.getByRole('button', { name: 'login.captchaState.cooldown' }).hasAttribute('disabled')).toBe(true);
+    await advance(200);
+    expect(api.fetchLoginCaptcha).toHaveBeenCalledTimes(1);
+    expect(api.login).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', { name: 'login.captchaState.retry' }));
+    await advance(0);
+    expect(api.fetchLoginCaptcha).toHaveBeenCalledTimes(2);
+    expect(screen.getByRole('slider')).toBeTruthy();
+  });
+
+  it('removes a capacity-limited challenge, keeps Escape usable and waits for explicit retry on mobile', async () => {
+    api.verifyLoginCaptcha.mockRejectedValueOnce(new api.APIRequestError('CAPTCHA_CAPACITY_REACHED', 503, { retry_after_seconds: 3 }));
+    await prepare();
+    await confirm();
+    const refresh = screen.getByRole('button', { name: 'login.captchaRefresh' });
+    expect(refresh.hasAttribute('disabled')).toBe(true);
+    expect(screen.queryByRole('slider')).toBeNull();
+    expect(screen.queryByText('login.sliderInvalid')).toBeNull();
+    fireEvent.click(refresh);
+    fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' });
+    await advance(1);
+    expect(screen.queryByRole('dialog')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'login.captchaState.cooldown' }));
+    act(() => { mobileMediaListener?.(); });
+    await advance(3000);
+    expect(api.fetchLoginCaptcha).toHaveBeenCalledTimes(1);
+    expect(api.verifyLoginCaptcha).toHaveBeenCalledTimes(1);
+    const replacement = deferred<LoginCAPTCHAResponse>();
+    api.fetchLoginCaptcha.mockReturnValueOnce(replacement.promise);
+    fireEvent.click(screen.getByRole('button', { name: 'login.captchaState.retry' }));
+    expect(api.fetchLoginCaptcha).toHaveBeenLastCalledWith('pow', expect.any(AbortSignal));
+    expect(screen.queryByRole('dialog')).toBeNull();
+    await act(async () => { replacement.resolve(captcha('mobile-slider')); });
+    expect(screen.getByRole('slider')).toBeTruthy();
+    expect(api.login).not.toHaveBeenCalled();
+  });
+
+  it('adopts a longer pause in another tab and cancels an already scheduled automatic replacement', async () => {
+    api.verifyLoginCaptcha.mockRejectedValue(new api.APIRequestError('INVALID_CAPTCHA', 401));
+    await prepare();
+    await confirm();
+    const key = 'cheesewaf-login-captcha-retry-at';
+    for (const delay of [2000, 3500]) {
+      localStorage.setItem(key, String(Date.now() + delay));
+      act(() => { window.dispatchEvent(new StorageEvent('storage', { key })); });
+    }
+    await advance(3499);
+    expect(screen.getByRole('button', { name: 'login.captchaRefresh' }).hasAttribute('disabled')).toBe(true);
+    await advance(1);
+    expect(screen.getByRole('button', { name: 'login.captchaRefresh' }).hasAttribute('disabled')).toBe(false);
+    expect(api.fetchLoginCaptcha).toHaveBeenCalledTimes(1);
+    expect(api.verifyLoginCaptcha).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not treat a provider outage as a wrong answer or retry it automatically', async () => {
+    api.verifyLoginCaptcha.mockRejectedValueOnce(new api.APIRequestError('CAPTCHA_UNAVAILABLE', 503));
+    await prepare();
+    await confirm();
+    await advance(5000);
+    expect(screen.getByRole('alert').textContent).toBe('login.captchaUnavailable');
+    expect(screen.getByRole('dialog').textContent).toContain('login.captchaUnavailable');
+    expect(api.fetchLoginCaptcha).toHaveBeenCalledTimes(1);
+    expect(api.verifyLoginCaptcha).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'login.captchaRefresh' }));
+    await advance(0);
+    expect(api.fetchLoginCaptcha).toHaveBeenCalledTimes(2);
+  });
+
+  it('limits automatic replacements to 1, 2, 4, 4 seconds and resets only on explicit restart', async () => {
+    api.verifyLoginCaptcha.mockRejectedValue(new api.APIRequestError('INVALID_CAPTCHA', 401));
+    await prepare();
+    fireEvent.click(screen.getByRole('button', { name: 'login.captchaState.ready' }));
+    let requests = 1;
+    for (const delay of [1000, 2000, 4000, 4000]) {
+      confirmWithKeyboard(screen.getByRole('slider'));
+      await advance(delay - 1);
+      expect(api.fetchLoginCaptcha).toHaveBeenCalledTimes(requests);
+      await advance(1);
+      expect(api.fetchLoginCaptcha).toHaveBeenCalledTimes(++requests);
+    }
+    confirmWithKeyboard(screen.getByRole('slider'));
+    await advance(10000);
+    expect(api.fetchLoginCaptcha).toHaveBeenCalledTimes(5);
+    expect(api.verifyLoginCaptcha).toHaveBeenCalledTimes(5);
+    expect(screen.queryByRole('slider')).toBeNull();
+    fireEvent.click(screen.getByRole('button', { name: 'login.captchaRefresh' }));
+    await advance(0);
+    confirmWithKeyboard(screen.getByRole('slider'));
+    await advance(1000);
+    expect(api.fetchLoginCaptcha).toHaveBeenCalledTimes(7);
+    expect(api.verifyLoginCaptcha).toHaveBeenCalledTimes(6);
+    expect(api.login).not.toHaveBeenCalled();
+  });
+
+  it('expires a receipt once without clearing the user, password or authenticator code', async () => {
+    api.verifyLoginCaptcha.mockResolvedValue({ valid: true, receipt: 'short-lived', expires_in_ms: 2500 });
+    api.login.mockRejectedValueOnce(new api.APIRequestError('TWO_FA_REQUIRED'));
+    await prepare();
+    await confirm();
+    await advance(1100);
+    fireEvent.click(screen.getByRole('button', { name: 'login.submit' }));
+    await advance(0);
+    fireEvent.change(screen.getByLabelText('login.totp'), { target: { value: '012345' } });
+    await confirm();
+    await advance(2499);
+    expect(screen.getByRole('button', { name: 'login.captchaState.verified' }).hasAttribute('disabled')).toBe(true);
+    await advance(1);
+    const expired = screen.getByRole('button', { name: 'login.captchaState.expired' });
+    expect(screen.getByDisplayValue('Cheese')).toBeTruthy();
+    expect(screen.getByDisplayValue('test')).toBeTruthy();
+    expect(screen.getByDisplayValue('012345')).toBeTruthy();
+    expect(api.login).toHaveBeenCalledTimes(1);
+    expect(api.fetchLoginCaptcha).toHaveBeenCalledTimes(2);
+    fireEvent.click(expired);
+    await advance(0);
+    expect(api.fetchLoginCaptcha).toHaveBeenCalledTimes(3);
+    expect(screen.getByRole('slider')).toBeTruthy();
+    expect(api.verifyLoginCaptcha).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not interrupt an intentional in-flight password submit when the receipt would expire', async () => {
+    api.verifyLoginCaptcha.mockResolvedValue({ valid: true, receipt: 'pending', expires_in_ms: 1600 });
+    api.login.mockReturnValueOnce(deferred<never>().promise);
+    await prepare();
+    await confirm();
+    await advance(1100);
+    fireEvent.click(screen.getByRole('button', { name: 'login.submit' }));
+    await advance(5000);
+    expect(screen.getByRole('button', { name: 'login.submit' }).getAttribute('aria-busy')).toBe('true');
+    expect(screen.queryByText('login.captchaState.expired')).toBeNull();
+    expect(api.login).toHaveBeenCalledTimes(1);
+    expect(api.fetchLoginCaptcha).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe('Login CAPTCHA request isolation', () => {
   it('ignores a stale issued challenge that resolves after the replacement', async () => {
     const oldIssue = deferred<LoginCAPTCHAResponse>();
@@ -864,8 +1238,7 @@ describe('Login CAPTCHA request isolation', () => {
     const gate = await screen.findByRole('button', { name: /login\.captchaState\.ready/ });
     fireEvent.click(gate);
     const slider = await screen.findByRole('slider');
-    fireEvent.keyDown(slider, { key: 'End' });
-    fireEvent.keyDown(slider, { key: 'Enter' });
+    confirmWithKeyboard(slider);
     await waitFor(() => expect(api.verifyLoginCaptcha).toHaveBeenCalledTimes(1));
 
     expect(mobileMediaListener).toBeTypeOf('function');
@@ -1024,7 +1397,7 @@ describe('Login CAPTCHA username binding', () => {
     api.fetchLoginCaptcha
       .mockResolvedValueOnce(captcha('failed-token'))
       .mockResolvedValueOnce(captcha('replacement-token'));
-    api.verifyLoginCaptcha.mockRejectedValueOnce(new Error('invalid'));
+    api.verifyLoginCaptcha.mockRejectedValueOnce(new api.APIRequestError('INVALID_CAPTCHA', 401));
     renderLogin();
     await act(async () => { await Promise.resolve(); });
     fillUsername();
@@ -1038,8 +1411,7 @@ describe('Login CAPTCHA username binding', () => {
     const gate = screen.getByRole('button', { name: /login\.captchaState\.ready/ });
     fireEvent.click(gate);
     const slider = screen.getByRole('slider');
-    fireEvent.keyDown(slider, { key: 'End' });
-    fireEvent.keyDown(slider, { key: 'Enter' });
+    confirmWithKeyboard(slider);
     await act(async () => {
       await Promise.resolve();
       await Promise.resolve();
@@ -1102,8 +1474,7 @@ describe('Login CAPTCHA username binding', () => {
     const gate = await screen.findByRole('button', { name: /login\.captchaState\.ready/ });
     fireEvent.click(gate);
     const slider = await screen.findByRole('slider');
-    fireEvent.keyDown(slider, { key: 'End' });
-    fireEvent.keyDown(slider, { key: 'Enter' });
+    confirmWithKeyboard(slider);
     await waitFor(() => expect(api.verifyLoginCaptcha).toHaveBeenCalledTimes(1));
 
     fireEvent.change(screen.getByRole('textbox', { name: 'login.username' }), { target: { value: 'Cheese-2' } });

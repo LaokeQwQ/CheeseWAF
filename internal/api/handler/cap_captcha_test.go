@@ -2,7 +2,6 @@ package handler
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -21,26 +20,29 @@ import (
 
 func TestCapLoginVerificationBoundsCallsPerSocketPeer(t *testing.T) {
 	const peerCapacity = 4
-	entered := make(chan struct{}, peerCapacity+1)
+	entered := make(chan struct{}, peerCapacity)
 	release := make(chan struct{})
 	var calls atomic.Int32
 	capServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		calls.Add(1)
-		entered <- struct{}{}
-		select {
-		case <-release:
-			_, _ = w.Write([]byte(`{"success":true}`))
-		case <-r.Context().Done():
+		// Only hold the admitted calls. An unexpected extra call must
+		// return immediately so it fails the test instead of timing out.
+		if calls.Add(1) <= peerCapacity {
+			entered <- struct{}{}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
 		}
+		_, _ = w.Write([]byte(`{"success":true}`))
 	}))
 	defer capServer.Close()
 	var pending sync.WaitGroup
 	var releaseOnce sync.Once
 	finish := func() { releaseOnce.Do(func() { close(release) }); pending.Wait() }
-	defer func() {
-		finish()
-	}()
+	defer finish()
 	h := newCapLoginHandler(t, capServer.URL)
+	h.Config.CAPTCHAProviders.Cap.Timeout = 30 * time.Second
 	type issued struct {
 		challenge string
 		cookie    *http.Cookie
@@ -50,37 +52,37 @@ func TestCapLoginVerificationBoundsCallsPerSocketPeer(t *testing.T) {
 		challenge, cookie := issueCapLoginChallenge(t, h, "192.0.2.62:42100", "cap-concurrency-agent")
 		proofs[i] = issued{challenge.ChallengeID, cookie}
 	}
-	for _, proof := range proofs[:peerCapacity] {
+	var admitted [peerCapacity]*httptest.ResponseRecorder
+	for i, proof := range proofs[:peerCapacity] {
+		req := newCapLoginVerificationRequest(t, proof.challenge, capLoginTestToken, "reader", proof.cookie, "192.0.2.62:42100", "cap-concurrency-agent")
 		pending.Add(1)
 		go func() {
 			defer pending.Done()
-			verifyCapLoginChallenge(t, h, proof.challenge, capLoginTestToken, "reader", proof.cookie, "192.0.2.62:42100", "cap-concurrency-agent")
+			rec := httptest.NewRecorder()
+			h.VerifyLoginCAPTCHA(rec, req)
+			admitted[i] = rec
 		}()
 	}
+	// Bound the wait for readiness, not the request under test: an expired
+	// request can exit without ever writing a status to the recorder.
+	ready := time.NewTimer(10 * time.Second)
+	defer ready.Stop()
 	for i := 0; i < peerCapacity; i++ {
 		select {
 		case <-entered:
-		case <-time.After(2 * time.Second):
-			t.Fatal("admitted login verification did not reach provider")
+		case <-ready.C:
+			t.Fatalf("only %d of %d admitted login verifications reached provider", i, peerCapacity)
 		}
 	}
 	proof := proofs[peerCapacity]
-	body, err := json.Marshal(dto.CAPTCHAPayload{Provider: "cap", Mode: "cap", ChallengeID: proof.challenge, Token: capLoginTestToken, Username: "reader"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-	defer cancel()
-	req := httptest.NewRequest(http.MethodPost, "/api/auth/captcha/verify", bytes.NewReader(body)).WithContext(ctx)
-	req.RemoteAddr = "192.0.2.62:42100"
-	req.Header.Set("User-Agent", "cap-concurrency-agent")
-	req.AddCookie(proof.cookie)
-	rec := httptest.NewRecorder()
-	h.VerifyLoginCAPTCHA(rec, req)
-	if rec.Code != http.StatusServiceUnavailable || calls.Load() != peerCapacity {
-		t.Fatalf("saturated peer reached provider: status=%d calls=%d", rec.Code, calls.Load())
+	rec := verifyCapLoginChallenge(t, h, proof.challenge, capLoginTestToken, "reader", proof.cookie, "192.0.2.62:42100", "cap-concurrency-agent")
+	if rec.Code != http.StatusServiceUnavailable || !strings.Contains(rec.Body.String(), "CAPTCHA_UNAVAILABLE") || calls.Load() != peerCapacity {
+		t.Fatalf("unexpected saturated peer result: status=%d calls=%d body=%s", rec.Code, calls.Load(), rec.Body.String())
 	}
 	finish()
+	for _, response := range admitted {
+		requireCapLoginReceipt(t, response)
+	}
 	// A rejected or failed verification is still a single-use proof. Clearing
 	// network capacity must not make the same issued proof redeemable again.
 	replayed := verifyCapLoginChallenge(t, h, proof.challenge, capLoginTestToken, "reader", proof.cookie, "192.0.2.62:42100", "cap-concurrency-agent")
@@ -89,7 +91,8 @@ func TestCapLoginVerificationBoundsCallsPerSocketPeer(t *testing.T) {
 	}
 	challenge, cookie := issueCapLoginChallenge(t, h, "192.0.2.62:42100", "cap-concurrency-agent")
 	next := verifyCapLoginChallenge(t, h, challenge.ChallengeID, capLoginTestToken, "reader", cookie, "192.0.2.62:42100", "cap-concurrency-agent")
-	if next.Code != http.StatusOK || calls.Load() != peerCapacity+1 {
+	requireCapLoginReceipt(t, next)
+	if calls.Load() != peerCapacity+1 {
 		t.Fatalf("finished verification retained peer capacity: status=%d calls=%d", next.Code, calls.Load())
 	}
 }
@@ -131,35 +134,18 @@ func TestCapLoginCAPTCHAReceiptIsClientAndUsernameBoundAndSingleUse(t *testing.T
 	}
 
 	verify := verifyCapLoginChallenge(t, h, challenge.ChallengeID, capLoginTestToken, "reader", cookie, "192.0.2.40:42100", "cap-login-test-agent")
-	if verify.Code != http.StatusOK {
-		t.Fatalf("verify Cap token: status=%d body=%s", verify.Code, verify.Body.String())
-	}
-	var verified struct {
-		Data struct {
-			Valid   bool   `json:"valid"`
-			Receipt string `json:"receipt"`
-		} `json:"data"`
-	}
-	if err := json.Unmarshal(verify.Body.Bytes(), &verified); err != nil {
-		t.Fatalf("decode receipt response: %v", err)
-	}
-	if !verified.Data.Valid || verified.Data.Receipt == "" {
-		t.Fatalf("verify response lacks receipt: %s", verify.Body.String())
-	}
-	if strings.Contains(verify.Body.String(), capLoginTestToken) {
-		t.Fatalf("verify response echoed Cap token: %s", verify.Body.String())
-	}
+	receipt := requireCapLoginReceipt(t, verify)
 	if gotSecret != capLoginTestSecret || gotToken != capLoginTestToken || siteverifyRequests != 1 {
 		t.Fatalf("siteverify got secret=%q token=%q requests=%d", gotSecret, gotToken, siteverifyRequests)
 	}
 
 	// A receipt produced for one account cannot be used to log in as another,
 	// and the failed username attempt must not consume the valid receipt.
-	wrongUser := postCapLogin(t, h, cookie, "admin", verified.Data.Receipt, "192.0.2.40:42100", "cap-login-test-agent")
+	wrongUser := postCapLogin(t, h, cookie, "admin", receipt, "192.0.2.40:42100", "cap-login-test-agent")
 	if wrongUser.Code != http.StatusUnauthorized {
 		t.Fatalf("wrong-username login status=%d body=%s, want unauthorized", wrongUser.Code, wrongUser.Body.String())
 	}
-	login := postCapLogin(t, h, cookie, "reader", verified.Data.Receipt, "192.0.2.40:42100", "cap-login-test-agent")
+	login := postCapLogin(t, h, cookie, "reader", receipt, "192.0.2.40:42100", "cap-login-test-agent")
 	if login.Code != http.StatusOK {
 		t.Fatalf("receipt login status=%d body=%s", login.Code, login.Body.String())
 	}
@@ -167,7 +153,7 @@ func TestCapLoginCAPTCHAReceiptIsClientAndUsernameBoundAndSingleUse(t *testing.T
 		t.Fatalf("login response leaked Cap token: %s", login.Body.String())
 	}
 
-	replay := postCapLogin(t, h, cookie, "reader", verified.Data.Receipt, "192.0.2.40:42100", "cap-login-test-agent")
+	replay := postCapLogin(t, h, cookie, "reader", receipt, "192.0.2.40:42100", "cap-login-test-agent")
 	if replay.Code != http.StatusUnauthorized {
 		t.Fatalf("receipt replay status=%d body=%s, want unauthorized", replay.Code, replay.Body.String())
 	}
@@ -299,7 +285,30 @@ func issueCapLoginChallenge(t *testing.T, h *Handler, remoteAddr, userAgent stri
 	return result.Data.Cap, cookies[0]
 }
 
-func verifyCapLoginChallenge(t *testing.T, h *Handler, challengeID, token, username string, cookie *http.Cookie, remoteAddr, userAgent string) *httptest.ResponseRecorder {
+func requireCapLoginReceipt(t *testing.T, verify *httptest.ResponseRecorder) string {
+	t.Helper()
+	if verify.Code != http.StatusOK {
+		t.Fatalf("verify Cap token: status=%d body=%s", verify.Code, verify.Body.String())
+	}
+	var verified struct {
+		Data struct {
+			Valid   bool   `json:"valid"`
+			Receipt string `json:"receipt"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(verify.Body.Bytes(), &verified); err != nil {
+		t.Fatalf("decode receipt response: %v", err)
+	}
+	if !verified.Data.Valid || verified.Data.Receipt == "" {
+		t.Fatalf("verify response lacks receipt: %s", verify.Body.String())
+	}
+	if strings.Contains(verify.Body.String(), capLoginTestToken) {
+		t.Fatalf("verify response echoed Cap token: %s", verify.Body.String())
+	}
+	return verified.Data.Receipt
+}
+
+func newCapLoginVerificationRequest(t *testing.T, challengeID, token, username string, cookie *http.Cookie, remoteAddr, userAgent string) *http.Request {
 	t.Helper()
 	body, err := json.Marshal(dto.CAPTCHAPayload{Provider: "cap", Mode: "cap", ChallengeID: challengeID, Token: token, Username: username})
 	if err != nil {
@@ -309,6 +318,12 @@ func verifyCapLoginChallenge(t *testing.T, h *Handler, challengeID, token, usern
 	req.RemoteAddr = remoteAddr
 	req.Header.Set("User-Agent", userAgent)
 	req.AddCookie(cookie)
+	return req
+}
+
+func verifyCapLoginChallenge(t *testing.T, h *Handler, challengeID, token, username string, cookie *http.Cookie, remoteAddr, userAgent string) *httptest.ResponseRecorder {
+	t.Helper()
+	req := newCapLoginVerificationRequest(t, challengeID, token, username, cookie, remoteAddr, userAgent)
 	rec := httptest.NewRecorder()
 	h.VerifyLoginCAPTCHA(rec, req)
 	return rec

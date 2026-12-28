@@ -326,7 +326,7 @@
 
 /* The existing verification dialog is portalled outside .signin. */
 .auth-captcha-modal {
-  box-shadow: 0 16px 48px var(--shadow-color), 0 0 0 100vmax rgb(10 23 44 / 18%);
+  box-shadow: 0 16px 48px var(--shadow-color), 0 0 0 100vmax rgb(10 23 44 / 30%);
 }
 
 .auth-captcha-modal .auth-captcha-widget {
@@ -339,6 +339,23 @@
 .auth-captcha-modal .auth-captcha-widget::before,
 .auth-captcha-modal .auth-slider-track::after {
   animation-iteration-count: 1;
+}
+
+/* Keep keyboard help in the accessibility tree on touch-only screens. */
+@media (pointer: coarse) and (hover: none) {
+  .auth-slider-key-hint {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+  }
+
+  .auth-captcha-modal .auth-captcha-widget-foot button {
+    width: 40px;
+    height: 40px;
+  }
 }
 
 /* Keep the image, track and controls together in a short landscape viewport. */

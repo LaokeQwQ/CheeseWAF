@@ -513,7 +513,7 @@ export function fetchLoginCaptcha(mode?: 'slider' | 'pow', signal?: AbortSignal)
 
 export function verifyLoginCaptcha(captcha: LoginCAPTCHAPayload, signal?: AbortSignal) {
   const config = captcha.provider === 'cap' ? { signal, timeout: CAP_VERIFY_TIMEOUT_MS } : { signal };
-  return unwrap<{ valid: boolean; receipt: string }>(apiClient.post('/auth/captcha/verify', captcha, config));
+  return unwrap<{ valid: boolean; receipt: string; expires_in_ms?: number }>(apiClient.post('/auth/captcha/verify', captcha, config));
 }
 
 function applyAuthenticatedSession(result: AuthResponse) {

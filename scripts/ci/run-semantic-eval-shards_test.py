@@ -83,11 +83,37 @@ if [[ -n "$barrier" ]]; then
     done
   fi
 fi
+if [[ "${1:-}" == -f ]]; then
+  case "$FIXTURE_MODE:${3:-}" in
+    partial:*/report-shard-0.json)
+      # Multi-file mv can publish the first shard, then return failure.
+      /usr/bin/mv -f -- "$3" "${!#}"
+      echo "fixture: partial publication" >&2
+      exit 41 ;;
+    aggregate:*/merged-report.json|rollback:*/merged-report.json)
+      # Even an error after the aggregate rename must restore its old bytes.
+      /usr/bin/mv "$@"
+      echo "fixture: aggregate publication" >&2
+      exit 42 ;;
+    marker:*/.semantic-shards.sha256)
+      echo "fixture: marker publication" >&2
+      exit 44 ;;
+    rollback:*/.restore-report-shard-0.json)
+      echo "fixture: rollback failure" >&2
+      exit 43 ;;
+  esac
+fi
 exec /usr/bin/mv "$@"
 """,
             encoding="utf-8", newline="\n",
         )
         mover.chmod(0o755)
+        # Git Bash prepends /usr/bin to an inherited PATH. Put the fixture
+        # first inside bash so mv cannot silently bypass the barriers.
+        self.command = [
+            bash_executable(), "-c", 'export PATH="$PWD/scripts/ci:$PATH"; exec "$BASH" "$1"',
+            "fixture", "scripts/ci/" + RUNNER,
+        ]
 
     def evaluate(self, shards, mode="ok", *, relative=False):
         env = dict(
@@ -100,8 +126,14 @@ exec /usr/bin/mv "$@"
             GIT_DIR=str(self.root / "no-git"),
         )
         return subprocess.run(
-            [bash_executable(), "scripts/ci/" + RUNNER], cwd=self.root, env=env,
+            self.command, cwd=self.root, env=env,
             capture_output=True, encoding="utf-8", errors="replace", timeout=30,
+        )
+
+    def read_publication(self):
+        return subprocess.run(
+            [sys.executable, str(CI_DIR / "merge-semantic-eval-shards.py"), "--published", str(self.output)],
+            capture_output=True, text=True, timeout=30,
         )
 
     def test_relative_directory_is_resolved_before_tests_change_directory(self):
@@ -117,6 +149,9 @@ exec /usr/bin/mv "$@"
             merged = json.loads((self.output / "merged-report.json").read_text(encoding="utf-8"))
             self.assertEqual(merged["shards"], count)
             self.assertEqual(merged["overall"]["benign_total"], count)
+            direct = self.read_publication()
+            self.assertEqual(direct.returncode, 0, direct.stderr)
+            self.assertEqual(json.loads(direct.stdout), merged)
             self.assertEqual(
                 {p.name for p in self.output.glob("report-shard-*.json")},
                 {f"report-shard-{i}.json" for i in range(count)},
@@ -175,14 +210,8 @@ exec /usr/bin/mv "$@"
             PATH=str(self.root / "scripts" / "ci") + os.pathsep + os.environ["PATH"],
             GIT_DIR=str(self.root / "no-git"),
         )
-        # Git Bash prepends /usr/bin to an inherited PATH. Put the fixture
-        # first inside bash so mv cannot silently bypass the barriers.
-        command = [
-            bash_executable(), "-c", 'export PATH="$PWD/scripts/ci:$PATH"; exec "$BASH" "$1"',
-            "fixture", "scripts/ci/" + RUNNER,
-        ]
         publisher = subprocess.Popen(
-            command, cwd=self.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            self.command, cwd=self.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         try:
             for phase, message in (
@@ -216,6 +245,47 @@ exec /usr/bin/mv "$@"
         self.assertFalse((self.output / ".eval-publish.reclaim").exists())
         self.assertTrue((self.output / "merged-report.json").is_file())
         self.assertFalse(lock.exists())
+
+    def test_publication_failure_restores_entire_generation(self):
+        initial = self.evaluate(3)
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        previous = {p.name: p.read_bytes() for p in self.output.glob("*.json")}
+        # Shrink with one replaced and one retired shard, then grow with a
+        # new shard and an already-replaced aggregate.
+        manifest = self.output / ".semantic-shards.sha256"
+        previous_manifest = manifest.read_bytes()
+        for count, mode in ((2, "partial"), (4, "aggregate"), (2, "marker")):
+            with self.subTest(mode=mode):
+                run = self.evaluate(count, mode)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn(f"fixture: {mode} publication", run.stderr)
+                self.assertEqual(manifest.read_bytes(), previous_manifest)
+                self.assertFalse(list(self.output.glob(".eval-*")))
+                self.assertEqual({p.name: p.read_bytes() for p in self.output.glob("*.json")}, previous)
+
+    def test_failed_first_publication_leaves_no_reports(self):
+        run = self.evaluate(2, "aggregate")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("fixture: aggregate publication", run.stderr)
+        self.assertFalse(list(self.output.glob("*.json")))
+        self.assertFalse((self.output / ".semantic-shards.sha256").exists())
+        self.assertFalse(list(self.output.glob(".eval-*")))
+
+    def test_rollback_failure_keeps_complete_backup(self):
+        initial = self.evaluate(3)
+        self.assertEqual(initial.returncode, 0, initial.stderr)
+        previous = {p.name: p.read_bytes() for p in self.output.glob("*.json")}
+        run = self.evaluate(2, "rollback")
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("fixture: rollback failure", run.stderr)
+        self.assertIn("rollback failed", run.stderr)
+        direct = self.read_publication()
+        self.assertNotEqual(direct.returncode, 0)
+        self.assertEqual(direct.stdout, "")
+        self.assertFalse((self.output / ".eval-publish").exists())
+        backup, = self.output.glob(".eval-shards.*/previous")
+        self.assertIn(backup.parent.name, run.stderr)
+        self.assertEqual({p.name: p.read_bytes() for p in backup.glob("*.json")}, previous)
 
     def test_unsuccessful_run_preserves_previous_reports(self):
         initial = self.evaluate(3)

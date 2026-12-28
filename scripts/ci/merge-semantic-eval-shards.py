@@ -5,8 +5,10 @@ Each shard writes EVAL_REPORT_PATH=<dir>/report-shard-N.json. This script sums
 source/category/paranoia counts and recomputes overall metrics so the shard run
 produces one actionable report.
 """
+import hashlib
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -168,11 +170,45 @@ def f1_percent(attack_hit, benign_fp, attack_total):
     return round(2 * precision * recall / (precision + recall) * 100.0, 6)
 
 
+def publication_snapshot(files, required):
+    """For managed reports, pin exactly one committed set before and after reading."""
+    directories = {path.parent.resolve() for path in files}
+    for directory in directories:
+        if any((directory / name).exists() for name in (".eval-publish", ".eval-publish.reclaim")):
+            raise ValueError(f"publication in progress or interrupted in {directory}")
+        try:
+            checksums = (directory / ".semantic-shards.sha256").read_text(encoding="ascii").splitlines()
+        except FileNotFoundError:
+            continue
+        expected = {f"report-shard-{i}.json" for i in range(len(files))}
+        if len(directories) != 1 or {path.name for path in files} != expected or len(checksums) != len(files):
+            raise ValueError("expected one complete published shard set")
+        return sorted(checksums), None
+    if required:
+        raise ValueError("missing publication manifest")
+    # Standalone historical files have no manifest. Detect replacements,
+    # including a failed initial publication that restored unmarked files.
+    return None, [(st.st_ino, st.st_size, st.st_mtime_ns) for st in map(Path.stat, files)]
+
+
 def main() -> int:
-    files = sorted(Path(p) for p in sys.argv[1:])
-    if not files:
-        print("usage: merge-semantic-eval-shards.py report-shard-*.json", file=sys.stderr)
+    published = sys.argv[1:2] == ["--published"]
+    if len(sys.argv) < 2 or (published and len(sys.argv) != 3):
+        print("usage: merge-semantic-eval-shards.py --published DIR | FILE ...", file=sys.stderr)
         return 2
+    try:
+        if published:
+            candidates = Path(sys.argv[2]).glob("report-shard-*.json")
+            files = sorted(p for p in candidates if re.fullmatch(r"report-shard-[0-9]+\.json", p.name))
+        else:
+            files = sorted(map(Path, sys.argv[1:]))
+        if not files:
+            raise ValueError("no shard reports found")
+        manifest, identities = publication_snapshot(files, published)
+    except (OSError, ValueError) as exc:
+        print(f"cannot merge reports: {exc}", file=sys.stderr)
+        return 1
+    checksums = []
     merged = {
         "timestamp": None,
         "shards": len(files),
@@ -191,7 +227,10 @@ def main() -> int:
     failed_case_keys = set()
     for path in files:
         try:
-            data = json.loads(path.read_text())
+            raw = path.read_bytes()
+            if manifest is not None:
+                checksums.append(f"{hashlib.sha256(raw).hexdigest()} *{path.name}")
+            data = json.loads(raw)
         except Exception as exc:  # noqa: BLE001
             print(f"failed to read {path}: {exc}", file=sys.stderr)
             return 1
@@ -302,6 +341,14 @@ def main() -> int:
         pm["tpr"] = round(hit * 100 / a, 6) if a else 0.0
         add_confidence(pm, fp, b, hit, a)
 
+    try:
+        if (manifest, identities) != publication_snapshot(files, published):
+            raise ValueError("publication changed during merge")
+        if manifest is not None and sorted(checksums) != manifest:
+            raise ValueError("shard contents do not match the committed publication")
+    except (OSError, ValueError) as exc:
+        print(f"cannot merge reports: {exc}", file=sys.stderr)
+        return 1
     print(json.dumps(merged, indent=2, ensure_ascii=False))
     return 0
 

@@ -138,18 +138,59 @@ func TestReviewDecisionClaimRecoveryFencesStaleWorker(t *testing.T) {
 			if _, err := db.ExecContext(ctx, "UPDATE review_items SET decision_claim_expires_at=? WHERE id=?", "2000-01-01T00:00:00Z", item.ID); err != nil {
 				t.Fatal(err)
 			}
-			recovered, err := recovery.RecoverExpiredReviewClaims(ctx, time.Now().UTC(), 10)
+			recovered, err := recovery.ListExpiredReviewClaims(ctx, time.Now().UTC(), "", 10)
 			if err != nil || len(recovered) != 1 || recovered[0].ID != item.ID {
 				t.Fatalf("recover: %+v %v", recovered, err)
 			}
-			newClaim, err := claims.ClaimReviewItemForAutomation(ctx, item.ID, "block_payload")
+			// Discovery and queue admission have no durable side effects. Even if
+			// the process exits here, the item must still be recoverable.
+			if err := reviews.ReleaseReviewItem(ctx, item.ID, old.Token); err == nil {
+				t.Fatal("abandoned worker released its expired automatic claim")
+			}
+			if got, err := recovery.ListExpiredReviewClaims(ctx, time.Now().UTC(), "", 10); err != nil || len(got) != 1 || got[0].ID != item.ID || got[0].SiteID != item.SiteID {
+				t.Fatalf("interrupted discovery lost claim: %+v %v", got, err)
+			}
+			if got, err := recovery.ListExpiredReviewClaims(ctx, time.Now().UTC(), item.ID, 10); err != nil || len(got) != 0 {
+				t.Fatalf("exclusive cursor repeated item: %+v %v", got, err)
+			}
+			if got, err := claims.ClaimReviewItemForAutomation(ctx, item.ID, "block_payload"); err != nil || got != nil {
+				t.Fatalf("ordinary worker took over recovery: %+v %v", got, err)
+			}
+			if manual, err := reviews.ClaimReviewItem(ctx, item.ID, "allow"); err != nil || manual != nil {
+				t.Fatalf("manual decision discarded unreconciled automatic claim: %+v %v", manual, err)
+			}
+			newClaim, err := recovery.ReclaimExpiredReviewItem(ctx, item.ID)
 			if err != nil || newClaim == nil || newClaim.Token == old.Token {
 				t.Fatalf("reclaim: old=%+v new=%+v err=%v", old, newClaim, err)
 			}
 			if completed, err := reviews.CompleteReviewItem(ctx, item.ID, old.Token, storage.ReviewDecision{Decision: "block_payload", AppliedRuleID: "stale"}); err != nil || completed != nil {
 				t.Fatalf("stale worker completed after fencing: item=%+v err=%v", completed, err)
 			}
-			if err := reviews.ReleaseReviewItem(ctx, item.ID, newClaim.Token); err != nil {
+			if conflict, err := recovery.ReclaimExpiredReviewItem(ctx, item.ID); err != nil || conflict != nil {
+				t.Fatalf("live recovery lease was stolen: %+v %v", conflict, err)
+			}
+			if got, err := recovery.ListExpiredReviewClaims(ctx, time.Now().UTC(), "", 10); err != nil || len(got) != 0 {
+				t.Fatalf("live claim appeared expired: %+v %v", got, err)
+			}
+			// Recover again after a second process also stops before completion.
+			if _, err := db.ExecContext(ctx, "UPDATE review_items SET decision_claim_expires_at=? WHERE id=?", "2000-01-01T00:00:00Z", item.ID); err != nil {
+				t.Fatal(err)
+			}
+			next, err := recovery.ReclaimExpiredReviewItem(ctx, item.ID)
+			if err != nil || next == nil || next.Token == newClaim.Token || next.Item == nil || next.Item.URI != item.URI {
+				t.Fatalf("lost recovery token or current item: %+v %v", next, err)
+			}
+			if err := reviews.ReleaseReviewItem(ctx, item.ID, next.Token); err != nil {
+				t.Fatal(err)
+			}
+			if stale, err := recovery.ReclaimExpiredReviewItem(ctx, item.ID); err != nil || stale != nil {
+				t.Fatalf("stale queued copy reclaimed released item: %+v %v", stale, err)
+			}
+			manual, err := reviews.ClaimReviewItem(ctx, item.ID, "allow")
+			if err != nil || manual == nil || manual.Item.Status != "pending" {
+				t.Fatalf("manual decision still unavailable after cleanup: %+v %v", manual, err)
+			}
+			if err := reviews.ReleaseReviewItem(ctx, item.ID, manual.Token); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -195,9 +236,15 @@ func TestReviewDecisionClaimRecoveryIgnoresExpiredManualClaims(t *testing.T) {
 			if _, err := db.ExecContext(ctx, "UPDATE review_items SET decision_claim_expires_at=? WHERE id=?", "2000-01-01T00:00:00Z", item.ID); err != nil {
 				t.Fatal(err)
 			}
-			recovered, err := recovery.RecoverExpiredReviewClaims(ctx, time.Now().UTC(), 10)
+			recovered, err := recovery.ListExpiredReviewClaims(ctx, time.Now().UTC(), "", 10)
 			if err != nil || len(recovered) != 0 {
 				t.Fatalf("manual claim must not enter automatic recovery: %+v %v", recovered, err)
+			}
+			if got, err := recovery.ReclaimExpiredReviewItem(ctx, item.ID); err != nil || got != nil {
+				t.Fatalf("expired manual reservation reclaimed by recovery: %+v %v", got, err)
+			}
+			if got, err := reviews.(storage.ReviewAutomaticClaimStore).ClaimReviewItemForAutomation(ctx, item.ID, "block_payload"); err != nil || got != nil {
+				t.Fatalf("expired manual reservation reclaimed by auto-agree: %+v %v", got, err)
 			}
 			var token string
 			var automatic bool
@@ -214,6 +261,22 @@ func TestReviewDecisionClaimRecoveryIgnoresExpiredManualClaims(t *testing.T) {
 			}
 			if err := reviews.ReleaseReviewItem(ctx, item.ID, retry.Token); err != nil {
 				t.Fatal(err)
+			}
+
+			// Old workers could leave an automatic reservation on a blocked
+			// item. It cannot enter pending recovery or prevent follow-up.
+			if _, err := db.ExecContext(ctx, "UPDATE review_items SET status='blocked',decision='block_payload',decision_claim='legacy',decision_claim_auto=TRUE,decision_claim_expires_at=? WHERE id=?", "2000-01-01T00:00:00Z", item.ID); err != nil {
+				t.Fatal(err)
+			}
+			followUp, err := reviews.ClaimReviewItem(ctx, item.ID, "block_uri")
+			if err != nil || followUp == nil || followUp.Item.Status != "blocked" {
+				t.Fatalf("blocked follow-up unavailable: %+v %v", followUp, err)
+			}
+			if err := reviews.ReleaseReviewItem(ctx, item.ID, followUp.Token); err != nil {
+				t.Fatal(err)
+			}
+			if automatic, err := reviews.(storage.ReviewAutomaticClaimStore).ClaimReviewItemForAutomation(ctx, item.ID, "block_uri"); err != nil || automatic != nil {
+				t.Fatalf("automatic worker claimed blocked item: %+v %v", automatic, err)
 			}
 		})
 	}

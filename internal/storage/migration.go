@@ -13,7 +13,7 @@ import (
 // version and must not be opened by this binary.
 var ErrSQLiteSchemaTooNew = errors.New("newer SQLite schema version")
 
-const sqliteSchemaVersion = 9
+const sqliteSchemaVersion = 10
 
 // CurrentSQLiteSchemaVersion is the latest management SQLite schema supported
 // by this build. Higher-level migration snapshots use this value to stay in
@@ -71,6 +71,11 @@ var sqliteMigrations = []sqliteMigration{
 		version: 9,
 		name:    "automatic review claim marker",
 		apply:   migrateSQLiteAutomaticReviewClaimMarker,
+	},
+	{
+		version: 10,
+		name:    "pending automatic review claim index",
+		apply:   migrateSQLitePendingAutoClaims,
 	},
 }
 
@@ -191,6 +196,14 @@ func migrateSQLiteAutomaticReviewClaimMarker(ctx context.Context, tx *sql.Tx) er
 	return ensureColumns(ctx, tx, "review_items", []sqliteColumnMigration{
 		{column: "decision_claim_auto", statement: `ALTER TABLE review_items ADD COLUMN decision_claim_auto INTEGER NOT NULL DEFAULT 0`},
 	})
+}
+
+// The periodic recovery cursor walks only unfinished automatic jobs in ID order,
+// not the full review history. Keep renewals out of the index key.
+func migrateSQLitePendingAutoClaims(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_review_pending_auto_claims ON review_items(id)
+        WHERE status='pending' AND decision_claim<>'' AND decision_claim_auto=1`)
+	return err
 }
 
 func migrateSQLiteLegacyRules(ctx context.Context, tx *sql.Tx) error {

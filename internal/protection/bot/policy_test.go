@@ -379,26 +379,30 @@ func TestCAPTCHAAnswerFailuresLockChallengeToken(t *testing.T) {
 		CookieName:         "cw_clearance",
 		Secret:             "test-secret",
 	})
+	const ip, site = "203.0.113.10", "example.test"
 	base := httptest.NewRequest(http.MethodGet, "https://example.test/login", nil)
 	base.Header.Set("User-Agent", "curl/8.0")
-	challenge, err := policy.newImageChallenge(base, "203.0.113.10")
-	if err != nil {
-		t.Fatalf("issue challenge: %v", err)
-	}
-	token := challenge.Token
-	for i := 0; i < 2; i++ {
-		req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader("cw_image_token="+url.QueryEscape(token)+"&cw_image_answer=bad"))
-		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req.Header.Set("User-Agent", "curl/8.0")
-		if policy.validImageQueryAnswer(req, "203.0.113.10") {
-			t.Fatal("fake image answer should not verify")
+	for attempt := 1; attempt <= policy.captchaMaxAttempts; attempt++ {
+		challenge, err := policy.newImageChallenge(base, ip)
+		if err != nil {
+			t.Fatalf("issue challenge: %v", err)
 		}
-	}
-	req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader("cw_image_token="+url.QueryEscape(token)+"&cw_image_answer=bad"))
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.Header.Set("User-Agent", "curl/8.0")
-	if !policy.captchaLocked(req, "203.0.113.10", "image", token) {
-		t.Fatal("expected challenge token to be locked after max failures")
+		// Re-submitting the same form must never charge a second attempt.
+		for range 2 {
+			req := httptest.NewRequest(http.MethodPost, base.URL.String(), strings.NewReader("cw_image_token="+url.QueryEscape(challenge.Token)+"&cw_image_answer=bad"))
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+			req.Header.Set("User-Agent", base.UserAgent())
+			if policy.validImageQueryAnswer(req, ip) {
+				t.Fatal("incorrect image answer should not verify")
+			}
+			if !policy.captchaLocked(base, ip, "image", challenge.Token) || policy.allowCAPTCHAAudio(base, ip, challenge.Token) {
+				t.Fatal("a submitted challenge should no longer be pending")
+			}
+			got := policy.failureTracker.Check(policy.failureKey(ip, site))
+			if got.Failures != attempt || got.Blocked != (attempt == policy.captchaMaxAttempts) {
+				t.Fatalf("after %d distinct questions: %+v", attempt, got)
+			}
+		}
 	}
 }
 
@@ -473,7 +477,13 @@ func TestSliderCAPTCHAChallengeWritesPuzzleForm(t *testing.T) {
 	if strings.Contains(body, "slider-submit") || strings.Contains(body, "鈫") {
 		t.Fatalf("legacy slider markup leaked into response: %s", body)
 	}
-	for _, marker := range []string{`role="slider"`, `aria-valuemin="0"`, `thumb.addEventListener("keydown"`, `event.key === "ArrowLeft"`, `event.key === "Enter"`, `type:"down"`, `type:"move"`, `type:"up"`, `const minDragMS = `, `Math.max(minDragMS, 500)`, `prefers-reduced-motion:reduce`} {
+	if strings.Contains(body, "keyboardDragMS") || strings.Contains(body, "middleX") || strings.Contains(body, "ZgotmplZ") {
+		t.Fatal("slider uses fabricated keyboard samples or unsafe template placeholders")
+	}
+	for _, marker := range []string{`role="slider"`, `aria-valuemin="0"`, `thumb.addEventListener("keydown"`, `event.key === "ArrowLeft"`, `event.key === "Enter"`, `type:"down"`, `type:"move"`, `type:"up"`, `const minDragMS = `, `duration < minDragMS`, `prefers-reduced-motion:reduce`,
+		`Drag the piece to the gap with the same shape.`, `Drag to the matching gap`, `Match the shape`, `Move the piece to the gap with the same shape.`, `setNotice("success", "Verification submitted", "Checking verification")`,
+		`track.addEventListener("pointercancel", cancel)`, `track.addEventListener("lostpointercapture", cancel)`,
+		`drag.points.length >= 63`, `drag.stride *= 2`, `sample(x, 0)`, `submit(current, 0)`, `const duration = elapsed()`} {
 		if !strings.Contains(body, marker) {
 			t.Fatalf("expected accessible slider marker %q, body=%s", marker, body)
 		}
@@ -530,7 +540,7 @@ func TestChallengeLocalizesFromAcceptLanguage(t *testing.T) {
 
 	policy.ServeChallenge(rr, req, "203.0.113.10")
 	body := rr.Body.String()
-	for _, marker := range []string{`<html lang="zh-CN">`, `<title>浏览器验证</title>`, `滑块拼图验证码图片`, `aria-label="刷新验证"`} {
+	for _, marker := range []string{`<html lang="zh-CN">`, `<title>浏览器验证</title>`, `滑块拼图验证码图片`, `aria-label="刷新验证"`, `拖动滑块，将拼图移到形状相同的缺口，松开即可验证。`, `将拼图移到形状相同的缺口`, `拖到同形缺口`, `请将拼图移到形状相同的缺口。`, `setNotice("success", "已提交验证", "正在验证")`} {
 		if !strings.Contains(body, marker) {
 			t.Fatalf("expected localized challenge marker %q, body=%s", marker, body)
 		}
