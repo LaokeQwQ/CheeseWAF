@@ -188,6 +188,39 @@ describe('ProtectionPage query and ACL interactions', () => {
 });
 
 describe('ProtectionPage bot form integrity', () => {
+  it('previews high-risk checks and applies a recommended order only to the draft', async () => {
+    apiMocks.updateBotProtection.mockImplementation(async (payload) => payload);
+    renderProtection();
+    await screen.findAllByText('ACL fixture');
+    const bot = within(document.querySelector('.protection-bot-panel') as HTMLElement);
+    fireEvent.mouseDown(bot.getByRole('tab', { name: 'protection.captchaPolicy' }), { button: 0 });
+    expect(await bot.findByText('protection.highRiskInactive')).toBeTruthy();
+    fireEvent.click(bot.getByRole('button', { name: 'protection.useRecommendedOrder' }));
+    expect(bot.getByText(/protection.orderedLetters → protection.captchaTypes.shape_slider \/ protection.captchaTypes.rotate/)).toBeTruthy();
+    expect(apiMocks.updateBotProtection).not.toHaveBeenCalled();
+    fireEvent.click(bot.getByRole('button', { name: 'common.save' }));
+    await waitFor(() => expect(apiMocks.updateBotProtection).toHaveBeenCalledTimes(1));
+    expect(apiMocks.updateBotProtection.mock.calls[0][0]).toEqual(expect.objectContaining({
+      captcha_escalation_types: ['shape_slider', 'rotate', 'text_click'],
+      captcha_type: 'pow',
+      captcha: false,
+      enabled: false,
+    }));
+  });
+
+  it('does not promise two steps for tasks from the same interaction family', async () => {
+    const fixture = structuredClone(protectionFixture);
+    fixture.bot = { ...fixture.bot, enabled: true, captcha: true, captcha_escalation_types: ['pow', 'icon_click', 'text_click'] };
+    apiMocks.fetchProtection.mockResolvedValue(fixture);
+    renderProtection();
+    await screen.findAllByText('ACL fixture');
+    const bot = within(document.querySelector('.protection-bot-panel') as HTMLElement);
+    fireEvent.mouseDown(bot.getByRole('tab', { name: 'protection.captchaPolicy' }), { button: 0 });
+    expect(await bot.findByText('protection.highRiskNeedsVariety')).toBeTruthy();
+    expect(bot.queryByText('protection.highRiskInactive')).toBeNull();
+    expect(bot.getByText('protection.orderedLetters')).toBeTruthy();
+  });
+
   it('persists the selected Bot CAPTCHA provider without changing challenge types', async () => {
     if (!Element.prototype.scrollIntoView) Element.prototype.scrollIntoView = vi.fn();
     apiMocks.updateBotProtection.mockImplementation(async (payload) => payload);

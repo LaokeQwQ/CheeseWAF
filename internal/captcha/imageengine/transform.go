@@ -51,25 +51,27 @@ func bilinearRGBA(src image.Image, x, y float64) color.RGBA {
 		y1 = b.Max.Y - 1
 	}
 	tx, ty := x-float64(x0), y-float64(y0)
-	c00 := color.NRGBAModel.Convert(src.At(x0, y0)).(color.NRGBA)
-	c10 := color.NRGBAModel.Convert(src.At(x1, y0)).(color.NRGBA)
-	c01 := color.NRGBAModel.Convert(src.At(x0, y1)).(color.NRGBA)
-	c11 := color.NRGBAModel.Convert(src.At(x1, y1)).(color.NRGBA)
+	// Interpolate premultiplied channels directly. The board and glyphs
+	// are RGBA images: converting four colors through interfaces per pixel
+	// otherwise allocates tens of thousands of objects per challenge.
+	c00, c10 := sampleRGBA(src, x0, y0), sampleRGBA(src, x1, y0)
+	c01, c11 := sampleRGBA(src, x0, y1), sampleRGBA(src, x1, y1)
 	w00, w10 := (1-tx)*(1-ty), tx*(1-ty)
 	w01, w11 := (1-tx)*ty, tx*ty
-	alpha := w00*float64(c00.A) + w10*float64(c10.A) + w01*float64(c01.A) + w11*float64(c11.A)
-	if alpha <= 0 {
-		return color.RGBA{}
-	}
-	premultiply := func(v00, v10, v01, v11, a00, a10, a01, a11 uint8) uint8 {
-		value := w00*float64(v00)*float64(a00) + w10*float64(v10)*float64(a10) +
-			w01*float64(v01)*float64(a01) + w11*float64(v11)*float64(a11)
-		return uint8(math.Min(255, value/255+0.5))
+	mix := func(a, b, c, d uint8) uint8 {
+		return uint8(w00*float64(a) + w10*float64(b) + w01*float64(c) + w11*float64(d) + .5)
 	}
 	return color.RGBA{
-		R: premultiply(c00.R, c10.R, c01.R, c11.R, c00.A, c10.A, c01.A, c11.A),
-		G: premultiply(c00.G, c10.G, c01.G, c11.G, c00.A, c10.A, c01.A, c11.A),
-		B: premultiply(c00.B, c10.B, c01.B, c11.B, c00.A, c10.A, c01.A, c11.A),
-		A: uint8(math.Min(255, alpha+0.5)),
+		R: mix(c00.R, c10.R, c01.R, c11.R),
+		G: mix(c00.G, c10.G, c01.G, c11.G),
+		B: mix(c00.B, c10.B, c01.B, c11.B),
+		A: mix(c00.A, c10.A, c01.A, c11.A),
 	}
+}
+
+func sampleRGBA(src image.Image, x, y int) color.RGBA {
+	if rgba, ok := src.(*image.RGBA); ok {
+		return rgba.RGBAAt(x, y)
+	}
+	return color.RGBAModel.Convert(src.At(x, y)).(color.RGBA)
 }

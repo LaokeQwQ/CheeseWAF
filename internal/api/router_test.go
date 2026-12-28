@@ -1045,6 +1045,10 @@ func TestRouterLoginCAPTCHARejectsTrailingJSONDocument(t *testing.T) {
 	}
 }
 
+type loginSliderTestClock struct{ now time.Time }
+
+func (c *loginSliderTestClock) Now() time.Time { return c.now }
+
 func TestRouterLoginCAPTCHAVerifySliderIssuesOneTimeReceipt(t *testing.T) {
 	tempDir := t.TempDir()
 	cfg := routerTestConfig(tempDir)
@@ -1065,10 +1069,12 @@ func TestRouterLoginCAPTCHAVerifySliderIssuesOneTimeReceipt(t *testing.T) {
 		t.Fatalf("migrate sqlite: %v", err)
 	}
 	createAuthzUser(t, store, "admin-id", "admin", "admin-password", "admin")
-	router := NewRouter(Options{Config: &cfg, ConfigPath: configPath, Store: store, Secret: secret})
+	clock := &loginSliderTestClock{now: time.Now().UTC()}
+	router := NewRouter(Options{Config: &cfg, ConfigPath: configPath, Store: store, Secret: secret, Clock: clock})
 
 	client := newLoginCAPTCHATestClient(router)
 	challenge := requestSliderLoginCAPTCHA(t, client, []byte(`{}`))
+	clock.now = clock.now.Add(time.Duration(challenge.MinDragMS+50) * time.Millisecond)
 	validX := findValidSliderX(t, cfg, secret, client, challenge)
 	validTrack := sliderTrackForTest(validX, challenge.MinDragMS+50)
 	invalid, _ := json.Marshal(map[string]any{
@@ -1086,6 +1092,7 @@ func TestRouterLoginCAPTCHAVerifySliderIssuesOneTimeReceipt(t *testing.T) {
 		t.Fatalf("expected bad slider x to fail, got %d: %s", recorder.Code, recorder.Body.String())
 	}
 	challenge = requestSliderLoginCAPTCHA(t, client, []byte(`{}`))
+	clock.now = clock.now.Add(time.Duration(challenge.MinDragMS+50) * time.Millisecond)
 	validX = findValidSliderX(t, cfg, secret, client, challenge)
 	validTrack = sliderTrackForTest(validX, challenge.MinDragMS+50)
 

@@ -3,9 +3,11 @@ package captcha
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/json"
 	"image"
 	"image/color"
 	"image/png"
+	mrand "math/rand"
 	"strconv"
 	"strings"
 	"testing"
@@ -96,12 +98,14 @@ func TestSliderShapePoolRendersEverySupportedOutline(t *testing.T) {
 		t.Fatalf("expected seven shared slider shapes, got %d", len(sliderShapePool))
 	}
 	seen := make(map[imageengine.ShapeKind]struct{}, len(sliderShapePool))
-	for _, shape := range sliderShapePool {
+	for i, shape := range sliderShapePool {
 		if _, duplicate := seen[shape]; duplicate {
 			t.Fatalf("duplicate slider shape %q", shape)
 		}
 		seen[shape] = struct{}{}
-		imageURL, pieceURL, err := renderSliderShapeAssets(base, pieceSize, 180, 92, shape)
+		frame := image.NewRGBA(base.Bounds())
+		copy(frame.Pix, base.Pix)
+		imageURL, pieceURL, err := renderSliderShapeAssets(frame, pieceSize/sliderCaptchaImageScale, 90, 46, i, mrand.New(mrand.NewSource(int64(i))))
 		if err != nil {
 			t.Fatalf("render shape %q: %v", shape, err)
 		}
@@ -115,6 +119,54 @@ func TestSliderShapePoolRendersEverySupportedOutline(t *testing.T) {
 		}
 		assertTransparentSafeMargin(t, shape, piece)
 		assertVisiblePieceStroke(t, shape, piece)
+	}
+}
+
+func TestSliderAlternateSlot(t *testing.T) {
+	rng := mrand.New(mrand.NewSource(42))
+	for _, tc := range []struct {
+		width, piece int
+		want         bool
+	}{
+		{320, 42, true}, {240, 32, true}, {640, 96, true},
+		{240, 78, false},                   // crowded
+		{320, 28, false}, {640, 42, false}, // small after display scaling
+	} {
+		first, last := tc.piece+sliderEdgeMargin, tc.width-tc.piece-sliderEdgeMargin
+		for shape := range sliderShapePool {
+			for pos := first; pos <= last; pos++ {
+				x, index, ok := sliderAlternateSlot(tc.width, tc.piece, pos, shape, rng)
+				if ok != tc.want {
+					t.Fatalf("width=%d piece=%d: alternate=%t", tc.width, tc.piece, ok)
+				}
+				if !ok {
+					continue
+				}
+				if x < first || x > last || abs(x-pos) < tc.piece+12 {
+					t.Fatalf("width=%d piece=%d: overlapping or clipped slot", tc.width, tc.piece)
+				}
+				if sliderShapePool[index] == sliderShapePool[shape] {
+					t.Fatal("ambiguous duplicate cutout")
+				}
+			}
+		}
+	}
+}
+
+func TestSliderConfiguredImageBounds(t *testing.T) {
+	for _, size := range []struct{ width, height, piece int }{{240, 100, 79}, {240, 100, 78}, {240, 100, 64}, {640, 360, 96}} {
+		c, err := NewSliderChallenge(SliderOptions{Secret: "render-test", Width: size.width, Height: size.height, PieceSize: size.piece})
+		if err != nil {
+			t.Fatalf("%+v: %v", size, err)
+		}
+		margin := minInt(sliderEdgeMargin, (size.height-size.piece)/2)
+		if c.TargetY < margin || c.TargetY+size.piece > size.height-margin || c.TrackWidth != size.width-size.piece {
+			t.Fatalf("%+v: clipped piece or incorrect travel", size)
+		}
+		scale := sliderCaptchaImageScale
+		if decodePNGDataURI(t, c.Image).Bounds().Size() != image.Pt(scale*size.width, scale*size.height) || decodePNGDataURI(t, c.Piece).Bounds().Size() != image.Pt(scale*size.piece, scale*size.piece) {
+			t.Fatalf("%+v: unexpected raster size", size)
+		}
 	}
 }
 
@@ -196,9 +248,30 @@ func alphaAt(img image.Image, x, y int) uint32 {
 	return alpha
 }
 
-func min(a, b int) int {
-	if a < b {
-		return a
+func TestSliderTrackKeyboardAndBounds(t *testing.T) {
+	points := []sliderTrackPoint{{Type: "down", X: 30}, {Type: "move", X: 40, T: 300}, {Type: "up", X: 50, T: 500}}
+	allowed := func(points []sliderTrackPoint) bool {
+		raw, err := json.Marshal(points)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return verifySliderTrack(string(raw), 50, 500, 100)
 	}
-	return b
+	if !allowed(points) {
+		t.Fatal("keyboard adjustment requires neither pointer Y nor an origin at zero")
+	}
+	for _, mutate := range []func([]sliderTrackPoint){
+		func(p []sliderTrackPoint) { p[1].X = 101 },
+		func(p []sliderTrackPoint) { p[0].X = -1 },
+		func(p []sliderTrackPoint) { p[1].Type = "up" },
+		func(p []sliderTrackPoint) { p[1].T = 600 },
+		func(p []sliderTrackPoint) { p[1].T = 0; p[2].T = 0 },
+		func(p []sliderTrackPoint) { p[2].X = 61 },
+	} {
+		sample := append([]sliderTrackPoint(nil), points...)
+		mutate(sample)
+		if allowed(sample) {
+			t.Errorf("inconsistent track accepted: %+v", sample)
+		}
+	}
 }

@@ -27,6 +27,13 @@ type ShapeMask struct {
 }
 
 func NewShapeMask(kind ShapeKind, size, padding int, limits Limits) (*ShapeMask, error) {
+	return NewTiltedShapeMask(kind, size, padding, 0, limits)
+}
+
+// NewTiltedShapeMask rotates the silhouette inside its original padded square.
+// Rotate the subpixel samples, not the bitmap, to preserve edge quality without
+// a second image allocation. The same mask is used for both piece and slot.
+func NewTiltedShapeMask(kind ShapeKind, size, padding, degrees int, limits Limits) (*ShapeMask, error) {
 	limits = limits.normalized()
 	if err := limits.validateDimensions(size, size); err != nil {
 		return nil, err
@@ -39,6 +46,10 @@ func NewShapeMask(kind ShapeKind, size, padding int, limits Limits) (*ShapeMask,
 	}
 	mask := image.NewAlpha(image.Rect(0, 0, size, size))
 	inner := float64(size - 2*padding)
+	sin, cos := math.Sincos(float64(degrees) * math.Pi / 180)
+	// The bounding square of a rotated unit square has this side length.
+	fit := math.Abs(sin) + math.Abs(cos)
+	sin, cos = sin*fit, cos*fit
 	const samples = 4
 	for y := padding; y < size-padding; y++ {
 		for x := padding; x < size-padding; x++ {
@@ -47,6 +58,10 @@ func NewShapeMask(kind ShapeKind, size, padding int, limits Limits) (*ShapeMask,
 				for sx := 0; sx < samples; sx++ {
 					u := (float64(x-padding) + (float64(sx)+0.5)/samples) / inner
 					v := (float64(y-padding) + (float64(sy)+0.5)/samples) / inner
+					if degrees != 0 {
+						u, v = u-.5, v-.5
+						u, v = .5+u*cos+v*sin, .5-u*sin+v*cos
+					}
 					if containsShape(kind, u, v) {
 						covered++
 					}
@@ -130,6 +145,8 @@ func DrawSlot(dst *image.RGBA, at image.Point, mask *ShapeMask, fill, stroke col
 	if strokeWidth < 1 || strokeWidth > mask.Padding {
 		return errors.New("imageengine: invalid slot stroke width")
 	}
+	fillRGBA := color.RGBAModel.Convert(fill).(color.RGBA)
+	strokeRGBA := color.RGBAModel.Convert(stroke).(color.RGBA)
 	b := mask.Alpha.Bounds()
 	for y := b.Min.Y - strokeWidth; y < b.Max.Y+strokeWidth; y++ {
 		for x := b.Min.X - strokeWidth; x < b.Max.X+strokeWidth; x++ {
@@ -139,11 +156,15 @@ func DrawSlot(dst *image.RGBA, at image.Point, mask *ShapeMask, fill, stroke col
 			}
 			a := alphaAt(mask.Alpha, x, y)
 			if a > 0 {
-				blendPixel(dst, target.X, target.Y, withAlpha(fill, a))
+				if fillRGBA.A > 0 {
+					pixel := fillRGBA
+					pixel.A = uint8(uint16(pixel.A) * uint16(a) / 255)
+					blendPixel(dst, target.X, target.Y, pixel)
+				}
 				continue
 			}
 			if nearMask(mask.Alpha, x, y, strokeWidth) {
-				blendPixel(dst, target.X, target.Y, color.RGBAModel.Convert(stroke).(color.RGBA))
+				blendPixel(dst, target.X, target.Y, strokeRGBA)
 			}
 		}
 	}
@@ -165,9 +186,4 @@ func alphaAt(mask *image.Alpha, x, y int) uint8 {
 		return 0
 	}
 	return mask.AlphaAt(x, y).A
-}
-func withAlpha(value color.Color, alpha uint8) color.RGBA {
-	c := color.RGBAModel.Convert(value).(color.RGBA)
-	c.A = uint8(uint16(c.A) * uint16(alpha) / 255)
-	return c
 }

@@ -56,6 +56,7 @@ type behaviorPendingReservation struct {
 	id, rateID  uint64
 	owner, peer string
 	expires     time.Time
+	previous    *behaviorPendingEntry // claimed first stage, only for a handoff
 }
 
 // behaviorPendingStore owns the complete lifecycle of an issued behavior
@@ -138,6 +139,12 @@ func (s *behaviorPendingStore) Add(jti string, pending behaviorPending) error {
 }
 
 func (s *behaviorPendingStore) Reserve(owner, peer string, expires time.Time) (*behaviorPendingReservation, error) {
+	return s.reserve(owner, peer, expires, "")
+}
+
+// A handoff transfers its claimed slot to the reservation under the same
+// lock. It still pays the normal issuance rate and concurrency costs.
+func (s *behaviorPendingStore) reserve(owner, peer string, expires time.Time, previousID string) (*behaviorPendingReservation, error) {
 	if s == nil || owner == "" || peer == "" || expires.IsZero() {
 		return nil, errors.New("behavior challenge owner, peer, and expiration required")
 	}
@@ -152,10 +159,20 @@ func (s *behaviorPendingStore) Reserve(owner, peer string, expires time.Time) (*
 	if !now.Before(expires) {
 		return nil, errors.New("behavior challenge already expired")
 	}
-	if len(s.entries)+len(s.reservations) >= s.capacity ||
+	var previous *behaviorPendingEntry
+	if previousID != "" {
+		entry, ok := s.entries[previousID]
+		if !ok || !entry.claimed || entry.pending.next == "" || entry.pending.prior != "" ||
+			entry.pending.owner != owner || entry.pending.peer != peer || !entry.pending.expires.Equal(expires) {
+			return nil, errors.New("behavior challenge handoff requires a matching claim")
+		}
+		previous = &entry
+	} else if len(s.entries)+len(s.reservations) >= s.capacity ||
 		s.ownerPending[owner]+s.ownerReserved[owner] >= s.perOwnerCapacity ||
-		s.peerPending[peer]+s.peerReserved[peer] >= s.perPeerCapacity ||
-		len(s.reservations) >= s.concurrentCapacity ||
+		s.peerPending[peer]+s.peerReserved[peer] >= s.perPeerCapacity {
+		return nil, ErrChallengeCapacity
+	}
+	if len(s.reservations) >= s.concurrentCapacity ||
 		s.ownerReserved[owner] >= s.perOwnerConcurrent ||
 		s.peerReserved[peer] >= s.perPeerConcurrent {
 		return nil, ErrChallengeCapacity
@@ -169,6 +186,10 @@ func (s *behaviorPendingStore) Reserve(owner, peer string, expires time.Time) (*
 		s.nextReservation++
 	}
 	reservation := &behaviorPendingReservation{id: s.nextReservation, rateID: rateID, owner: owner, peer: peer, expires: generationReservationExpiry(now, expires)}
+	if previous != nil {
+		s.deleteLocked(previousID, *previous)
+		reservation.previous = previous
+	}
 	s.reservations[reservation.id] = reservation
 	s.ownerReserved[owner]++
 	s.peerReserved[peer]++
@@ -206,7 +227,7 @@ func (s *behaviorPendingStore) Commit(reservation *behaviorPendingReservation, j
 		s.rollbackReservationLocked(reservation)
 		return errors.New("behavior challenge reservation does not match pending challenge")
 	}
-	if _, exists := s.entries[jti]; exists {
+	if _, exists := s.entries[jti]; exists || (reservation.previous != nil && reservation.previous.expiry.jti == jti) {
 		s.rollbackReservationLocked(reservation)
 		return errors.New("duplicate behavior challenge")
 	}
@@ -215,12 +236,16 @@ func (s *behaviorPendingStore) Commit(reservation *behaviorPendingReservation, j
 		return errors.New("behavior challenge work was not started")
 	}
 	s.removeReservationLocked(reservation)
+	s.addLocked(jti, pending)
+	return nil
+}
+
+func (s *behaviorPendingStore) addLocked(jti string, pending behaviorPending) {
 	expiry := &behaviorPendingExpiry{jti: jti, expires: pending.expires}
 	s.entries[jti] = behaviorPendingEntry{pending: pending, expiry: expiry}
 	s.ownerPending[pending.owner]++
 	s.peerPending[pending.peer]++
 	heap.Push(&s.expirations, expiry)
-	return nil
 }
 
 func (s *behaviorPendingStore) Rollback(reservation *behaviorPendingReservation) bool {
@@ -287,6 +312,25 @@ func (s *behaviorPendingStore) Release(jti string) bool {
 	return true
 }
 
+// A generation lease may have expired and a different submission may
+// already own the claim. Never modify that claim on behalf of a late worker.
+func (s *behaviorPendingStore) readyForRetry(jti string, delay time.Duration) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.entries[jti]
+	if !ok || entry.claimed {
+		return false
+	}
+	if entry.pending.next != "" {
+		delay += minBehaviorGenerationTTL
+	}
+	if entry.pending.expires.Sub(s.now()) <= delay {
+		s.deleteLocked(jti, entry)
+		return false
+	}
+	return true
+}
+
 func (s *behaviorPendingStore) removeClaimed(jti string, allowUnclaimed bool) bool {
 	if s == nil || jti == "" {
 		return false
@@ -348,6 +392,14 @@ func (s *behaviorPendingStore) rollbackReservationLocked(reservation *behaviorPe
 	}
 	s.rates.rollback(reservation.rateID)
 	s.removeReservationLocked(reservation)
+	// Generation failed or its lease expired. Make the same first answer
+	// retryable without extending its lifetime or refunding started work.
+	if previous := reservation.previous; previous != nil && s.now().Before(previous.pending.expires) {
+		id := previous.expiry.jti
+		if _, exists := s.entries[id]; !exists {
+			s.addLocked(id, previous.pending)
+		}
+	}
 	return true
 }
 
