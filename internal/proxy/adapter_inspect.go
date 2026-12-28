@@ -147,7 +147,7 @@ func (s *Server) InspectAdapter(ctx context.Context, request adapterapi.Request)
 		return adapterapi.Decision{Action: adapterapi.ActionAllow}.Normalized(), nil
 	}
 
-	decision := evaluateWebAttackPolicyForSite(policy.WebAttack, result, reqCtx.Results, site, reqCtx)
+	result, decision := resolveWebAttackResult(policy.WebAttack, result, &site, reqCtx)
 	out := adapterapi.Decision{
 		Action:        adapterapi.ActionAllow,
 		Reason:        adapterDecisionText(result.Message, 4*1024),
