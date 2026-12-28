@@ -496,19 +496,20 @@ type SiteHealthCheckConfig struct {
 }
 
 type SiteProtectionConfig struct {
-	AttackGuard   string `json:"attack_guard,omitempty"`
-	SemanticSQL   bool   `json:"semantic_sql"`
-	SemanticXSS   bool   `json:"semantic_xss"`
-	SemanticRCE   bool   `json:"semantic_rce"`
-	SemanticLFI   bool   `json:"semantic_lfi"`
-	SemanticXXE   bool   `json:"semantic_xxe"`
-	SemanticSSRF  bool   `json:"semantic_ssrf"`
-	SemanticNoSQL bool   `json:"semantic_nosql"`
-	SemanticSSTI  bool   `json:"semantic_ssti"`
-	Bot           *bool  `json:"bot,omitempty"`
-	RateLimit     *bool  `json:"ratelimit,omitempty"`
-	ACL           *bool  `json:"acl,omitempty"`
-	APISecurity   *bool  `json:"apisec,omitempty"`
+	AttackGuard      string `json:"attack_guard,omitempty"`
+	SemanticSQL      bool   `json:"semantic_sql"`
+	SemanticXSS      bool   `json:"semantic_xss"`
+	SemanticRCE      bool   `json:"semantic_rce"`
+	SemanticLFI      bool   `json:"semantic_lfi"`
+	SemanticXXE      bool   `json:"semantic_xxe"`
+	SemanticSSRF     bool   `json:"semantic_ssrf"`
+	SemanticNoSQL    bool   `json:"semantic_nosql"`
+	SemanticSSTI     bool   `json:"semantic_ssti"`
+	SemanticWebshell bool   `json:"semantic_webshell,omitempty"`
+	Bot              *bool  `json:"bot,omitempty"`
+	RateLimit        *bool  `json:"ratelimit,omitempty"`
+	ACL              *bool  `json:"acl,omitempty"`
+	APISecurity      *bool  `json:"apisec,omitempty"`
 }
 
 type SiteProtectionPolicy struct {

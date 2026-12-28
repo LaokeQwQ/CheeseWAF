@@ -205,6 +205,26 @@ describe('SiteDetailPage save success', () => {
     expect(apiMocks.updateSite).not.toHaveBeenCalled();
   });
 
+  it('keeps semantic webshell detection opt-in when editing the guard', async () => {
+    const initial = makeInheritedProtectionSite();
+    apiMocks.fetchSite.mockResolvedValue(initial);
+    apiMocks.updateSite.mockResolvedValue(initial);
+    renderSiteDetail();
+    await openProtectionTab();
+
+    const webshell = screen.getByRole('switch', { name: 'securityCategories.webshell' });
+    expect(webshell.getAttribute('aria-checked')).toBe('false');
+    fireEvent.click(webshell);
+    await selectProtectionValue('sites.attackGuard', 'sites.attackGuardMonitor');
+    fireEvent.click(screen.getByRole('button', { name: 'common.save' }));
+    await waitFor(() => expect(apiMocks.updateSite).toHaveBeenCalledTimes(1));
+    expect(apiMocks.updateSite.mock.calls[0]?.[1].advanced.protection).toEqual({
+      ...initial.advanced.protection,
+      semantic_webshell: true,
+      attack_guard: 'monitor',
+    });
+  });
+
   it.each([
     ['', 'monitor', 'sites.attackGuardMonitor'],
     ['inherit', 'off', 'sites.modeOff'],

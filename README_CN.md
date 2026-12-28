@@ -165,7 +165,7 @@ flowchart TB
 
 ### 站点防护与回源并发
 
-在站点详情页设置，或在对应站点的 `waf` 下配置。下面的值适合先观察效果，`64` 只是示例，请按源站实际容量调整。
+在站点详情页先设为仅记录，按源站容量调整回源上限，`64` 只是示例。使用 YAML 时，请把下列字段合并到现有站点配置中，保留 `waf.enabled`、`mode`、`semantic_engines` 和已有的其他设置。
 
 ```yaml
 waf:
@@ -175,7 +175,7 @@ waf:
 ```
 
 - `attack_guard` 默认 `inherit`，跟随站点 WAF；`monitor` 只记录本组命中，`off` 只关闭本组规则。站点防护等级为 0 时本组只记录。语义检测、自定义规则和路由策略仍按各自配置处理。命中日志的 `protection.attackguard.*` 标识可用于排查误报。
-- 除了敏感文件和云元数据地址，规则还检查 Log4Shell、Spring4Shell、Struts、Apache/Citrix 路径穿越、ProxyShell、PHP-CGI、PHPUnit 等特定请求形态。路径、查询串和解码后的请求体分别最多检查 64 KiB，请求头值合计最多 8 KiB。公网入口会检查 [Next.js 保留的中间件请求头](https://github.com/vercel/next.js/security/advisories/GHSA-f82v-jwr5-mffw)；若内部请求也走该入口，先用 `monitor` 确认影响。规则不能替代源站补丁。
+- 除了敏感文件和云元数据地址，规则还检查 Log4Shell、Spring4Shell、Struts、Apache/Citrix 路径穿越、ProxyShell、PHP-CGI、PHPUnit 等特定请求形态。路径、查询串和解码后的请求体分别最多检查 64 KiB，请求头值合计最多 8 KiB，单个值最多 4 KiB。请求头名称超过 64 个时，只检查优先字段和保留头。公网入口会检查 [Next.js 保留的中间件请求头](https://github.com/vercel/next.js/security/advisories/GHSA-f82v-jwr5-mffw)；若内部请求也走该入口，先用 `monitor` 确认影响。规则不能替代源站补丁。
 - `max_origin_inflight` 为 `0` 或未设置时不限，正整数范围为 1～65536。每个代理实例按站点 ID 计数，多个域名共用名额。缓存命中和本地响应不占用名额，重试共用一个名额，WebSocket 断开后才释放。满额时返回 `503`、`Retry-After: 1` 和 `Cache-Control: no-store`，日志分类为 `origin_capacity`。关闭 WAF 不会关闭该限制。
 
 ### 实验性 EDR 1.1.0

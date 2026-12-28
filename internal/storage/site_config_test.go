@@ -590,3 +590,21 @@ func TestSiteAdmissionRoundTrip(t *testing.T) {
 		})
 	}
 }
+
+func TestAdmissionRoundTripPreservesOptInWebshell(t *testing.T) {
+	legacy := SiteToConfig(loadStoredSiteFixture(t, legacyStoredSiteAdvanced, "https://origin.example.test"))
+	if legacy.WAF.SemanticEngines.Webshell {
+		t.Fatal("legacy site unexpectedly opted into webshell detection")
+	}
+	legacy.WAF.SemanticEngines = config.SemanticEngineSwitches{Webshell: true}
+	legacy.WAF.AttackGuard = "monitor"
+	raw, err := json.Marshal(SiteFromConfig(legacy).Advanced)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored := loadStoredSiteFixture(t, string(raw), "https://origin.example.test")
+	got := SiteToConfig(stored)
+	if got.WAF.SemanticEngines != legacy.WAF.SemanticEngines || got.WAF.AttackGuard != "monitor" {
+		t.Fatalf("site update changed opt-in detectors: %+v", got.WAF.SemanticEngines)
+	}
+}

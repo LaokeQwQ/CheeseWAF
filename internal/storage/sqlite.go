@@ -911,7 +911,8 @@ func ensureSiteDefaults(site *Site) {
 	if site.WAFEnabled && !site.Advanced.Protection.SemanticSQL && !site.Advanced.Protection.SemanticXSS &&
 		!site.Advanced.Protection.SemanticRCE && !site.Advanced.Protection.SemanticLFI &&
 		!site.Advanced.Protection.SemanticXXE && !site.Advanced.Protection.SemanticSSRF &&
-		!site.Advanced.Protection.SemanticNoSQL && !site.Advanced.Protection.SemanticSSTI {
+		!site.Advanced.Protection.SemanticNoSQL && !site.Advanced.Protection.SemanticSSTI &&
+		!site.Advanced.Protection.SemanticWebshell {
 		site.Advanced.Protection.SemanticSQL = true
 		site.Advanced.Protection.SemanticXSS = true
 		site.Advanced.Protection.SemanticRCE = true

@@ -630,11 +630,12 @@ export default function SiteDetailPage() {
                   ['semantic_ssrf', 'SSRF'],
                   ['semantic_nosql', 'NoSQLi'],
                   ['semantic_ssti', 'SSTI'],
+                  ['semantic_webshell', t('securityCategories.webshell')],
                 ] as const).map(([key, label]) => (
                   <label className="switch-line" key={key}>
                     <span>{label}</span>
                     <Switch
-                      checked={site.advanced.protection[key] ?? true}
+                      checked={site.advanced.protection[key] ?? (key !== 'semantic_webshell')}
                       onCheckedChange={(value) => updateAdvanced('protection', { [key]: value })}
                     />
                   </label>

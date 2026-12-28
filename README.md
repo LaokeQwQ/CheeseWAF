@@ -165,7 +165,7 @@ flowchart TB
 
 ### Site protection and origin concurrency
 
-Use the site detail page or configure `waf` on the individual site. Start in log-only mode and size the limit for the origin; `64` is an example.
+In the site detail page, start with logging and set the limit according to your origin's capacity. For YAML, merge the fields below into the existing site configuration, keeping `waf.enabled`, `mode`, `semantic_engines` and your other settings. The limit of `64` is an example.
 
 ```yaml
 waf:
@@ -175,7 +175,7 @@ waf:
 ```
 
 - `attack_guard` defaults to `inherit` (follow the site WAF). `monitor` logs matches, and `off` disables just this guard. At paranoia level 0 the guard only logs. Semantic detectors, custom rules and route policies remain independent. Look for `protection.attackguard.*` in detection logs when reviewing matches.
-- The guard checks selected request shapes associated with Log4Shell, Spring4Shell, Struts, Apache/Citrix traversal, ProxyShell, PHP-CGI and PHPUnit, as well as sensitive deployment files and cloud metadata URLs. It inspects up to 64 KiB each of the path, query and decoded body, and 8 KiB total of header values. The guard treats the [Next.js middleware header](https://github.com/vercel/next.js/security/advisories/GHSA-f82v-jwr5-mffw) as internal-only. If legitimate internal calls cross the same ingress, start with `monitor`. Keep patching the origin.
+- The guard checks selected request shapes associated with Log4Shell, Spring4Shell, Struts, Apache/Citrix traversal, ProxyShell, PHP-CGI and PHPUnit, as well as sensitive deployment files and cloud metadata URLs. It inspects up to 64 KiB each of the path, query and decoded body, and 8 KiB total of header values (4 KiB per value). Above 64 header names, only prioritized fields and the reserved header are inspected. The guard treats the [Next.js middleware header](https://github.com/vercel/next.js/security/advisories/GHSA-f82v-jwr5-mffw) as internal-only. If legitimate internal calls cross the same ingress, start with `monitor`. Keep patching the origin.
 - `max_origin_inflight` is unlimited if omitted or `0`. Values from 1 to 65536 apply per proxy instance and site ID, shared across site aliases. Cache hits and local responses do not count. Retries share one slot; WebSockets hold it until disconnect. When full, the proxy returns `503` with `Retry-After: 1` and `Cache-Control: no-store` and logs `origin_capacity`. The limit applies even with the WAF off.
 
 ### Experimental EDR 1.1.0
