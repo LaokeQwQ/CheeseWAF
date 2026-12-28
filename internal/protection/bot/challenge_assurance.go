@@ -122,72 +122,42 @@ func (pending behaviorPending) validTiming(response captcha.BehaviorResponse, no
 		int64(response.DurationMS) <= elapsed.Milliseconds()+250
 }
 
-// The first stage is already consumed. Only the server generates the next
-// stage and carries forward its scope, risk and original absolute deadline.
-func (p *Policy) continueVerification(w http.ResponseWriter, r *http.Request, clientIP, site string, pending behaviorPending) {
-	if r.Context().Err() != nil {
-		return
-	}
-	unavailable := func() {
-		w.Header().Set("Retry-After", "2")
-		writeBehaviorVerifyError(w, http.StatusServiceUnavailable)
-	}
-	release, ok := p.tryAcquireChallengeWorker()
-	if !ok {
-		unavailable()
-		return
-	}
-	defer release()
-	now := p.now()
-	if pending.prior != "" || pending.next == "" || pending.expires.Sub(now) < time.Second {
+const minBehaviorGenerationTTL = time.Second
+
+// A successful handoff spends the first proof exactly once. Generation
+// failures restore the original, owner-bound claim before advertising retry.
+func (p *Policy) continueVerification(w http.ResponseWriter, r *http.Request, clientIP, site, jti string, pending behaviorPending) {
+	if pending.prior != "" || pending.next == "" || pending.expires.Sub(p.now()) < minBehaviorGenerationTTL {
+		p.behaviorPending.Finalize(jti)
 		writeBehaviorVerifyError(w, http.StatusConflict)
 		return
 	}
-	reservation, err := p.behaviorPending.Reserve(pending.owner, pending.peer, pending.expires)
-	if err != nil {
-		unavailable()
+	release, ok := p.tryAcquireChallengeWorker()
+	if !ok {
+		p.releaseForRetry(w, jti)
 		return
 	}
-	var committed string
+	defer release()
+	reservation, err := p.behaviorPending.reserve(pending.owner, pending.peer, pending.expires, jti)
+	if err != nil {
+		p.releaseForRetry(w, jti)
+		return
+	}
+	challenge, ok := p.generateNextStage(r, clientIP, site, pending, reservation)
+	if !ok {
+		p.behaviorPending.Rollback(reservation)
+		if r.Context().Err() != nil {
+			return
+		}
+		p.writeBehaviorRetry(w, jti)
+		return
+	}
 	delivered := false
 	defer func() {
-		if committed == "" {
-			p.behaviorPending.Rollback(reservation)
-		} else if !delivered {
-			p.behaviorPending.Revoke(committed)
+		if !delivered {
+			p.behaviorPending.Revoke(behaviorTokenJTI(challenge.Token))
 		}
 	}()
-	if err = p.behaviorPending.Start(reservation); err != nil {
-		unavailable()
-		return
-	}
-	opts := p.behaviorOptions(r, clientIP, site, pending.next, pending.path)
-	opts.TTL = pending.expires.Sub(now)
-	opts.OrderedText = pending.next == captcha.BehaviorTextClick
-	challenge, err := p.issueBehaviorChallenge(opts)
-	if err != nil || challenge.Type != pending.next {
-		unavailable()
-		return
-	}
-	if r.Context().Err() != nil {
-		return
-	}
-	expires, err := time.Parse(time.RFC3339, challenge.ExpiresAt)
-	if err != nil {
-		unavailable()
-		return
-	}
-	if expires.Before(pending.expires) {
-		pending.expires = expires
-	}
-	pending.prior, pending.kind, pending.next = pending.kind, challenge.Type, ""
-	pending.issued = p.now()
-	nextID := behaviorTokenJTI(challenge.Token)
-	if err = p.behaviorPending.Commit(reservation, nextID, pending); err != nil {
-		unavailable()
-		return
-	}
-	committed = nextID
 	challenge, title := localizeBehaviorChallenge(behaviorLocale("", r.Header.Get("Accept-Language")), challenge)
 	data := map[string]any{"valid": false, "clearance": false, "next": map[string]any{
 		"challenge": challenge, "challengeTitle": title,
@@ -198,4 +168,35 @@ func (p *Policy) continueVerification(w http.ResponseWriter, r *http.Request, cl
 	}
 	delivered = true
 	p.recordChallengeMetric(ChallengeMetricIssued, site, string(challenge.Type), clientIP)
+}
+
+// Use the first stage's site, method, path, risk and absolute deadline. Once
+// committed, even a failed response write cannot resurrect a spent proof.
+func (p *Policy) generateNextStage(r *http.Request, clientIP, site string, pending behaviorPending, reservation *behaviorPendingReservation) (captcha.BehaviorChallenge, bool) {
+	if r.Context().Err() != nil || p.behaviorPending.Start(reservation) != nil {
+		return captcha.BehaviorChallenge{}, false
+	}
+	opts := p.behaviorOptions(r, clientIP, site, pending.next, pending.path)
+	opts.TTL = pending.expires.Sub(p.now())
+	if opts.TTL < minBehaviorGenerationTTL {
+		return captcha.BehaviorChallenge{}, false
+	}
+	opts.OrderedText = pending.next == captcha.BehaviorTextClick
+	challenge, err := p.issueBehaviorChallenge(opts)
+	if err != nil || challenge.Type != pending.next || challenge.Token == "" || r.Context().Err() != nil {
+		return captcha.BehaviorChallenge{}, false
+	}
+	expires, err := time.Parse(time.RFC3339, challenge.ExpiresAt)
+	if err != nil {
+		return captcha.BehaviorChallenge{}, false
+	}
+	if expires.Before(pending.expires) {
+		pending.expires = expires
+	}
+	pending.prior, pending.kind, pending.next = pending.kind, challenge.Type, ""
+	pending.issued = p.now()
+	if err := p.behaviorPending.Commit(reservation, behaviorTokenJTI(challenge.Token), pending); err != nil {
+		return captcha.BehaviorChallenge{}, false
+	}
+	return challenge, true
 }

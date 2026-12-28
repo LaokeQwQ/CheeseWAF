@@ -2,6 +2,7 @@ package bot
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -168,6 +169,133 @@ func TestHighRiskBehaviorHandoffKeepsScopeAndDeadline(t *testing.T) {
 	r.Method = http.MethodPost
 	if p.hasClearanceForRisk(r, assuranceIP, assuranceSite, riskHigh) {
 		t.Fatal("grant not bound to original method")
+	}
+}
+
+func TestBehaviorStageCanResumeAfterTemporaryFailure(t *testing.T) {
+	for _, scenario := range []string{"worker", "rate", "generation", "invalid-expiry", "duplicate-id"} {
+		t.Run(scenario, func(t *testing.T) {
+			p := assurancePolicy(t)
+			// A continuation must work even when the first stage fills the last slot.
+			p.behaviorPending = newBehaviorPendingStore(1, 1, p.now)
+			p.challengeWorkers = NewChallengeWorkerPool(1)
+			r := navigationTestRequest()
+			r.Method = http.MethodPost
+			now := p.now()
+			first := behaviorPending{path: r.URL.Path, method: r.Method, kind: captcha.BehaviorTextClick, next: captcha.BehaviorShapeSlider,
+				issued: now.Add(-time.Second), expires: now.Add(time.Minute), owner: "one", peer: assuranceSite + "\x00" + assuranceIP, level: int(riskHigh)}
+			const firstToken = "test-first"
+			id := behaviorTokenJTI(firstToken)
+			store := p.behaviorPending
+			if err := store.Add(id, first); err != nil {
+				t.Fatal(err)
+			}
+			issue := p.issueBehaviorChallenge
+			var reset func()
+			switch scenario {
+			case "worker":
+				release, ok := p.tryAcquireChallengeWorker()
+				if !ok {
+					t.Fatal("setup worker")
+				}
+				reset = release
+			case "rate":
+				limit := store.rates.ownerLimit
+				store.rates.ownerLimit = 1
+				reset = func() { store.rates.ownerLimit = limit }
+			default:
+				p.issueBehaviorChallenge = func(opts captcha.BehaviorOptions) (captcha.BehaviorChallenge, error) {
+					if _, ok := store.Claim(id, first.owner); ok {
+						t.Error("first stage available during generation")
+					}
+					if err := store.Add("another", first); !errors.Is(err, ErrChallengeCapacity) {
+						t.Errorf("lost slot: %v", err)
+					}
+					switch scenario {
+					case "invalid-expiry":
+						return captcha.BehaviorChallenge{Type: first.next, Token: "test-second", ExpiresAt: "invalid"}, nil
+					case "duplicate-id":
+						return captcha.BehaviorChallenge{Type: first.next, Token: firstToken, ExpiresAt: first.expires.Format(time.RFC3339)}, nil
+					}
+					return captcha.BehaviorChallenge{}, errors.New("temporarily unavailable")
+				}
+				reset = func() { p.issueBehaviorChallenge = issue }
+			}
+			submit := func() *httptest.ResponseRecorder {
+				claimed, ok := store.Claim(id, first.owner)
+				if !ok || claimed != first {
+					t.Fatal("original scope, ownership or deadline changed")
+				}
+				w := httptest.NewRecorder()
+				p.completeBehaviorStage(w, r, assuranceIP, assuranceSite, id, claimed)
+				return w
+			}
+			w := submit()
+			reset()
+			if w.Code != http.StatusServiceUnavailable || w.Header().Get("Retry-After") == "" || len(w.Result().Cookies()) != 0 ||
+				!strings.Contains(w.Body.String(), `"retryable":true`) || store.Len() != 1 || len(store.reservations) != 0 || len(store.expirations) != 1 {
+				t.Fatalf("no recoverable failure: status=%d pending=%d", w.Code, store.Len())
+			}
+			if _, ok := store.Claim(id, "other"); ok {
+				t.Fatal("retry lost owner binding")
+			}
+			if got := p.failureTracker.Check(p.failureKey(assuranceIP, assuranceSite)).Failures; got != 0 {
+				t.Fatalf("charged service failure: %d", got)
+			}
+			w = submit()
+			if w.Code != http.StatusAccepted || len(w.Result().Cookies()) != 0 || store.Len() != 1 || len(store.reservations) != 0 || len(store.expirations) != 1 {
+				t.Fatalf("retry failed: status=%d pending=%d", w.Code, store.Len())
+			}
+			if _, ok := store.Claim(id, first.owner); ok {
+				t.Fatal("first stage remained after successful continuation")
+			}
+		})
+	}
+}
+
+func TestHandoffFailureDoesNotOfferAnImpossibleRetry(t *testing.T) {
+	for _, scenario := range []string{"near-deadline", "stale-lease"} {
+		t.Run(scenario, func(t *testing.T) {
+			p := assurancePolicy(t)
+			now := time.Unix(1000, 0)
+			p.now = func() time.Time { return now }
+			s := newBehaviorPendingStore(1, 1, p.now)
+			p.behaviorPending = s
+			first := pendingFixture("one", now.Add(time.Minute))
+			first.next = captcha.BehaviorRotate
+			first.peer = assuranceSite + "\x00" + assuranceIP
+			if err := s.Add("first", first); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := s.Claim("first", first.owner); !ok {
+				t.Fatal("fixture")
+			}
+			p.issueBehaviorChallenge = func(captcha.BehaviorOptions) (captcha.BehaviorChallenge, error) {
+				if scenario == "near-deadline" {
+					now = first.expires.Add(-2500 * time.Millisecond)
+				} else {
+					now = now.Add(generationReservationTTL)
+					if s.Len() != 1 {
+						t.Fatal("lease was not rolled back")
+					}
+					if _, ok := s.Claim("first", first.owner); !ok {
+						t.Fatal("fixture retry")
+					}
+				}
+				return captcha.BehaviorChallenge{}, errors.New("generation interrupted")
+			}
+			w := httptest.NewRecorder()
+			p.completeBehaviorStage(w, navigationTestRequest(), assuranceIP, assuranceSite, "first", first)
+			if w.Code != http.StatusConflict || w.Header().Get("Retry-After") != "" || strings.Contains(w.Body.String(), "retryable") {
+				t.Fatalf("misleading retry: %d", w.Code)
+			}
+			if scenario == "stale-lease" && !s.Finalize("first") {
+				t.Fatal("stale generation touched the newer claim")
+			}
+			if s.Len() != 0 {
+				t.Fatal("unusable stage still occupies capacity")
+			}
+		})
 	}
 }
 

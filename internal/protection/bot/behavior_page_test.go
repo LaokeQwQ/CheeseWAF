@@ -230,7 +230,7 @@ func TestBehaviorPageWaitsForManualRetryDuringCooldown(t *testing.T) {
 	}
 	for _, locale := range []string{"zh-CN", "ja-JP", "en-US"} {
 		txt := behaviorText(locale)
-		if !strings.Contains(txt.RetryAfter, "{seconds}") || txt.Busy == "" || txt.Continue == "" || txt.Refresh == "" || txt.Restart == "" {
+		if !strings.Contains(txt.RetryAfter, "{seconds}") || txt.Retry == "" || txt.Busy == "" || txt.Continue == "" || txt.Refresh == "" || txt.Restart == "" {
 			t.Errorf("missing continuation or cooldown translation for %s", locale)
 		}
 	}
@@ -356,6 +356,54 @@ async function check(method, kind, statusCode) {
     assert.equal(w.location.pathname,"/protected");
   } finally { dom.window.close(); }
 }
+// Only an explicit retryable response may resubmit the identical verification
+// body, and only after a second click. Never repeat the original POST.
+async function checkRetry(method, retryable) {
+  const requests=[], timers=[];
+  const dom=new JSDOM(pages[method],{
+    url:"https://ui.example/protected",runScripts:"dangerously",
+    beforeParse(w) {
+      w.setTimeout=(callback,delay)=>{timers.push({callback,delay});};
+      w.fetch=async (url,init)=>{
+        requests.push({url,body:init.body,method:init.method});
+        if(requests.length===1) return {
+          status:503,headers:{get:()=>"2"},
+          json:async()=>({data:{valid:false,clearance:false,retryable}})
+        };
+        return {status:409};
+      };
+    }
+  });
+  try {
+    const w=dom.window, el=id=>w.document.getElementById(id);
+    const verify=el("verify");
+    el("stage").dispatchEvent(new w.KeyboardEvent("keydown",{key:"ArrowRight"}));
+    verify.click();
+    await tick();
+    assert.equal(verify.disabled,true);
+    assert.equal(requests.length,1);
+    assert.equal(requests[0].method,"POST");
+    assert.notEqual(requests[0].url,"/protected");
+    if (retryable) {
+      assert.equal(timers.length,1);
+      assert.equal(timers[0].delay,2000);
+      verify.click();
+      timers[0].callback();
+      await tick();
+      assert.equal(requests.length,1);
+      assert.equal(verify.disabled,false);
+      assert.equal(verify.textContent,"重试验证");
+      verify.click();verify.click();
+      await tick();
+      assert.equal(requests.length,2);
+      assert.deepEqual(requests[1],requests[0]);
+      assert.equal(verify.disabled,true);
+    }
+    assert.equal(w.location.pathname,"/protected");
+    assert.equal(el("renew").getAttribute("href"),method==="GET"?"/protected":null);
+    if (method==="POST") assert.match(el("status").textContent,/返回原页面/);
+  } finally { dom.window.close(); }
+}
 // Local DOM only. Check undo, no duplicate picks, and deliberate confirmation.
 function checkOrder() {
   const dom=new JSDOM(pages.ORDER,{runScripts:"dangerously",url:"https://ui.example/protected"});
@@ -401,6 +449,10 @@ function checkOrder() {
 }
 (async()=>{
   checkOrder();
+  for (const method of ["GET","POST"]) {
+    await checkRetry(method,true);
+    await checkRetry(method,false);
+  }
   await check("GET","rotate",202);
   await check("GET","angle",409);
   await check("POST","rotate",409);

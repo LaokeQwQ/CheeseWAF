@@ -44,6 +44,7 @@ type behaviorPageText struct {
 	Hint          string `json:"Hint"`
 	Unavailable   string `json:"Unavailable"`
 	RetryAfter    string `json:"RetryAfter"`
+	Retry         string `json:"Retry"`
 	Busy          string `json:"Busy"`
 	Continue      string `json:"Continue"`
 	Restart       string `json:"Restart"`
@@ -143,7 +144,7 @@ func behaviorText(locale string) behaviorPageText {
 			Title: "验证您是真人", Checking: "正在检查您的浏览器", Verify: "验证", Success: "验证完成",
 			RetryOriginal: "验证已通过，请重新提交原请求", Failed: "验证失败，请重试",
 			Expired: "本次验证已失效，请重新获取验证题。", Working: "正在验证…", Hint: "请完成下方操作",
-			Unavailable: "此验证题暂时无法显示，请刷新页面。", RetryAfter: "请等待 {seconds} 秒后重试。", Busy: "验证暂不可用，请稍后重试。",
+			Unavailable: "此验证题暂时无法显示，请刷新页面。", RetryAfter: "请等待 {seconds} 秒后重试。", Retry: "重试验证", Busy: "验证暂不可用，请稍后重试。",
 			Continue: "请再完成一种验证", Restart: "请返回原页面，重新发起验证。", Refresh: "重新获取验证题",
 			Gesture:    "操作未完成，请慢一点再试。",
 			Incomplete: "请先按提示完成操作。",
@@ -154,7 +155,7 @@ func behaviorText(locale string) behaviorPageText {
 			Title: "人間であることを確認", Checking: "ブラウザーを確認しています", Verify: "確認", Success: "確認が完了しました",
 			RetryOriginal: "確認に成功しました。元の操作をもう一度実行してください", Failed: "確認に失敗しました。もう一度お試しください",
 			Expired: "確認の有効期限が切れました。新しい問題を取得してください。", Working: "確認しています…", Hint: "下の操作を完了してください",
-			Unavailable: "問題を表示できません。ページを更新してください。", RetryAfter: "{seconds} 秒後にもう一度お試しください。", Busy: "現在確認できません。しばらくしてからもう一度お試しください。",
+			Unavailable: "問題を表示できません。ページを更新してください。", RetryAfter: "{seconds} 秒後にもう一度お試しください。", Retry: "確認を再試行", Busy: "現在確認できません。しばらくしてからもう一度お試しください。",
 			Continue: "別の方法でもう一度確認してください", Restart: "元のページに戻り、確認をやり直してください。", Refresh: "新しい問題を取得",
 			Gesture:    "もう少しゆっくり操作してください。",
 			Incomplete: "先に上の操作を完了してください。",
@@ -165,7 +166,7 @@ func behaviorText(locale string) behaviorPageText {
 			Title: "Verify you are human", Checking: "Checking your browser", Verify: "Verify", Success: "Verification complete",
 			RetryOriginal: "Verification passed. Please retry the original request.", Failed: "Verification failed. Try again.",
 			Expired: "This challenge has expired. Please request a new one.", Working: "Verifying…", Hint: "Complete the action below",
-			Unavailable: "Unable to display this challenge. Refresh the page.", RetryAfter: "Please wait {seconds} seconds before trying again.", Busy: "Verification unavailable. Please try again later.",
+			Unavailable: "Unable to display this challenge. Refresh the page.", RetryAfter: "Please wait {seconds} seconds before trying again.", Retry: "Retry verification", Busy: "Verification unavailable. Please try again later.",
 			Continue: "Please complete one more check", Restart: "Return to the original page and start verification again.", Refresh: "Get a new challenge",
 			Gesture:    "Try again with a slower movement.",
 			Incomplete: "Complete the action above before verifying.",
@@ -440,8 +441,9 @@ button:disabled{opacity:.58;cursor:wait}
       $("unavailable").classList.remove("hidden");
       $("unavailable").textContent = text.Unavailable;
     }
-    function restart() {
-      show(S.idempotent ? text.Expired : text.Restart, "bad");
+    function restart(reason) {
+      const message = S.idempotent ? (reason || text.Expired) : [reason, text.Restart].filter(Boolean).join(" ");
+      show(message, "bad");
       if (!S.idempotent) return;
       const renew = $("renew");
       renew.textContent = text.Refresh;
@@ -797,6 +799,24 @@ button:disabled{opacity:.58;cursor:wait}
       mount(c, typeof next.challengeTitle === "string" ? next.challengeTitle : "", true);
     }
 
+    function waitForRetry(body, seconds) {
+      if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > 86400) return restart(text.Busy);
+      show(text.RetryAfter.replace("{seconds}", String(seconds)), "bad");
+      // The timer only updates controls. Never replay the original request
+      // or submit a verification in the background.
+      setTimeout(() => {
+        if (!verify.isConnected) return;
+        if (!body) return restart();
+        show("");
+        verify.textContent = text.Retry;
+        verify.disabled = false;
+        verify.addEventListener("click", () => {
+          verify.disabled = true;
+          send(body);
+        }, {once:true});
+      }, seconds * 1000);
+    }
+
     async function submit() {
       if (verify.disabled || scope.signal.aborted) return;
       // The original primary action stays available. An incomplete attempt
@@ -810,15 +830,28 @@ button:disabled{opacity:.58;cursor:wait}
       try {
         const response = {token:challenge.token, ...submission};
         if (type === "pow") response.proof = await pow();
+        await send(JSON.stringify(response));
+      } catch {
+        restart(text.Busy);
+      }
+    }
+
+    async function send(body) {
+      show(text.Working);
+      try {
         const r = await fetch("` + behaviorVerifyEndpoint + `", {
           method:"POST", headers:{"Content-Type":"application/json","Accept":"application/json"},
-          credentials:"same-origin", cache:"no-store", redirect:"error", body:JSON.stringify(response)
+          credentials:"same-origin", cache:"no-store", redirect:"error", body
         });
         if (r.status === 429 || r.status === 503) {
           const seconds = Number(r.headers.get("Retry-After"));
-          const message = Number.isSafeInteger(seconds) && seconds > 0
-            ? text.RetryAfter.replace("{seconds}", String(seconds)) : text.Busy;
-          show(message, "bad");
+          if (r.status === 503) {
+            const {data} = await r.json();
+            if (data?.retryable !== true || data?.valid !== false || data?.clearance !== false) {
+              return restart(text.Busy);
+            }
+          }
+          waitForRetry(r.status === 503 ? body : null, seconds);
           return;
         }
         if (r.status === 409) return restart();
@@ -836,7 +869,7 @@ button:disabled{opacity:.58;cursor:wait}
         show(S.idempotent ? text.Success : text.retryOriginal, "ok");
         if (S.idempotent) location.replace(target);
       } catch {
-        show(text.Busy, "bad");
+        restart(text.Busy);
       }
     }
 

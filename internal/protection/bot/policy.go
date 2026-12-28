@@ -1072,11 +1072,7 @@ func (p *Policy) completeBehaviorStage(w http.ResponseWriter, r *http.Request, c
 		return
 	}
 	if pending.next != "" {
-		if !p.behaviorPending.Finalize(jti) {
-			writeBehaviorVerifyError(w, http.StatusConflict)
-			return
-		}
-		p.continueVerification(w, r, clientIP, site, pending)
+		p.continueVerification(w, r, clientIP, site, jti, pending)
 		return
 	}
 	method := pending.verificationMethod()
@@ -1098,8 +1094,7 @@ func (p *Policy) completeBehaviorStage(w http.ResponseWriter, r *http.Request, c
 	now := p.now()
 	clearanceJTI, err := randomToken(18)
 	if err != nil {
-		p.behaviorPending.Release(jti)
-		writeBehaviorVerifyError(w, http.StatusServiceUnavailable)
+		p.releaseForRetry(w, jti)
 		return
 	}
 	requestMethod := ""
@@ -1109,13 +1104,11 @@ func (p *Policy) completeBehaviorStage(w http.ResponseWriter, r *http.Request, c
 	ttl := p.clearanceLifetime(riskBand(pending.level))
 	token, err := p.clearanceSigner.Sign(ClearanceClaims{JTI: clearanceJTI, Site: site, Policy: "bot", PolicyVersion: p.policyVersion, Level: pending.level, Method: method, Path: pending.path, RequestMethod: requestMethod, Binding: binding, IssuedAt: now.Unix(), ExpiresAt: now.Add(ttl).Unix()})
 	if err != nil {
-		p.behaviorPending.Release(jti)
-		writeBehaviorVerifyError(w, http.StatusServiceUnavailable)
+		p.releaseForRetry(w, jti)
 		return
 	}
 	if err = p.clearanceState.Issue(clearanceJTI, clearanceCapacityOwner(site, binding), now.Add(ttl)); err != nil {
-		p.behaviorPending.Release(jti)
-		writeBehaviorVerifyError(w, http.StatusServiceUnavailable)
+		p.releaseForRetry(w, jti)
 		return
 	}
 	if !p.behaviorPending.Finalize(jti) {
@@ -1166,6 +1159,26 @@ func (p *Policy) verifyBehaviorOwner(value, site string) (string, bool) {
 		return "", false
 	}
 	return parts[0], true
+}
+
+func (p *Policy) releaseForRetry(w http.ResponseWriter, jti string) {
+	if !p.behaviorPending.Release(jti) {
+		writeBehaviorVerifyError(w, http.StatusConflict)
+		return
+	}
+	p.writeBehaviorRetry(w, jti)
+}
+
+// Only advertise a manual retry if the answer will still be usable after the delay.
+func (p *Policy) writeBehaviorRetry(w http.ResponseWriter, jti string) {
+	const delay = 2 * time.Second
+	if !p.behaviorPending.readyForRetry(jti, delay) {
+		writeBehaviorVerifyError(w, http.StatusConflict)
+		return
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(int(delay/time.Second)))
+	w.WriteHeader(http.StatusServiceUnavailable)
+	_, _ = io.WriteString(w, `{"data":{"valid":false,"clearance":false,"retryable":true}}`)
 }
 
 func writeBehaviorVerifyError(w http.ResponseWriter, status int) {
