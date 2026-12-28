@@ -51,8 +51,6 @@ export function createGlobe(canvas: HTMLCanvasElement) {
     dashed, duration: 2.5 + height * 5, phase: (index * 0.37 + 0.29) % 1,
   }));
 
-  // Shared 414 × 360 viewBox with the ocean backdrop at bounded 2× resolution.
-  ctx.setTransform(2, 0, 0, 2, 0, -100);
   const land = ctx.createLinearGradient(0, 100, 414, 360);
   land.addColorStop(0, '#77beff');
   land.addColorStop(0.68, '#458bf0');
@@ -71,7 +69,11 @@ export function createGlobe(canvas: HTMLCanvasElement) {
   };
 
   const scratch = { x: 0, y: 0, z: 0 };
-  return (seconds: number) => {
+  const other = { x: 0, y: 0, z: 0 };
+  const solidLine: number[] = [];
+  const dashedLine = [4, 5];
+  const paint = (seconds: number) => {
+    canvas.dataset.globeRotation = seconds.toFixed(3);
     const project = projection(seconds);
     ctx.clearRect(0, 50, 414, 360);
     ctx.globalAlpha = 0.22;
@@ -105,8 +107,8 @@ export function createGlobe(canvas: HTMLCanvasElement) {
 
     ctx.lineCap = 'round';
     for (const { path, duration, dashed, phase, attackRoute } of connections) {
-      const start = project(path[0]);
-      const end = project(path[path.length - 1]);
+      const start = project(path[0], scratch);
+      const end = project(path[path.length - 1], other);
       // Hide a flight when either endpoint goes around the far side. Fade it
       // near the rim so a path never appears or disappears in a single frame.
       const opacity = Math.min(1, 5 * start.z, 5 * end.z);
@@ -114,7 +116,7 @@ export function createGlobe(canvas: HTMLCanvasElement) {
       ctx.globalAlpha = opacity;
       ctx.strokeStyle = attackRoute ? attack : links;
       ctx.lineWidth = dashed ? 1.05 : 1.45;
-      ctx.setLineDash(dashed ? [4, 5] : []);
+      ctx.setLineDash(dashed ? dashedLine : solidLine);
       ctx.beginPath();
       ctx.moveTo(start.x, start.y);
       for (let i = 1; i < path.length; i++) {
@@ -129,8 +131,8 @@ export function createGlobe(canvas: HTMLCanvasElement) {
       ctx.beginPath();
       for (let t = tail; t <= head; t++) {
         const i = Math.floor(t);
-        const a = project(path[i]);
-        const b = project(path[i + 1]);
+        const a = project(path[i], scratch);
+        const b = project(path[i + 1], other);
         const x = a.x + (b.x - a.x) * (t - i);
         const y = a.y + (b.y - a.y) * (t - i);
         if (t === tail) ctx.moveTo(x, y);
@@ -144,7 +146,7 @@ export function createGlobe(canvas: HTMLCanvasElement) {
       ctx.lineWidth = 1.3;
       ctx.stroke();
     }
-    ctx.setLineDash([]);
+    ctx.setLineDash(solidLine);
     for (const { anchor, color } of stations) {
       const { x, y, z } = project(anchor, scratch);
       if (z <= 0) continue;
@@ -164,4 +166,17 @@ export function createGlobe(canvas: HTMLCanvasElement) {
       dot(x, y, size, color, alpha);
     }
   };
+
+  // Use the same 414 × 360 viewBox as the ocean, without supersampling 1× screens.
+  let scale = 0;
+  const resize = (pixelRatio: number, seconds: number) => {
+    const next = Math.min(2, Math.max(1, pixelRatio || 1));
+    if (scale === next) return;
+    scale = next;
+    canvas.width = Math.round(414 * scale);
+    canvas.height = Math.round(360 * scale);
+    ctx.setTransform(canvas.width / 414, 0, 0, canvas.height / 360, 0, -50 * canvas.height / 360);
+    paint(seconds);
+  };
+  return { paint, resize };
 }

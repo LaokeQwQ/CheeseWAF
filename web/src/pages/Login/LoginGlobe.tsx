@@ -2,9 +2,11 @@ import { useEffect, useRef, useState } from 'react';
 import { usePageVisibility } from '../../hooks/usePollingVisibility';
 import { createGlobe } from './globe';
 
-export function LoginGlobe({ reducedMotion }: { reducedMotion: boolean }) {
+const frameInterval = 1000 / 24;
+
+export function LoginGlobe({ reducedMotion, paused = false }: { reducedMotion: boolean; paused?: boolean }) {
   const canvas = useRef<HTMLCanvasElement>(null);
-  const draw = useRef<ReturnType<typeof createGlobe>>(undefined);
+  const globe = useRef<ReturnType<typeof createGlobe>>(undefined);
   const elapsed = useRef(0);
   const visible = usePageVisibility();
   const [onScreen, setOnScreen] = useState(false);
@@ -13,8 +15,10 @@ export function LoginGlobe({ reducedMotion }: { reducedMotion: boolean }) {
     const target = canvas.current;
     if (!target) return;
     if (typeof IntersectionObserver === 'undefined') {
-      setOnScreen(target.clientWidth > 0);
-      return;
+      const checkSize = () => setOnScreen(target.clientWidth > 0);
+      checkSize();
+      window.addEventListener('resize', checkSize);
+      return () => window.removeEventListener('resize', checkSize);
     }
     const observer = new IntersectionObserver(([entry]) => setOnScreen(entry.isIntersecting));
     observer.observe(target);
@@ -23,35 +27,40 @@ export function LoginGlobe({ reducedMotion }: { reducedMotion: boolean }) {
 
   useEffect(() => {
     if (!visible || !onScreen || !canvas.current) return;
-    const paint = (draw.current ??= createGlobe(canvas.current));
-    if (!paint) return;
-    const paintFrame = (seconds: number) => {
-      canvas.current?.setAttribute('data-globe-rotation', seconds.toFixed(3));
-      paint(seconds);
-    };
-    paintFrame(elapsed.current);
-    if (reducedMotion) return;
+    const renderer = (globe.current ??= createGlobe(canvas.current));
+    if (!renderer) return;
+    // Paint once, including in reduced motion, and stay sharp if display density changes.
+    const resize = () => renderer.resize(window.devicePixelRatio, elapsed.current);
+    resize();
+    window.addEventListener('resize', resize);
+    return () => window.removeEventListener('resize', resize);
+  }, [onScreen, visible]);
+
+  useEffect(() => {
+    const renderer = globe.current;
+    if (!renderer || !visible || !onScreen || paused || reducedMotion) return;
 
     // Keep the globe at the same longitude across pauses and background tabs.
     let last = performance.now();
-    let next = last;
+    let next = last + frameInterval;
     let frame: number;
     const tick = (now: number) => {
       if (now >= next) {
         elapsed.current += Math.min(now - last, 100) / 1000;
-        paintFrame(elapsed.current);
+        renderer.paint(elapsed.current);
         last = now;
-        next = Math.max(next + 1000 / 24, now);
+        next += frameInterval;
+        if (next <= now) next = now + frameInterval;
       }
       frame = requestAnimationFrame(tick);
     };
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
-  }, [onScreen, reducedMotion, visible]);
+  }, [onScreen, paused, reducedMotion, visible]);
 
   return (
     <div className="signin-drawing" aria-hidden="true">
-      <canvas ref={canvas} width={828} height={720} />
+      <canvas ref={canvas} width={414} height={360} />
     </div>
   );
 }
