@@ -45,9 +45,9 @@ type ChallengeStoreConfig struct {
 	Now                func() time.Time
 }
 type challengeEntry struct {
-	status         ChallengeStatus
-	expires, purge time.Time
-	owner, peer    string
+	status                 ChallengeStatus
+	issued, expires, purge time.Time
+	owner, peer            string
 }
 type ChallengeReservation struct {
 	id, rateID  uint64
@@ -289,7 +289,7 @@ func (s *ChallengeStore) Commit(reservation *ChallengeReservation, j string, exp
 		return errors.New("challenge work was not started")
 	}
 	s.removeReservationLocked(reservation)
-	s.m[j] = challengeEntry{status: ChallengePending, expires: exp, purge: exp, owner: reservation.owner, peer: reservation.peer}
+	s.m[j] = challengeEntry{status: ChallengePending, issued: n, expires: exp, purge: exp, owner: reservation.owner, peer: reservation.peer}
 	if reservation.owner != "" {
 		s.ownerEntries[reservation.owner]++
 	}
@@ -307,18 +307,20 @@ func (s *ChallengeStore) Rollback(reservation *ChallengeReservation) bool {
 	return s.rollbackReservationLocked(reservation)
 }
 func (s *ChallengeStore) Consume(j string) (ChallengeStatus, bool) {
-	return s.consume(j, "", "", false)
+	status, _, ok := s.consume(j, "", "", false)
+	return status, ok
 }
 
 // ConsumeScoped consumes a pending challenge only when its original owner and
 // peer match. A failed scope check leaves the pending challenge untouched.
 func (s *ChallengeStore) ConsumeScoped(j, owner, peer string) (ChallengeStatus, bool) {
-	return s.consume(j, owner, peer, true)
+	status, _, ok := s.consume(j, owner, peer, true)
+	return status, ok
 }
 
-func (s *ChallengeStore) consume(j, owner, peer string, scoped bool) (ChallengeStatus, bool) {
+func (s *ChallengeStore) consume(j, owner, peer string, scoped bool) (ChallengeStatus, time.Duration, bool) {
 	if s == nil {
-		return ChallengeExpired, false
+		return ChallengeExpired, 0, false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -326,20 +328,20 @@ func (s *ChallengeStore) consume(j, owner, peer string, scoped bool) (ChallengeS
 	s.clean(n, issuanceRateCleanupBudget)
 	e, ok := s.m[j]
 	if !ok {
-		return ChallengeExpired, false
+		return ChallengeExpired, 0, false
 	}
 	if !n.Before(e.expires) {
 		s.deleteEntryLocked(j, e)
-		return ChallengeExpired, false
+		return ChallengeExpired, 0, false
 	}
 	if scoped && (e.owner != owner || e.peer != peer) {
-		return ChallengePending, false
+		return ChallengePending, 0, false
 	}
 	if e.status != ChallengePending {
-		return e.status, false
+		return e.status, 0, false
 	}
 	s.deleteEntryLocked(j, e)
-	return ChallengeUsed, true
+	return ChallengeUsed, n.Sub(e.issued), true
 }
 func (s *ChallengeStore) Status(j string) ChallengeStatus {
 	s.mu.Lock()
@@ -504,6 +506,14 @@ func (t *FailureTracker) RecordFailure(k FailureKey) (FailureDecision, error) {
 		t.m[k] = e
 	}
 	t.trim(e, n)
+	// In-flight decisions during a cooldown must not extend it. If the
+	// window outlives the cooldown, retain only the latest blocking window.
+	if n.Before(e.blocked) {
+		return t.result(e, n), nil
+	}
+	if t.blockAt > 0 && len(e.at) >= t.blockAt {
+		e.at = append(e.at[:0], e.at[len(e.at)-t.blockAt+1:]...)
+	}
 	e.at = append(e.at, n)
 	e.last = n
 	if t.blockAt > 0 && len(e.at) >= t.blockAt {
@@ -520,7 +530,7 @@ func (t *FailureTracker) Check(k FailureKey) FailureDecision {
 		return FailureDecision{}
 	}
 	t.trim(e, n)
-	if len(e.at) == 0 && !n.Before(e.last.Add(t.idle)) {
+	if t.idleAt(e, n) {
 		delete(t.m, k)
 		return FailureDecision{}
 	}
@@ -561,10 +571,13 @@ func (t *FailureTracker) trim(e *failureEntry, n time.Time) {
 		e.blocked = time.Time{}
 	}
 }
+func (t *FailureTracker) idleAt(e *failureEntry, n time.Time) bool {
+	return len(e.at) == 0 && e.blocked.IsZero() && !n.Before(e.last.Add(t.idle))
+}
 func (t *FailureTracker) clean(n time.Time) {
 	for k, e := range t.m {
 		t.trim(e, n)
-		if len(e.at) == 0 && !n.Before(e.last.Add(t.idle)) {
+		if t.idleAt(e, n) {
 			delete(t.m, k)
 		}
 	}
@@ -1000,7 +1013,7 @@ func (t *FailureTracker) cleanBudget(n time.Time, budget int) {
 		}
 		budget--
 		t.trim(e, n)
-		if len(e.at) == 0 && !n.Before(e.last.Add(t.idle)) {
+		if t.idleAt(e, n) {
 			delete(t.m, k)
 		}
 	}

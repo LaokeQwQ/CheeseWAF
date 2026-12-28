@@ -133,12 +133,15 @@ func TestBehaviorChallengeWrongConsumesAndConcurrentOnlyOnce(t *testing.T) {
 	const ip, site, ua = "203.0.113.20", "site-a", "browser-a"
 	_, response, ownerCookie := issueBehaviorPOW(t, p, http.MethodPost, "https://site-a/checkout", ip, site, ua)
 	wrong := response
-	wrong.Proof = "wrong"
+	wrong.Proof = "" // Missing proof is deterministically invalid.
 	if rec := verifyBehavior(t, p, wrong, ip, site, ua, ownerCookie); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("wrong answer status=%d", rec.Code)
 	}
 	if rec := verifyBehavior(t, p, response, ip, site, ua, ownerCookie); rec.Code != http.StatusUnauthorized {
 		t.Fatalf("correct answer after consumed wrong answer status=%d", rec.Code)
+	}
+	if got := p.failureTracker.Check(p.failureKey(ip, site)); got.Failures != 1 {
+		t.Fatalf("already consumed challenge changed the failure budget: %+v", got)
 	}
 
 	p = newBehaviorPolicy(t, nil)
@@ -173,11 +176,14 @@ func TestBehaviorFailureBudgetSurvivesRefreshAndBlocks(t *testing.T) {
 	const ip, site, ua = "203.0.113.30", "site-a", "browser-a"
 	for attempt := 1; attempt <= 3; attempt++ {
 		_, response, ownerCookie := issueBehaviorPOW(t, p, http.MethodGet, "https://site-a/private", ip, site, ua)
-		response.Proof = "wrong"
+		response.Proof = ""
 		rec := verifyBehavior(t, p, response, ip, site, ua, ownerCookie)
 		want := http.StatusUnauthorized
 		if attempt == 3 {
 			want = http.StatusTooManyRequests
+			if rec.Header().Get("Retry-After") == "" {
+				t.Fatal("missing cooldown on the blocking response")
+			}
 		}
 		if rec.Code != want {
 			t.Fatalf("attempt %d status=%d want=%d", attempt, rec.Code, want)
@@ -188,8 +194,8 @@ func TestBehaviorFailureBudgetSurvivesRefreshAndBlocks(t *testing.T) {
 	req.Header.Set("User-Agent", ua)
 	rec := httptest.NewRecorder()
 	p.ServeChallengeForSite(rec, req, ip, site)
-	if rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("blocked refresh status=%d", rec.Code)
+	if rec.Code != http.StatusTooManyRequests || rec.Header().Get("Retry-After") == "" || rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("blocked refresh status=%d retry=%q", rec.Code, rec.Header().Get("Retry-After"))
 	}
 }
 

@@ -16,16 +16,6 @@ const (
 	bitmapPieceSize = 64
 )
 
-var sliderShapeKinds = []imageengine.ShapeKind{
-	imageengine.ShapePuzzle,
-	imageengine.ShapeCircle,
-	imageengine.ShapeTriangle,
-	imageengine.ShapeSquare,
-	imageengine.ShapeDiamond,
-	imageengine.ShapeTrapezoid,
-	imageengine.ShapeShield,
-}
-
 // shapeSliderMaxTrackAngleDeg caps absolute tilt below 45° so the piece still
 // mostly travels right while the user drags a horizontal range control.
 const shapeSliderMaxTrackAngleDeg = 40
@@ -36,49 +26,30 @@ func populateBitmapShapeSlider(opts BehaviorOptions, tok *behaviorToken, p *Beha
 	if err != nil {
 		return err
 	}
-	shapeIndex, err := behaviorRandomInt(opts.Rand, 0, len(sliderShapeKinds)-1)
+	shapeIndex, err := behaviorRandomInt(opts.Rand, 0, len(sliderShapePool)-1)
 	if err != nil {
 		return err
 	}
-	mask, err := imageengine.NewShapeMask(sliderShapeKinds[shapeIndex], bitmapPieceSize, 7, engine.Limits)
-	if err != nil {
-		return err
-	}
-	// Optional small mask spin keeps irregular cutouts less template-like without
-	// changing the horizontal drag UX.
-	spinDeg, err := behaviorRandomInt(opts.Rand, -12, 12)
-	if err != nil {
-		return err
-	}
-	if spinDeg != 0 {
-		rotated, rotErr := imageengine.RotateScale(mask.Alpha, float64(spinDeg), 1, engine.Limits)
-		if rotErr == nil && rotated != nil {
-			// Rebuild a square alpha mask centered on the rotated silhouette.
-			size := bitmapPieceSize
-			spun := image.NewAlpha(image.Rect(0, 0, size, size))
-			at := image.Pt((size-rotated.Bounds().Dx())/2, (size-rotated.Bounds().Dy())/2)
-			for y := 0; y < rotated.Bounds().Dy(); y++ {
-				for x := 0; x < rotated.Bounds().Dx(); x++ {
-					dx, dy := at.X+x, at.Y+y
-					if dx < 0 || dy < 0 || dx >= size || dy >= size {
-						continue
-					}
-					_, _, _, a := rotated.At(rotated.Bounds().Min.X+x, rotated.Bounds().Min.Y+y).RGBA()
-					if a > 0 {
-						spun.SetAlpha(dx, dy, color.Alpha{A: uint8(a >> 8)})
-					}
-				}
-			}
-			mask = &imageengine.ShapeMask{Kind: mask.Kind, Alpha: spun, Padding: mask.Padding}
+	makeMask := func(index int) (*imageengine.ShapeMask, error) {
+		spin, err := behaviorRandomInt(opts.Rand, -12, 12)
+		if err != nil {
+			return nil, err
 		}
+		return imageengine.NewTiltedShapeMask(sliderShapePool[index], bitmapPieceSize, 7, spin, engine.Limits)
+	}
+	mask, err := makeMask(shapeIndex)
+	if err != nil {
+		return err
 	}
 
 	travel := bitmapWidth - bitmapPieceSize
 	const margin = 12
+	const firstX = bitmapPieceSize + 20
+	const lastX = bitmapWidth - bitmapPieceSize - margin
 	var targetX, targetY, startY, trackAngle int
 	placed := false
 	for attempt := 0; attempt < 32; attempt++ {
-		tx, err := behaviorRandomInt(opts.Rand, bitmapPieceSize+28, bitmapWidth-bitmapPieceSize-12)
+		tx, err := behaviorRandomInt(opts.Rand, firstX, lastX)
 		if err != nil {
 			return err
 		}
@@ -121,7 +92,7 @@ func populateBitmapShapeSlider(opts BehaviorOptions, tok *behaviorToken, p *Beha
 	}
 	if !placed {
 		// Safe horizontal fallback when random tilt cannot fit.
-		tx, err := behaviorRandomInt(opts.Rand, bitmapPieceSize+28, bitmapWidth-bitmapPieceSize-12)
+		tx, err := behaviorRandomInt(opts.Rand, firstX, lastX)
 		if err != nil {
 			return err
 		}
@@ -136,14 +107,35 @@ func populateBitmapShapeSlider(opts BehaviorOptions, tok *behaviorToken, p *Beha
 	if err != nil {
 		return err
 	}
-	if err := imageengine.DrawSlot(background, image.Pt(targetX, targetY), mask, color.RGBA{R: 12, G: 18, B: 28, A: 155}, color.RGBA{R: 255, G: 255, B: 255, A: 235}, 3); err != nil {
+	// Keep both cutouts on the same drag path, at least one piece apart.
+	// The two masks share a style, but always have different silhouettes.
+	const span = lastX - firstX + 1
+	offset, err := behaviorRandomInt(opts.Rand, bitmapPieceSize, span-bitmapPieceSize)
+	if err != nil {
+		return err
+	}
+	neighbor, err := behaviorRandomInt(opts.Rand, 0, 1)
+	if err != nil {
+		return err
+	}
+	otherMask, err := makeMask((shapeIndex + len(sliderShapePool) + 2*neighbor - 1) % len(sliderShapePool))
+	if err != nil {
+		return err
+	}
+	otherX := firstX + (targetX-firstX+offset)%span
+	otherY := startY + int(math.Round(float64(otherX)*math.Tan(float64(trackAngle)*math.Pi/180)))
+	fill, stroke := color.RGBA{R: 19, G: 29, B: 51, A: 218}, color.RGBA{R: 255, G: 255, B: 255, A: 245}
+	if err := imageengine.DrawSlot(background, image.Pt(targetX, targetY), mask, fill, stroke, 3); err != nil {
+		return err
+	}
+	if err := imageengine.DrawSlot(background, image.Pt(otherX, otherY), otherMask, fill, stroke, 3); err != nil {
 		return err
 	}
 	pieceCanvas, err := engine.NewCanvas(bitmapPieceSize, bitmapPieceSize, color.Transparent)
 	if err != nil {
 		return err
 	}
-	if err := imageengine.DrawSlot(pieceCanvas.Image(), image.Point{}, mask, color.Transparent, color.RGBA{R: 255, G: 255, B: 255, A: 245}, 3); err != nil {
+	if err := imageengine.DrawSlot(pieceCanvas.Image(), image.Point{}, mask, color.Transparent, stroke, 3); err != nil {
 		return err
 	}
 	if err := pieceCanvas.DrawLayer(piece, image.Point{}, 255); err != nil {
@@ -170,7 +162,7 @@ func populateBitmapShapeSlider(opts BehaviorOptions, tok *behaviorToken, p *Beha
 	// piece_y is the START top (value=0); clients apply track_angle while sliding right.
 	p.Width, p.Height, p.PieceSize, p.PieceY = bitmapWidth, bitmapHeight, bitmapPieceSize, startY
 	p.TrackAngle = trackAngle
-	p.Shape = string(sliderShapeKinds[shapeIndex])
+	p.Shape = string(sliderShapePool[shapeIndex])
 	p.Track = trackPresentation(tok)
 	return nil
 }
@@ -201,7 +193,6 @@ func populateBitmapRotate(opts BehaviorOptions, tok *behaviorToken, p *BehaviorP
 	if err != nil {
 		return err
 	}
-	drawRotationLandmarks(background, 112)
 	hiddenRotation, err := behaviorRandomInt(opts.Rand, 30, 330)
 	if err != nil {
 		return err
@@ -211,10 +202,7 @@ func populateBitmapRotate(opts BehaviorOptions, tok *behaviorToken, p *BehaviorP
 	if err != nil {
 		return err
 	}
-	if err := rotateBitmapRegion(background, 112, hiddenRotation, engine.Limits); err != nil {
-		return err
-	}
-	uri, err := imageengine.PNGDataURI(background, engine.Limits)
+	uri, err := rotatedBitmapURI(background, 112, hiddenRotation, engine.Limits)
 	if err != nil {
 		return err
 	}
@@ -232,7 +220,6 @@ func populateBitmapAngle(opts BehaviorOptions, tok *behaviorToken, p *BehaviorPr
 	if err != nil {
 		return err
 	}
-	drawRotationLandmarks(background, 164)
 	hiddenRotation, err := behaviorRandomInt(opts.Rand, 30, 330)
 	if err != nil {
 		return err
@@ -242,10 +229,7 @@ func populateBitmapAngle(opts BehaviorOptions, tok *behaviorToken, p *BehaviorPr
 	if err != nil {
 		return err
 	}
-	if err := rotateBitmapRegion(background, 220, hiddenRotation, engine.Limits); err != nil {
-		return err
-	}
-	uri, err := imageengine.PNGDataURI(background, engine.Limits)
+	uri, err := rotatedBitmapURI(background, 220, hiddenRotation, engine.Limits)
 	if err != nil {
 		return err
 	}
@@ -317,42 +301,7 @@ func renderBitmapBackground(engine *imageengine.Engine, width, height int) (*ima
 	if engine == nil {
 		return nil, fmt.Errorf("captcha: nil bitmap engine")
 	}
-	from, err := randomBitmapColor(engine, 34, 116)
-	if err != nil {
-		return nil, err
-	}
-	to, err := randomBitmapColor(engine, 112, 214)
-	if err != nil {
-		return nil, err
-	}
-	base, err := (imageengine.GradientBackground{From: from, To: to}).Render(engine, width, height)
-	if err != nil {
-		return nil, err
-	}
-	dst := image.NewRGBA(base.Bounds())
-	draw.Draw(dst, dst.Bounds(), base, base.Bounds().Min, draw.Src)
-	for i := 0; i < 18; i++ {
-		x, err := imageengine.RandomInt(engine.Random, -width/4, width+width/4)
-		if err != nil {
-			return nil, err
-		}
-		y, err := imageengine.RandomInt(engine.Random, -height/4, height+height/4)
-		if err != nil {
-			return nil, err
-		}
-		radius, err := imageengine.RandomInt(engine.Random, 10, 44)
-		if err != nil {
-			return nil, err
-		}
-		shade, err := randomBitmapColor(engine, 80, 235)
-		if err != nil {
-			return nil, err
-		}
-		shade.A = 54
-		drawSoftCircle(dst, x, y, radius, shade)
-	}
-	drawOrientationMark(dst)
-	return dst, nil
+	return sceneCanvas(engine, width, height, 0)
 }
 
 func randomBitmapColor(engine *imageengine.Engine, min, max int) (color.RGBA, error) {
@@ -367,35 +316,24 @@ func randomBitmapColor(engine *imageengine.Engine, min, max int) (color.RGBA, er
 	return color.RGBA{R: values[0], G: values[1], B: values[2], A: 255}, nil
 }
 
-func drawSoftCircle(dst *image.RGBA, cx, cy, radius int, shade color.RGBA) {
-	for y := cy - radius; y <= cy+radius; y++ {
-		for x := cx - radius; x <= cx+radius; x++ {
-			if !image.Pt(x, y).In(dst.Bounds()) {
-				continue
-			}
-			distance := math.Hypot(float64(x-cx), float64(y-cy))
-			if distance > float64(radius) {
-				continue
-			}
-			alpha := uint8(float64(shade.A) * (1 - distance/float64(radius)))
-			over := shade
-			over.A = alpha
-			draw.Draw(dst, image.Rect(x, y, x+1, y+1), &image.Uniform{C: over}, image.Point{}, draw.Over)
-		}
-	}
-}
-
+// Only the rotation puzzles get a direction cue. Composite both tones over
+// the opaque scene instead of storing straight-alpha colors in an RGBA image.
 func drawOrientationMark(dst *image.RGBA) {
 	b := dst.Bounds()
-	cx := b.Min.X + b.Dx()/2
-	top := b.Min.Y + maxBehavior(10, b.Dy()/12)
-	mark := color.RGBA{R: 255, G: 255, B: 255, A: 165}
-	for y := 0; y < maxBehavior(12, b.Dy()/9); y++ {
+	cx, cy := b.Min.X+b.Dx()/2, b.Min.Y+b.Dy()/2
+	height := min(24, b.Dy()/9)
+	top := cy - 2*height
+	for y := 0; y < height+height/2; y++ {
 		half := y / 2
-		for x := cx - half; x <= cx+half; x++ {
-			if image.Pt(x, top+y).In(b) {
-				dst.Set(x, top+y, mark)
+		if y >= height {
+			half = height / 5
+		}
+		for dx := -half; dx <= half; dx++ {
+			c := color.RGBA{R: 16, G: 43, B: 64, A: 230}
+			if abs(dx) >= half-1 || (y >= height-2 && abs(dx) > height/5-2) || y >= height+height/2-2 {
+				c = color.RGBA{R: 255, G: 255, B: 255, A: 240}
 			}
+			over(dst, cx+dx, top+y, c)
 		}
 	}
 }
@@ -406,41 +344,60 @@ func drawRotationLandmarks(dst *image.RGBA, diameter int) {
 	}
 	b := dst.Bounds()
 	cx, cy := b.Min.X+b.Dx()/2, b.Min.Y+b.Dy()/2
-	radius := diameter / 2
-	line := color.RGBA{R: 255, G: 255, B: 255, A: 205}
-	accent := color.RGBA{R: 18, G: 52, B: 74, A: 185}
-	for offset := -2; offset <= 2; offset++ {
-		for x := cx - radius - 18; x <= cx+radius+18; x++ {
-			y := cy + (x-cx)/4 + offset
-			if image.Pt(x, y).In(b) {
-				dst.Set(x, y, line)
-			}
+	span := diameter/2 + 18
+	for offset := -3; offset <= 3; offset++ {
+		c := color.RGBA{R: 255, G: 255, B: 255, A: 225}
+		if abs(offset) >= 2 {
+			c = color.RGBA{R: 18, G: 48, B: 70, A: 182}
 		}
+		drawLine(dst, cx-span, cy-span/4+offset, cx+span, cy+span/4+offset, c)
 	}
-	arrowTop := cy - radius/2
-	for y := 0; y < maxBehavior(18, diameter/7); y++ {
-		half := y / 2
-		for x := cx - half; x <= cx+half; x++ {
-			if image.Pt(x, arrowTop+y).In(b) {
-				dst.Set(x, arrowTop+y, accent)
-			}
-		}
+	drawOrientationMark(dst)
+}
+
+func rotatedBitmapURI(dst *image.RGBA, size, angle int, limits imageengine.Limits) (string, error) {
+	drawRotationLandmarks(dst, size)
+	if err := rotateBitmapRegion(dst, size, angle, limits); err != nil {
+		return "", err
 	}
+	// Interpolation adds many near-identical colors. Quantize after rotating
+	// and reserve room for the data URI prefix and base64 padding.
+	const maxPNG = ((64 << 10) - len("data:image/png;base64,")) / 4 * 3
+	if limits.MaxEncodedBytes <= 0 || limits.MaxEncodedBytes > maxPNG {
+		limits.MaxEncodedBytes = maxPNG
+	}
+	return imageengine.PNGDataURI(quantizeSelectionImage(dst), limits)
 }
 
 func rotateBitmapRegion(dst *image.RGBA, size, angle int, limits imageengine.Limits) error {
 	b := dst.Bounds()
-	rect := image.Rect((b.Dx()-size)/2, (b.Dy()-size)/2, (b.Dx()+size)/2, (b.Dy()+size)/2)
-	crop := image.NewRGBA(image.Rect(0, 0, size, size))
-	draw.Draw(crop, crop.Bounds(), dst, rect.Min, draw.Src)
-	rotated, err := imageengine.RotateScale(crop, float64(angle), 1, limits)
+	if size <= 0 || size > min(b.Dx(), b.Dy()) {
+		return imageengine.ErrInvalidDimensions
+	}
+	origin := b.Min.Add(image.Pt((b.Dx()-size)/2, (b.Dy()-size)/2))
+	rect := image.Rectangle{Min: origin, Max: origin.Add(image.Pt(size, size))}
+	rotated, err := imageengine.RotateScale(dst.SubImage(rect), float64(angle), 1, limits)
 	if err != nil {
 		return err
 	}
+	// Keep the stationary plate outside the moving disc. For the full-image
+	// dial the exterior is a quiet matte, not unrotated fragments of the scene.
+	if rect == b {
+		draw.Draw(dst, b, image.NewUniform(sceneColor(0xf0f0fc)), image.Point{}, draw.Src)
+	}
+	mask := image.NewAlpha(image.Rect(0, 0, size, size))
+	radius := float64(size) / 2
+	for y := 0; y < size; y++ {
+		for x := 0; x < size; x++ {
+			d := math.Hypot(float64(x)+.5-radius, float64(y)+.5-radius)
+			mask.Pix[y*mask.Stride+x] = uint8(255 * min(1, max(0, radius+.5-d)))
+		}
+	}
 	offset := image.Pt((rotated.Bounds().Dx()-size)/2, (rotated.Bounds().Dy()-size)/2)
-	draw.Draw(dst, rect, rotated, offset, draw.Src)
+	draw.DrawMask(dst, rect, rotated, offset, mask, image.Point{}, draw.Over)
 	return nil
 }
+
 func displaceBitmapStrip(dst *image.RGBA, percent int) {
 	// Match the restore strip's 5%..95% by 35.45%..64.55% crop.
 	b := dst.Bounds()

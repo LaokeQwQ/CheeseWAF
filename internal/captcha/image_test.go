@@ -2,10 +2,27 @@ package captcha
 
 import (
 	"encoding/json"
+	"image"
+	"image/color"
+	mrand "math/rand"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestImageDefaultsAndCompactCards(t *testing.T) {
+	if got := normalizeImageOptions(ImageOptions{}).Length; got != 4 {
+		t.Fatalf("default code length = %d", got)
+	}
+	for n := 4; n <= 8; n++ {
+		if got := normalizeImageOptions(ImageOptions{Length: n}).Length; got != n {
+			t.Fatalf("explicit length %d changed to %d", n, got)
+		}
+	}
+	if url, err := renderImageCaptcha(120, 48, "0123", "compact-card"); err != nil || !strings.HasPrefix(url, "data:image/png;base64,") {
+		t.Fatalf("compact card failed: %v", err)
+	}
+}
 
 func TestImageRejectsOversizedTokenAndAnswer(t *testing.T) {
 	opts := ImageOptions{Secret: "image-test-secret", ClientKey: "client"}
@@ -71,6 +88,35 @@ func TestImageChallengeVerifiesAnswerAndRendersAudio(t *testing.T) {
 	}
 	if _, ok, err := RenderImageAudio(expired, challenge.Token); err != nil || ok {
 		t.Fatalf("expected expired audio token to fail, ok=%v err=%v", ok, err)
+	}
+}
+
+func TestImageDigitsKeepSpaceBetweenCells(t *testing.T) {
+	rng := mrand.New(mrand.NewSource(11))
+	for _, size := range []image.Point{{18, 60}, {34, 86}, {54, 60}, {146, 260}} {
+		canvas := image.NewRGBA(image.Rect(0, 0, size.X+4, size.Y+4))
+		cell := canvas.Bounds().Inset(2)
+		for digit := 0; digit <= 9; digit++ {
+			for i := 0; i < 12; i++ {
+				clear(canvas.Pix)
+				drawDigitNoisy(canvas, digit, cell, color.RGBA{A: 255}, rng)
+				ink := 0
+				for y := 0; y < size.Y+4; y++ {
+					for x := 0; x < size.X+4; x++ {
+						if canvas.RGBAAt(x, y).A == 0 {
+							continue
+						}
+						if !image.Pt(x, y).In(cell.Inset(1)) {
+							t.Fatalf("digit %d escapes %v inset", digit, size)
+						}
+						ink++
+					}
+				}
+				if ink < 40 {
+					t.Fatalf("digit %d has too little ink in %v", digit, size)
+				}
+			}
+		}
 	}
 }
 

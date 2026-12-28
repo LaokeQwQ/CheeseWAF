@@ -33,14 +33,17 @@ const (
 )
 
 type loginCAPTCHAState struct {
-	mu            sync.Mutex
-	proofs        map[string]loginCAPTCHAProofState
-	receipts      map[string]loginCAPTCHAReceiptState
-	loginFailures map[string]loginFailureState
-	loginSlots    chan struct{}
-	loginBodies   map[string]int
-	issuance      loginCAPTCHAIssuanceState
-	nextPrune     time.Time
+	mu             sync.Mutex
+	proofs         map[string]loginCAPTCHAProofState
+	receipts       map[string]loginCAPTCHAReceiptState
+	loginFailures  map[string]loginFailureState
+	loginSlots     chan struct{}
+	loginBodies    map[string]int
+	issuance       loginCAPTCHAIssuanceState
+	issueRequests  loginCAPTCHARequestWindow
+	verifyRequests loginCAPTCHARequestWindow
+	cooldowns      map[string]loginCAPTCHACooldown
+	nextPrune      time.Time
 }
 
 // AuthState groups ephemeral authentication state so multiple handlers can
@@ -73,14 +76,17 @@ func ApplyAuthState(h *Handler, state *AuthState) {
 }
 
 type loginCAPTCHAProofState struct {
-	Owner   string
-	Peer    string
-	Status  loginCAPTCHAProofStatus
-	Expires time.Time
-	IssueID uint64
+	Owner     string
+	Peer      string
+	Status    loginCAPTCHAProofStatus
+	Expires   time.Time
+	Issued    time.Time
+	IssueID   uint64
+	GroupSize int
 }
 
 type loginCAPTCHAReceiptState struct {
+	Subject string
 	Owner   string
 	Peer    string
 	Created time.Time
@@ -146,6 +152,7 @@ type loginCAPTCHAIssuanceRate struct {
 func newLoginCAPTCHAState() *loginCAPTCHAState {
 	return &loginCAPTCHAState{
 		proofs:        map[string]loginCAPTCHAProofState{},
+		cooldowns:     make(map[string]loginCAPTCHACooldown),
 		receipts:      map[string]loginCAPTCHAReceiptState{},
 		loginFailures: map[string]loginFailureState{},
 		loginSlots:    make(chan struct{}, loginMaxConcurrentAttempts),
@@ -220,9 +227,11 @@ func (s *loginCAPTCHAState) releaseLoginSlot() {
 }
 
 func (h *Handler) loginCAPTCHATracker() *loginCAPTCHAState {
-	if h.LoginCAPTCHAState == nil {
-		h.LoginCAPTCHAState = newLoginCAPTCHAState()
-	}
+	h.loginCAPTCHAStateOnce.Do(func() {
+		if h.LoginCAPTCHAState == nil {
+			h.LoginCAPTCHAState = newLoginCAPTCHAState()
+		}
+	})
 	return h.LoginCAPTCHAState
 }
 
@@ -277,7 +286,7 @@ func (s *loginCAPTCHAState) registerProofsForClient(owner, peer string, keys []s
 		}
 	}
 	for key := range unique {
-		s.proofs[key] = loginCAPTCHAProofState{Owner: owner, Peer: peer, Status: loginCAPTCHAProofPending, Expires: expires}
+		s.proofs[key] = loginCAPTCHAProofState{Owner: owner, Peer: peer, Status: loginCAPTCHAProofPending, Issued: now, Expires: expires, GroupSize: len(unique)}
 	}
 	return true
 }
@@ -292,6 +301,9 @@ func (s *loginCAPTCHAState) reserveIssuance(owner, peer string, proofSlots int, 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.maybePruneLocked(now)
+	if s.cooldowns[owner].until.After(now) {
+		return 0, false
+	}
 	s.pruneExpiredIssuanceReservationsLocked(now)
 
 	state := &s.issuance
@@ -383,7 +395,7 @@ func (s *loginCAPTCHAState) stageIssuance(id uint64, keys []string, expires, now
 		}
 		return false
 	}
-	if _, ok = s.issuance.rates[id]; !ok {
+	if _, ok = s.issuance.rates[id]; !ok || s.cooldowns[reservation.owner].until.After(now) {
 		return false
 	}
 	unique := make(map[string]struct{}, len(keys))
@@ -431,7 +443,7 @@ func (s *loginCAPTCHAState) stageIssuance(id uint64, keys []string, expires, now
 	for key := range unique {
 		s.proofs[key] = loginCAPTCHAProofState{
 			Owner: reservation.owner, Peer: reservation.peer, Status: loginCAPTCHAProofPending,
-			Expires: expires, IssueID: id,
+			Issued: now, Expires: expires, IssueID: id, GroupSize: len(unique),
 		}
 	}
 	reservation.staged = true
@@ -562,43 +574,76 @@ func decrementLoginCAPTCHACounter(counts map[string]int, key string) {
 }
 
 func (s *loginCAPTCHAState) reserveProofs(keys []string, now time.Time) bool {
+	_, ok := s.claimProofs(keys, now)
+	return ok
+}
+
+// Claim only a complete, delivered challenge. In particular, a slider and
+// its accompanying PoW move from pending to verifying together or not at all.
+func (s *loginCAPTCHAState) claimProofs(keys []string, now time.Time) (time.Time, bool) {
+	if s == nil || len(keys) == 0 || len(keys) > loginCAPTCHAProofPerClient {
+		return time.Time{}, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.maybePruneLocked(now)
+	first, ok := s.proofGroupLocked(keys, loginCAPTCHAProofPending, now)
+	if !ok || s.cooldowns[first.Owner].until.After(now) {
+		return time.Time{}, false
+	}
+	for _, key := range keys {
+		proof := s.proofs[key]
+		proof.Status = loginCAPTCHAProofVerifying
+		s.proofs[key] = proof
+	}
+	return first.Issued, true
+}
+
+// A combined challenge moves as one unit, regardless of payload field order.
+// Check every key before changing any state at either end of verification.
+func (s *loginCAPTCHAState) proofGroupLocked(keys []string, status loginCAPTCHAProofStatus, now time.Time) (loginCAPTCHAProofState, bool) {
+	first := s.proofs[keys[0]]
+	if first.GroupSize != len(keys) || s.issuance.reservations[first.IssueID] != nil {
+		return loginCAPTCHAProofState{}, false
+	}
+	unique := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		proof, exists := s.proofs[key]
+		if !exists || !proof.Expires.After(now) || proof.Status != status ||
+			proof.IssueID != first.IssueID || proof.Owner != first.Owner || proof.Peer != first.Peer || proof.GroupSize != len(keys) {
+			return loginCAPTCHAProofState{}, false
+		}
+		unique[key] = struct{}{}
+	}
+	return first, len(unique) == len(keys)
+}
+
+func (s *loginCAPTCHAState) finishProofs(keys []string, success bool, now time.Time) bool {
+	return s.completeProofs(keys, success, nil, now)
+}
+
+// Provider outages consume the pending challenge without penalizing the user.
+func (s *loginCAPTCHAState) completeProofs(keys []string, success bool, serviceErr error, now time.Time) bool {
 	if s == nil || len(keys) == 0 {
 		return false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.maybePruneLocked(now)
-	unique := make(map[string]struct{}, len(keys))
+	first, ok := s.proofGroupLocked(keys, loginCAPTCHAProofVerifying, now)
+	if !ok {
+		return false
+	}
 	for _, key := range keys {
-		state, exists := s.proofs[key]
-		if key == "" || !exists || !state.Expires.After(now) || state.Status != loginCAPTCHAProofPending {
-			return false
-		}
-		unique[key] = struct{}{}
+		proof := s.proofs[key]
+		proof.Status = loginCAPTCHAProofUsed
+		s.proofs[key] = proof
 	}
-	for key := range unique {
-		state := s.proofs[key]
-		state.Status = loginCAPTCHAProofVerifying
-		s.proofs[key] = state
+	if serviceErr != nil || s.cooldowns[first.Owner].until.After(now) {
+		return false
 	}
-	return true
-}
-
-func (s *loginCAPTCHAState) finishProofs(keys []string, _ bool, now time.Time) {
-	if s == nil || len(keys) == 0 {
-		return
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.maybePruneLocked(now)
-	for _, key := range keys {
-		state, exists := s.proofs[key]
-		if !exists || state.Status != loginCAPTCHAProofVerifying {
-			continue
-		}
-		state.Status = loginCAPTCHAProofUsed
-		s.proofs[key] = state
-	}
+	s.recordCAPTCHAResultLocked(first.Owner, success, now)
+	return success
 }
 
 func (s *loginCAPTCHAState) storeReceipt(receipt string, expires time.Time, now time.Time) bool {
@@ -607,6 +652,10 @@ func (s *loginCAPTCHAState) storeReceipt(receipt string, expires time.Time, now 
 }
 
 func (s *loginCAPTCHAState) storeReceiptForClient(owner, peer, receipt string, expires time.Time, now time.Time) bool {
+	return s.storeReceiptForSubject(owner, peer, "", receipt, expires, now)
+}
+
+func (s *loginCAPTCHAState) storeReceiptForSubject(owner, peer, subject, receipt string, expires, now time.Time) bool {
 	owner = strings.TrimSpace(owner)
 	peer = strings.TrimSpace(peer)
 	if s == nil || owner == "" || peer == "" || receipt == "" || !expires.After(now) {
@@ -615,37 +664,43 @@ func (s *loginCAPTCHAState) storeReceiptForClient(owner, peer, receipt string, e
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.maybePruneLocked(now)
-	ownerCount := 0
-	oldestKey := ""
-	var oldestCreated time.Time
-	for key, state := range s.receipts {
-		if state.Owner == owner {
+	if s.cooldowns[owner].until.After(now) {
+		return false
+	}
+	ownerCount, peerCount := 0, 0
+	oldest, replace := "", ""
+	for key, entry := range s.receipts {
+		if !entry.Expires.After(now) {
+			delete(s.receipts, key)
+			continue
+		}
+		if entry.Peer == peer {
+			peerCount++
+		}
+		if entry.Owner == owner {
 			ownerCount++
-			if oldestKey == "" || state.Created.Before(oldestCreated) {
-				oldestKey = key
-				oldestCreated = state.Created
+			if subject != "" && entry.Subject == subject {
+				replace = key
+			}
+			if oldest == "" || entry.Created.Before(s.receipts[oldest].Created) {
+				oldest = key
 			}
 		}
 	}
-	if ownerCount >= loginCAPTCHAReceiptPerClient && oldestKey != "" {
-		delete(s.receipts, oldestKey)
+	// Replace a prior receipt only after capacity checks have succeeded.
+	if replace == "" && ownerCount >= loginCAPTCHAReceiptPerClient {
+		replace = oldest
 	}
-	peerCount := 0
-	for _, state := range s.receipts {
-		if state.Peer == peer {
-			peerCount++
-		}
+	if replace != "" && s.receipts[replace].Peer == peer {
+		peerCount--
 	}
-	if peerCount >= loginCAPTCHAReceiptPerPeer {
+	if peerCount >= loginCAPTCHAReceiptPerPeer || (replace == "" && len(s.receipts) >= loginCAPTCHAReceiptCapacity) {
 		return false
 	}
-	if len(s.receipts) >= loginCAPTCHAReceiptCapacity {
-		s.pruneLocked(now)
-		if len(s.receipts) >= loginCAPTCHAReceiptCapacity {
-			return false
-		}
+	if replace != "" {
+		delete(s.receipts, replace)
 	}
-	s.receipts[loginCAPTCHAFingerprint(receipt)] = loginCAPTCHAReceiptState{Owner: owner, Peer: peer, Created: now, Expires: expires}
+	s.receipts[loginCAPTCHAFingerprint(receipt)] = loginCAPTCHAReceiptState{Owner: owner, Peer: peer, Subject: subject, Created: now, Expires: expires}
 	return true
 }
 
@@ -664,7 +719,7 @@ func (s *loginCAPTCHAState) consumeReceiptForClient(owner, peer, receipt string,
 		delete(s.receipts, key)
 		return false
 	}
-	if state.Owner != owner || state.Peer != peer {
+	if state.Owner != owner || state.Peer != peer || s.cooldowns[owner].until.After(now) {
 		return false
 	}
 	delete(s.receipts, key)
@@ -743,6 +798,11 @@ func (s *loginCAPTCHAState) pruneLocked(now time.Time) {
 	for key, state := range s.receipts {
 		if !state.Expires.After(now) {
 			delete(s.receipts, key)
+		}
+	}
+	for owner, entry := range s.cooldowns {
+		if !entry.expires.After(now) {
+			delete(s.cooldowns, owner)
 		}
 	}
 	for key, state := range s.loginFailures {

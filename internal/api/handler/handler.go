@@ -89,6 +89,7 @@ type Handler struct {
 	CWEDPDownload         consumer.Executor
 	CRPActivation         CRPActivationExecutor
 	LoginCAPTCHAState     *loginCAPTCHAState
+	loginCAPTCHAStateOnce sync.Once
 	Passkey               *passkey.Service
 	PasskeyStore          passkey.Store
 	// passkeyMu guards Passkey: the system API can rebuild it after the console
@@ -887,20 +888,22 @@ func (h *Handler) LoginOptions(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (h *Handler) LoginCAPTCHA(w http.ResponseWriter, r *http.Request) {
+	if !h.allowLoginCAPTCHARequest(w, r, false) {
+		return
+	}
 	login := h.loginConfig()
 	if !login.CAPTCHA.Enabled {
 		writeData(w, map[string]any{"enabled": false})
 		return
 	}
 	var req dto.CAPTCHAChallengeRequest
-	if !decodeOptional(w, r, &req, loginCAPTCHAJSONBodyLimit, "invalid captcha request") {
+	if !decodeLoginCAPTCHA(w, r, &req, "invalid captcha request") {
 		return
 	}
 	if loginCaptchaProvider(login.CAPTCHA) == "cap" {
 		h.issueCapLoginCAPTCHA(w, r, login)
 		return
 	}
-	mode := loginCaptchaRequestedMode(login.CAPTCHA, req.Mode)
 	secret := h.loginCaptchaSecret()
 	if secret == "" {
 		writeError(w, http.StatusInternalServerError, "CAPTCHA_SECRET_UNAVAILABLE", "captcha signing secret is unavailable")
@@ -908,10 +911,14 @@ func (h *Handler) LoginCAPTCHA(w http.ResponseWriter, r *http.Request) {
 	}
 	owner, peer, ok := h.loginCaptchaQuotaIdentity(w, r)
 	if !ok {
-		writeError(w, http.StatusServiceUnavailable, "CAPTCHA_CAPACITY_REACHED", "captcha service is temporarily busy")
+		writeLoginCAPTCHARetry(w, http.StatusServiceUnavailable, time.Second)
 		return
 	}
+	now := h.nowUTC()
+	tracker := h.loginCAPTCHATracker()
+	mode := h.loginCAPTCHARequestMode(r, login.CAPTCHA, req.Mode, owner, true, now)
 	clientKey := loginCaptchaClientKey(r) + "\n" + owner
+	scope := loginCAPTCHAScope(r, clientKey, login.CAPTCHA, mode)
 	response := map[string]any{"enabled": true, "mode": mode}
 	requiresPoW := loginCAPTCHARequiresPowForMode(login.CAPTCHA, mode)
 	proofSlots := 0
@@ -921,11 +928,9 @@ func (h *Handler) LoginCAPTCHA(w http.ResponseWriter, r *http.Request) {
 	if mode == "slider" {
 		proofSlots++
 	}
-	now := h.nowUTC()
-	tracker := h.loginCAPTCHATracker()
 	reservation, reserved := tracker.reserveIssuance(owner, peer, proofSlots, now)
 	if !reserved {
-		writeError(w, http.StatusServiceUnavailable, "CAPTCHA_CAPACITY_REACHED", "captcha service is temporarily busy")
+		tracker.writeIssueLimit(w, owner, peer, now)
 		return
 	}
 	committed := false
@@ -937,47 +942,29 @@ func (h *Handler) LoginCAPTCHA(w http.ResponseWriter, r *http.Request) {
 
 	proofKeys := make([]string, 0, proofSlots)
 	if requiresPoW {
-		challenge, err := captcha.NewChallenge(captcha.Options{
-			Secret:    secret,
-			Purpose:   "admin-login",
-			ClientKey: clientKey,
-			Path:      "admin-login",
-			MaxNumber: loginCAPTCHAPowMaxForMode(login.CAPTCHA, mode),
-			TTL:       login.CAPTCHA.TTL,
-		})
+		challenge, err := captcha.NewChallenge(h.loginPowOptions(clientKey, secret, login.CAPTCHA, mode))
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "CAPTCHA_ERROR", err.Error())
 			return
 		}
 		response["challenge"] = challenge
-		proofKeys = append(proofKeys, loginCAPTCHAFingerprint("pow", clientKey, challenge.Signature, challenge.Salt, challenge.Challenge))
+		proofKeys = append(proofKeys, loginCAPTCHAFingerprint("pow", scope, challenge.Signature, challenge.Salt, challenge.Challenge))
 	}
 	if mode == "slider" {
-		slider, err := captcha.NewSliderChallenge(captcha.SliderOptions{
-			Secret:    secret,
-			Purpose:   "admin-login-slider",
-			ClientKey: clientKey,
-			Path:      "admin-login",
-			TTL:       login.CAPTCHA.TTL,
-			Width:     login.CAPTCHA.Slider.Width,
-			Height:    login.CAPTCHA.Slider.Height,
-			PieceSize: login.CAPTCHA.Slider.PieceSize,
-			Tolerance: login.CAPTCHA.Slider.Tolerance,
-			MinDrag:   login.CAPTCHA.Slider.MinDrag,
-		})
+		slider, err := captcha.NewSliderChallenge(h.loginSliderOptions(clientKey, secret, login.CAPTCHA))
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "CAPTCHA_ERROR", err.Error())
 			return
 		}
 		response["slider"] = slider
-		proofKeys = append(proofKeys, loginCAPTCHAFingerprint("slider", clientKey, slider.Token))
+		proofKeys = append(proofKeys, loginCAPTCHAFingerprint("slider", scope, slider.Token))
 	}
 	if err := r.Context().Err(); err != nil {
 		return
 	}
 	now = h.nowUTC()
 	if !tracker.stageIssuance(reservation, proofKeys, now.Add(login.CAPTCHA.TTL), now) {
-		writeError(w, http.StatusServiceUnavailable, "CAPTCHA_CAPACITY_REACHED", "captcha service is temporarily busy")
+		tracker.writeIssueLimit(w, owner, peer, now)
 		return
 	}
 	if err := writeDataResult(w, response); err != nil {
@@ -990,56 +977,73 @@ func (h *Handler) LoginCAPTCHA(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) VerifyLoginCAPTCHA(w http.ResponseWriter, r *http.Request) {
+	if !h.allowLoginCAPTCHARequest(w, r, true) {
+		return
+	}
+	login := h.loginConfig()
+	if !login.CAPTCHA.Enabled {
+		writeError(w, http.StatusUnauthorized, "INVALID_CAPTCHA", "captcha verification failed")
+		return
+	}
 	var payload dto.CAPTCHAPayload
-	if !decodeOptional(w, r, &payload, loginCAPTCHAJSONBodyLimit, "invalid captcha payload") {
+	if !decodeLoginCAPTCHA(w, r, &payload, "invalid captcha payload") {
 		return
 	}
 	if accountidentity.ValidateUsername(payload.Username) != nil {
 		writeError(w, http.StatusBadRequest, "INVALID_CAPTCHA", "captcha verification failed")
 		return
 	}
-	login := h.loginConfig()
 	provider := loginCaptchaProvider(login.CAPTCHA)
-	if (provider == "cap" && strings.ToLower(strings.TrimSpace(payload.Provider)) != "cap") ||
-		(provider != "cap" && strings.EqualFold(strings.TrimSpace(payload.Provider), "cap")) {
-		writeError(w, http.StatusUnauthorized, "INVALID_CAPTCHA", "captcha verification failed")
-		return
-	}
-	mode := loginCaptchaPayloadMode(login.CAPTCHA, payload.Mode)
 	owner, peer, ok := h.loginCaptchaExistingQuotaIdentity(r)
-	if !ok {
+	if !ok || (provider == "cap") != strings.EqualFold(strings.TrimSpace(payload.Provider), "cap") {
 		writeError(w, http.StatusUnauthorized, "INVALID_CAPTCHA", "captcha verification failed")
 		return
 	}
+	tracker := h.loginCAPTCHATracker()
+	if wait := tracker.cooldown(owner, h.nowUTC()); wait > 0 {
+		writeLoginCAPTCHARetry(w, http.StatusTooManyRequests, wait)
+		return
+	}
+	mode := h.loginCAPTCHARequestMode(r, login.CAPTCHA, payload.Mode, owner, false, h.nowUTC())
+	var valid bool
 	if mode == "cap" {
-		valid, err := h.verifyLoginCapProof(r, login.CAPTCHA, &payload)
+		var err error
+		valid, err = h.verifyLoginCapProof(r, login.CAPTCHA, &payload)
 		if err != nil {
 			writeError(w, http.StatusServiceUnavailable, "CAPTCHA_UNAVAILABLE", "captcha verification is temporarily unavailable")
 			return
 		}
-		if !valid {
-			writeError(w, http.StatusUnauthorized, "INVALID_CAPTCHA", "captcha verification failed")
+	} else {
+		valid = h.verifyLoginCAPTCHAProof(r, login, mode, &payload)
+	}
+	if !valid {
+		if wait := tracker.cooldown(owner, h.nowUTC()); wait > 0 {
+			writeLoginCAPTCHARetry(w, http.StatusTooManyRequests, wait)
 			return
 		}
-	} else if !h.verifyLoginCAPTCHAProof(r, login, mode, &payload) {
 		writeError(w, http.StatusUnauthorized, "INVALID_CAPTCHA", "captcha verification failed")
 		return
 	}
-	clientKey, ok := h.loginCaptchaBoundClientKey(r)
-	if !ok {
-		writeError(w, http.StatusUnauthorized, "INVALID_CAPTCHA", "captcha verification failed")
+	if r.Context().Err() != nil {
 		return
 	}
-	receipt, expires, err := captcha.NewReceipt(h.loginCAPTCHAReceiptOptions(clientKey, login.CAPTCHA.TTL, payload.Username), mode)
+	clientKey := loginCaptchaClientKey(r) + "\n" + owner
+	scope := loginCAPTCHAScope(r, clientKey, login.CAPTCHA, mode)
+	options := h.loginCAPTCHAReceiptOptions(scope, login.CAPTCHA.TTL, payload.Username)
+	receipt, expires, err := captcha.NewReceipt(options, mode)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "CAPTCHA_RECEIPT_ERROR", err.Error())
 		return
 	}
-	if !h.loginCAPTCHATracker().storeReceiptForClient(owner, peer, receipt, expires, h.nowUTC()) {
-		writeError(w, http.StatusServiceUnavailable, "CAPTCHA_CAPACITY_REACHED", "captcha service is temporarily busy")
+	now := h.nowUTC()
+	if !tracker.storeReceiptForSubject(owner, peer, options.Subject, receipt, expires, now) {
+		writeLoginCAPTCHARetry(w, http.StatusServiceUnavailable, time.Second)
 		return
 	}
-	writeData(w, map[string]any{"valid": true, "receipt": receipt})
+	data := map[string]any{"valid": true, "receipt": receipt, "expires_in_ms": max(1, expires.Sub(now).Milliseconds())}
+	if err := writeDataResult(w, data); err != nil {
+		tracker.consumeReceiptForClient(owner, peer, receipt, h.nowUTC())
+	}
 }
 
 var loginDummyHash = func() []byte {
@@ -1211,7 +1215,11 @@ func (h *Handler) verifyLoginCAPTCHA(r *http.Request, payload *dto.CAPTCHAPayloa
 		(provider != "cap" && strings.EqualFold(strings.TrimSpace(payload.Provider), "cap")) {
 		return false
 	}
-	mode := loginCaptchaPayloadMode(login.CAPTCHA, payload.Mode)
+	owner, _, ok := h.loginCaptchaExistingQuotaIdentity(r)
+	if !ok {
+		return false
+	}
+	mode := h.loginCAPTCHARequestMode(r, login.CAPTCHA, payload.Mode, owner, false, h.nowUTC())
 	if payload.Receipt != "" {
 		return h.consumeLoginCAPTCHAReceipt(r, login, mode, payload.Receipt, payload.Username)
 	}
@@ -1221,52 +1229,42 @@ func (h *Handler) verifyLoginCAPTCHA(r *http.Request, payload *dto.CAPTCHAPayloa
 	return h.verifyLoginCAPTCHAProof(r, login, mode, payload)
 }
 
-func (h *Handler) verifyLoginCAPTCHAProof(r *http.Request, login config.ConsoleLoginConfig, mode string, payload *dto.CAPTCHAPayload) bool {
-	if payload == nil {
+func (h *Handler) verifyLoginCAPTCHAProof(r *http.Request, login config.ConsoleLoginConfig, mode string, payload *dto.CAPTCHAPayload) (success bool) {
+	if !login.CAPTCHA.Enabled || !loginCAPTCHAPayloadSizeAllowed(payload) || (mode != "pow" && mode != "slider") {
 		return false
 	}
 	secret := h.loginCaptchaSecret()
-	if secret == "" {
-		return false
-	}
-	if !loginCAPTCHAPayloadSizeAllowed(payload) {
-		return false
-	}
 	clientKey, ok := h.loginCaptchaBoundClientKey(r)
+	if secret == "" || !ok {
+		return false
+	}
+	scope := loginCAPTCHAScope(r, clientKey, login.CAPTCHA, mode)
+	proofKeys := make([]string, 0, 2)
+	if mode == "slider" {
+		if payload.Slider == nil || strings.TrimSpace(payload.Slider.Track) == "" {
+			return false
+		}
+		proofKeys = append(proofKeys, loginCAPTCHAFingerprint("slider", scope, payload.Slider.Token))
+	}
+	requiresPow := loginCAPTCHARequiresPowForMode(login.CAPTCHA, mode)
+	if requiresPow {
+		proofKeys = append(proofKeys, loginCAPTCHAFingerprint("pow", scope, payload.Signature, payload.Salt, payload.Challenge))
+	}
+	now := h.nowUTC()
+	tracker := h.loginCAPTCHATracker()
+	issued, ok := tracker.claimProofs(proofKeys, now)
 	if !ok {
 		return false
 	}
+	defer func() { success = tracker.finishProofs(proofKeys, success, h.nowUTC()) }()
 	if mode == "slider" {
-		if payload.Slider == nil {
+		// A gesture can only begin after delivery. Allow timer rounding and
+		// clock drift, but never accept a drag before the configured minimum.
+		elapsed := now.Sub(issued)
+		if !captcha.ValidSliderTiming(elapsed, login.CAPTCHA.Slider.MinDrag, payload.Slider.DragMS) {
 			return false
 		}
-		if strings.TrimSpace(payload.Slider.Track) == "" {
-			return false
-		}
-		now := h.nowUTC()
-		proofKey := loginCAPTCHAFingerprint("slider", clientKey, payload.Slider.Token)
-		tracker := h.loginCAPTCHATracker()
-		proofKeys := []string{proofKey}
-		if loginCAPTCHARequiresPowForMode(login.CAPTCHA, mode) {
-			proofKeys = append(proofKeys, loginCAPTCHAFingerprint("pow", clientKey, payload.Signature, payload.Salt, payload.Challenge))
-		}
-		if !tracker.reserveProofs(proofKeys, now) {
-			return false
-		}
-		success := false
-		defer func() { tracker.finishProofs(proofKeys, success, h.nowUTC()) }()
-		if !captcha.VerifySlider(captcha.SliderOptions{
-			Secret:    secret,
-			Purpose:   "admin-login-slider",
-			ClientKey: clientKey,
-			Path:      "admin-login",
-			TTL:       login.CAPTCHA.TTL,
-			Width:     login.CAPTCHA.Slider.Width,
-			Height:    login.CAPTCHA.Slider.Height,
-			PieceSize: login.CAPTCHA.Slider.PieceSize,
-			Tolerance: login.CAPTCHA.Slider.Tolerance,
-			MinDrag:   login.CAPTCHA.Slider.MinDrag,
-		}, captcha.SliderPayload{
+		if !captcha.VerifySlider(h.loginSliderOptions(clientKey, secret, login.CAPTCHA), captcha.SliderPayload{
 			Token:  payload.Slider.Token,
 			X:      payload.Slider.X,
 			DragMS: payload.Slider.DragMS,
@@ -1274,30 +1272,14 @@ func (h *Handler) verifyLoginCAPTCHAProof(r *http.Request, login config.ConsoleL
 		}) {
 			return false
 		}
-		if !loginCAPTCHARequiresPowForMode(login.CAPTCHA, mode) {
-			success = true
-			return true
-		}
-		if !verifyLoginCAPTCHAPow(clientKey, secret, login.CAPTCHA, mode, payload) {
-			return false
-		}
-		success = true
-		return true
 	}
-	now := h.nowUTC()
-	proofKey := loginCAPTCHAFingerprint("pow", clientKey, payload.Signature, payload.Salt, payload.Challenge)
-	tracker := h.loginCAPTCHATracker()
-	proofKeys := []string{proofKey}
-	if !tracker.reserveProofs(proofKeys, now) {
-		return false
-	}
-	success := false
-	defer func() { tracker.finishProofs(proofKeys, success, h.nowUTC()) }()
-	if !verifyLoginCAPTCHAPow(clientKey, secret, login.CAPTCHA, mode, payload) {
-		return false
-	}
-	success = true
-	return true
+	return !requiresPow || captcha.Verify(h.loginPowOptions(clientKey, secret, login.CAPTCHA, mode), captcha.Payload{
+		Algorithm: payload.Algorithm,
+		Challenge: payload.Challenge,
+		Number:    payload.Number,
+		Salt:      payload.Salt,
+		Signature: payload.Signature,
+	})
 }
 
 func loginCAPTCHAPayloadSizeAllowed(payload *dto.CAPTCHAPayload) bool {
@@ -1312,21 +1294,32 @@ func loginCAPTCHAPayloadSizeAllowed(payload *dto.CAPTCHAPayload) bool {
 	return len(payload.Slider.Token) <= loginCAPTCHAMaxTokenLength && len(payload.Slider.Track) <= loginCAPTCHAMaxTrackLength
 }
 
-func verifyLoginCAPTCHAPow(clientKey, secret string, cfg config.LoginCAPTCHAConfig, mode string, payload *dto.CAPTCHAPayload) bool {
-	return captcha.Verify(captcha.Options{
+func (h *Handler) loginPowOptions(clientKey, secret string, cfg config.LoginCAPTCHAConfig, mode string) captcha.Options {
+	return captcha.Options{
 		Secret:    secret,
 		Purpose:   "admin-login",
 		ClientKey: clientKey,
 		Path:      "admin-login",
 		MaxNumber: loginCAPTCHAPowMaxForMode(cfg, mode),
 		TTL:       cfg.TTL,
-	}, captcha.Payload{
-		Algorithm: payload.Algorithm,
-		Challenge: payload.Challenge,
-		Number:    payload.Number,
-		Salt:      payload.Salt,
-		Signature: payload.Signature,
-	})
+		Now:       h.nowUTC,
+	}
+}
+
+func (h *Handler) loginSliderOptions(clientKey, secret string, cfg config.LoginCAPTCHAConfig) captcha.SliderOptions {
+	return captcha.SliderOptions{
+		Secret:    secret,
+		Purpose:   "admin-login-slider",
+		ClientKey: clientKey,
+		Path:      "admin-login",
+		TTL:       cfg.TTL,
+		Width:     cfg.Slider.Width,
+		Height:    cfg.Slider.Height,
+		PieceSize: cfg.Slider.PieceSize,
+		Tolerance: cfg.Slider.Tolerance,
+		MinDrag:   cfg.Slider.MinDrag,
+		Now:       h.nowUTC,
+	}
 }
 
 func (h *Handler) consumeLoginCAPTCHAReceipt(r *http.Request, login config.ConsoleLoginConfig, mode string, receipt, username string) bool {
@@ -1335,7 +1328,8 @@ func (h *Handler) consumeLoginCAPTCHAReceipt(r *http.Request, login config.Conso
 		return false
 	}
 	clientKey := loginCaptchaClientKey(r) + "\n" + owner
-	if !captcha.VerifyReceipt(h.loginCAPTCHAReceiptOptions(clientKey, login.CAPTCHA.TTL, username), receipt, mode) {
+	scope := loginCAPTCHAScope(r, clientKey, login.CAPTCHA, mode)
+	if !captcha.VerifyReceipt(h.loginCAPTCHAReceiptOptions(scope, login.CAPTCHA.TTL, username), receipt, mode) {
 		return false
 	}
 	return h.loginCAPTCHATracker().consumeReceiptForClient(owner, peer, receipt, h.nowUTC())
@@ -1347,8 +1341,9 @@ func (h *Handler) loginCAPTCHAReceiptOptions(clientKey string, ttl time.Duration
 		Purpose:   "admin-login-receipt",
 		ClientKey: clientKey,
 		Path:      "admin-login",
-		Subject:   username,
-		TTL:       ttl,
+		Subject:   loginCAPTCHAFingerprint("login-subject", username),
+		TTL:       min(ttl, loginCAPTCHAReceiptTTL),
+		Now:       h.nowUTC,
 	}
 }
 
@@ -1437,10 +1432,6 @@ func loginCAPTCHARequiresPowForMode(cfg config.LoginCAPTCHAConfig, mode string) 
 	return true
 }
 
-func loginCaptchaRequestedMode(cfg config.LoginCAPTCHAConfig, requested string) string {
-	return loginCaptchaEffectiveMode(cfg, requested)
-}
-
 func loginCaptchaPayloadMode(cfg config.LoginCAPTCHAConfig, requested string) string {
 	return loginCaptchaEffectiveMode(cfg, requested)
 }
@@ -1451,9 +1442,8 @@ func loginCaptchaEffectiveMode(cfg config.LoginCAPTCHAConfig, requested string) 
 	}
 	configured := loginCaptchaMode(cfg)
 	requested = strings.ToLower(strings.TrimSpace(requested))
-	// Mobile clients may select the server-supported PoW fallback when the
-	// configured desktop flow is a slider. A client can never downgrade a
-	// configured PoW flow to a slider or select an unknown mode.
+	// Normalize the preference only. loginCAPTCHARequestMode enforces the
+	// current server-side requirement before either issuing or accepting it.
 	if configured == "slider" && requested == "pow" {
 		return "pow"
 	}

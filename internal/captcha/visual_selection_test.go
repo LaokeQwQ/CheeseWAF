@@ -11,6 +11,26 @@ import (
 	"time"
 )
 
+func TestVisualIconNamesHaveDistinctArtwork(t *testing.T) {
+	// The prompt can name either object even at the same size and color.
+	// A cone must not look identical to a triangle, or a parcel to a square.
+	for _, angle := range []int{-24, 0, 24} {
+		seen := make(map[string]string)
+		for _, icon := range iconShapes {
+			canvas := image.NewRGBA(image.Rect(0, 0, 48, 48))
+			drawVisualShape(canvas, 24, 24, 30, angle, icon.shape, selectionPalette[0].fill)
+			art := string(canvas.Pix)
+			if other := seen[art]; other != "" {
+				t.Fatalf("identical icons: %s and %s", other, icon.name)
+			}
+			if canvas.RGBAAt(24, 24).A == 0 {
+				t.Fatalf("empty center for %s", icon.name)
+			}
+			seen[art] = icon.name
+		}
+	}
+}
+
 func TestVisualIconClickAnswerIndexDistributionAcrossSeeds(t *testing.T) {
 	t.Parallel()
 	const samples = 64
@@ -215,4 +235,57 @@ func promptContainsKnownIconTarget(prompt string) bool {
 		knownShape = knownShape || strings.Contains(prompt, shape.name)
 	}
 	return knownColor && knownShape && (strings.Contains(prompt, "最大的") || strings.Contains(prompt, "最小的"))
+}
+
+func TestOrderedTextIsExplicitAndKeepsHitAreasPrivate(t *testing.T) {
+	opts := BehaviorOptions{Secret: "local-card-test", Type: BehaviorTextClick}
+	single, err := IssueBehaviorChallenge(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if single.Presentation.ClickCount != 0 || single.Presentation.Piece != "" {
+		t.Fatal("ordinary text clicks received a sequence")
+	}
+	opts.OrderedText = true
+	c, err := IssueBehaviorChallenge(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := c.Presentation
+	if p.ClickCount != orderedTextCount || p.Prompt != "按提示顺序点击图中的字母" || !strings.HasPrefix(p.Piece, "data:image/png;base64,") {
+		t.Fatal("missing reference strip or prompt contains target details")
+	}
+	strip := decodeBehaviorPNG(t, p.Piece)
+	if strip.Bounds().Dx() != strip.Bounds().Dy()*orderedTextCount {
+		t.Fatal("reference strip proportions")
+	}
+	if got := VerifyBehaviorChallenge(opts, BehaviorResponse{Token: c.Token, Point: &BehaviorPoint{X: 1, Y: 1}}); got.Valid || got.Reason != "incorrect" {
+		t.Fatalf("single point served as a sequence: %+v", got)
+	}
+}
+
+func TestOrderedTextRequiresCompleteSequence(t *testing.T) {
+	// Synthetic rectangles exercise the matching contract independently of any challenge.
+	tok := behaviorToken{Type: BehaviorTextClick, Mode: "ordered_text", Targets: [][]int{{10, 10, 80, 70}, {300, 80, 390, 130}, {130, 130, 190, 195}}}
+	a, b, c := BehaviorPoint{X: 1000, Y: 2000}, BehaviorPoint{X: 8500, Y: 5000}, BehaviorPoint{X: 4000, Y: 7500}
+	res := BehaviorResponse{Points: []BehaviorPoint{a, b, c}}
+	if !verifyOrderedText(tok, res) {
+		t.Fatal("valid selections rejected")
+	}
+	for _, bad := range [][]BehaviorPoint{nil, {a, b}, {b, a, c}, {a, a, c}, {a, b, c, a}, {{X: -1, Y: 200}, b, c}, {a, b, {X: 10000, Y: 7500}}} {
+		if verifyOrderedText(tok, BehaviorResponse{Points: bad}) {
+			t.Fatal("invalid selections accepted")
+		}
+	}
+	res.Point = &a
+	single := behaviorToken{Type: BehaviorTextClick, Mode: "point", Point: a}
+	if verifyBehaviorAnswer(BehaviorOptions{}, single, res) {
+		t.Fatal("single-point challenge accepted a sequence")
+	}
+	if verifyOrderedText(tok, res) {
+		t.Fatal("mixed response accepted")
+	}
+	if validBehaviorResponseShape(BehaviorResponse{Points: make([]BehaviorPoint, orderedTextCount+1)}) {
+		t.Fatal("unbounded sequence")
+	}
 }

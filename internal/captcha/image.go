@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/LaokeQwQ/CheeseWAF/internal/captcha/imageengine"
 )
 
 type ImageChallenge struct {
@@ -177,7 +179,7 @@ func normalizeImageOptions(opts ImageOptions) ImageOptions {
 		opts.Height = 86
 	}
 	if opts.Length <= 0 {
-		opts.Length = 6
+		opts.Length = 4
 	}
 	if opts.Length < 4 {
 		opts.Length = 4
@@ -291,83 +293,44 @@ func normalizeImageAnswer(answer string) string {
 }
 
 func renderImageCaptcha(width, height int, answer, nonce string) (string, error) {
+	// Existing embedded callers also request compact cards. The public
+	// configuration still requires at least 160 x 60.
+	if width < 120 || width > 640 || height < 48 || height > 260 || len(answer) < 4 || len(answer) > 8 {
+		return "", fmt.Errorf("captcha: invalid image dimensions or length")
+	}
 	seed := int64(0)
 	for _, b := range hmacHash("image-captcha", nonce)[:8] {
 		seed = (seed << 8) | int64(b)
 	}
 	rng := mrand.New(mrand.NewSource(seed))
 	img := image.NewRGBA(image.Rect(0, 0, width, height))
-	bgA := color.RGBA{R: uint8(232 + rng.Intn(12)), G: uint8(239 + rng.Intn(10)), B: uint8(244 + rng.Intn(10)), A: 255}
-	bgB := color.RGBA{R: uint8(201 + rng.Intn(20)), G: uint8(229 + rng.Intn(18)), B: uint8(221 + rng.Intn(20)), A: 255}
-	for y := 0; y < height; y++ {
-		for x := 0; x < width; x++ {
-			t := float64(x+y) / float64(width+height)
-			// Per-pixel grain makes simple template OCR less reliable.
-			img.SetRGBA(x, y, blend(bgA, bgB, t, rng.Intn(18)-9))
-		}
+	paintScene(img, rng, rng.Intn(len(scenePainters)), 158)
+	for i := 0; i < 12; i++ {
+		drawLine(img, rng.Intn(width), rng.Intn(height), rng.Intn(width), rng.Intn(height),
+			color.RGBA{R: 62, G: 98, B: 125, A: uint8(24 + rng.Intn(38))})
 	}
-	// Dense background interference before and after digits.
-	for i := 0; i < 48; i++ {
-		drawLine(img, rng.Intn(width), rng.Intn(height), rng.Intn(width), rng.Intn(height), color.RGBA{
-			R: uint8(72 + rng.Intn(84)), G: uint8(102 + rng.Intn(84)), B: uint8(112 + rng.Intn(72)), A: uint8(40 + rng.Intn(70)),
-		})
-	}
-	for i := 0; i < 180; i++ {
-		drawCircle(img, rng.Intn(width), rng.Intn(height), 1+rng.Intn(3), color.RGBA{R: 45, G: 86, B: 100, A: uint8(28 + rng.Intn(70))})
-	}
-	slot := float64(width-28) / float64(len(answer))
+	span := minInt(width-width/12, height*len(answer)*9/10)
+	start := (width - span) / 2
 	for i, r := range answer {
-		x := 14 + int(float64(i)*slot) + rng.Intn(7) - 2
-		y := height/2 - 18 + rng.Intn(12) - 6
-		scale := 3 + rng.Intn(2)
-		// Slight hue variance + jittered thick strokes break pure 7-segment templates.
-		c := color.RGBA{R: uint8(18 + rng.Intn(48)), G: uint8(48 + rng.Intn(48)), B: uint8(68 + rng.Intn(48)), A: 235}
-		drawDigitNoisy(img, int(r-'0'), x, y, scale, c, rng)
+		cell := image.Rect(start+i*span/len(answer), 0, start+(i+1)*span/len(answer), height)
+		c := color.RGBA{R: uint8(14 + rng.Intn(18)), G: uint8(23 + rng.Intn(20)), B: uint8(44 + rng.Intn(24)), A: 248}
+		drawDigitNoisy(img, int(r-'0'), cell, c, rng)
 	}
-	// Overlay arcs/lines after glyphs so segment detectors see occlusion.
-	for i := 0; i < 18; i++ {
+	// Keep foreground strokes translucent so the illustration stays legible.
+	for i := 0; i < 7; i++ {
 		drawLine(img, rng.Intn(width), rng.Intn(height), rng.Intn(width), rng.Intn(height), color.RGBA{
-			R: uint8(90 + rng.Intn(80)), G: uint8(110 + rng.Intn(70)), B: uint8(120 + rng.Intn(60)), A: uint8(50 + rng.Intn(60)),
+			R: uint8(90 + rng.Intn(80)), G: uint8(110 + rng.Intn(70)), B: uint8(120 + rng.Intn(60)), A: uint8(40 + rng.Intn(38)),
 		})
 	}
 	for i := 0; i < 120; i++ {
 		over(img, rng.Intn(width), rng.Intn(height), color.RGBA{R: uint8(rng.Intn(40)), G: uint8(rng.Intn(40)), B: uint8(rng.Intn(40)), A: uint8(40 + rng.Intn(80))})
 	}
-	return encodePNGDataURL(img)
+	return imageengine.PNGDataURI(img, imageengine.DefaultLimits())
 }
 
-// drawDigitNoisy draws a 7-segment-like digit with irregular thickness and speckles.
-func drawDigitNoisy(img *image.RGBA, digit, x, y, scale int, c color.RGBA, rng *mrand.Rand) {
-	if rng == nil {
-		drawDigit(img, digit, x, y, scale, c)
-		return
-	}
-	// Small random offset / thickness variation per segment reduces fixed-template OCR.
-	jitter := func(v int) int { return v + rng.Intn(3) - 1 }
-	drawDigit(img, digit, jitter(x), jitter(y), scale, c)
-	// Speckle inside glyph bounding box.
-	w := 8 * scale
-	h := 14 * scale
-	clampU8 := func(v int) uint8 {
-		if v < 0 {
-			return 0
-		}
-		if v > 255 {
-			return 255
-		}
-		return uint8(v)
-	}
-	for i := 0; i < 18; i++ {
-		over(img, x+rng.Intn(maxInt(1, w)), y+rng.Intn(maxInt(1, h)), color.RGBA{
-			R: clampU8(int(c.R) + rng.Intn(40) - 20),
-			G: clampU8(int(c.G) + rng.Intn(40) - 20),
-			B: clampU8(int(c.B) + rng.Intn(40) - 20),
-			A: clampU8(80 + rng.Intn(100)),
-		})
-	}
-}
-
-func drawDigit(img *image.RGBA, digit, x, y, scale int, c color.RGBA) {
+// Keep each seven-segment glyph in its own reserved cell. Vary the anchor
+// positions and stroke width, not the segment set that identifies the digit.
+func drawDigitNoisy(img *image.RGBA, digit int, cell image.Rectangle, c color.RGBA, rng *mrand.Rand) {
 	segments := [10][7]bool{
 		{true, true, true, true, true, true, false},
 		{false, true, true, false, false, false, false},
@@ -383,37 +346,46 @@ func drawDigit(img *image.RGBA, digit, x, y, scale int, c color.RGBA) {
 	if digit < 0 || digit > 9 {
 		return
 	}
-	w := 8 * scale
-	h := 14 * scale
-	thick := maxInt(2, scale)
-	if segments[digit][0] {
-		fillRect(img, x+thick, y, w-thick*2, thick, c)
-	}
-	if segments[digit][1] {
-		fillRect(img, x+w-thick, y+thick, thick, h/2-thick, c)
-	}
-	if segments[digit][2] {
-		fillRect(img, x+w-thick, y+h/2, thick, h/2-thick, c)
-	}
-	if segments[digit][3] {
-		fillRect(img, x+thick, y+h-thick, w-thick*2, thick, c)
-	}
-	if segments[digit][4] {
-		fillRect(img, x, y+h/2, thick, h/2-thick, c)
-	}
-	if segments[digit][5] {
-		fillRect(img, x, y+thick, thick, h/2-thick, c)
-	}
-	if segments[digit][6] {
-		fillRect(img, x+thick, y+h/2-thick/2, w-thick*2, thick, c)
-	}
-}
 
-func fillRect(img *image.RGBA, x, y, w, h int, c color.RGBA) {
-	for py := y; py < y+h; py++ {
-		for px := x; px < x+w; px++ {
-			over(img, px, py, c)
+	height := minInt(3*cell.Dy()/4, 2*cell.Dx())
+	height -= rng.Intn(1 + height/7)
+	width := minInt(3*cell.Dx()/4, height*(44+rng.Intn(11))/100)
+	radius := maxInt(1, height/(19+rng.Intn(6)))
+	// Each endpoint, including its full stroke, fits inside the cell even
+	// for eight digits in the minimum 160 x 60 image.
+	side := (cell.Dx() - width) / 2
+	drift := minInt(maxInt(0, side-1), height/12)
+	shift := func() int { return rng.Intn(2*drift+1) - drift }
+	tilt := rng.Intn(2*radius+1) - radius
+	top := cell.Min.Y + (cell.Dy()-height)/2 + radius + shift()
+	bottom := top + height - 2*radius - 1
+	middle := (top+bottom)/2 + shift()
+	row := func(y int) (image.Point, image.Point) {
+		x := cell.Min.X + side + shift()
+		left, right := x+radius, x+width-radius-1
+		if digit == 1 {
+			right = x + width/2
 		}
+		return image.Pt(left, y), image.Pt(right, y+tilt)
+	}
+	tl, tr := row(top)
+	ml, mr := row(middle)
+	bl, br := row(bottom)
+	edges := [7][2]image.Point{{tl, tr}, {tr, mr}, {mr, br}, {bl, br}, {ml, bl}, {tl, ml}, {ml, mr}}
+	for i, edge := range edges {
+		if !segments[digit][i] {
+			continue
+		}
+		a, b := edge[0], edge[1]
+		dx, dy := 0, 1
+		if abs(a.Y-b.Y) > abs(a.X-b.X) {
+			dx, dy = 1, 0
+		}
+		for k := -radius; k <= radius; k++ {
+			drawLine(img, a.X+k*dx, a.Y+k*dy, b.X+k*dx, b.Y+k*dy, c)
+		}
+		drawCircle(img, a.X, a.Y, radius, c)
+		drawCircle(img, b.X, b.Y, radius, c)
 	}
 }
 

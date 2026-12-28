@@ -88,6 +88,7 @@ type Policy struct {
 	bindingMode            BindingMode
 	challengeStore         *ChallengeStore
 	failureTracker         *FailureTracker
+	navigation             navigationPressure
 	clearanceSigner        *ClearanceSigner
 	clearanceState         *ClearanceStateStore
 	powManager             *PoWManager
@@ -104,6 +105,8 @@ type Policy struct {
 type behaviorPending struct {
 	path, method string
 	kind         captcha.BehaviorType
+	prior, next  captcha.BehaviorType
+	issued       time.Time
 	level        int
 	owner        string
 	peer         string
@@ -121,10 +124,11 @@ type captchaAttempt struct {
 const maxCAPTCHAAttemptEntries = 20000
 
 const (
-	maxCAPTCHATokenBytes  = 8192
-	maxCAPTCHAAnswerBytes = 256
-	maxSliderNumberBytes  = 16
-	maxSliderTrackBytes   = 16384
+	maxBehaviorResponseBytes = 64 << 10
+	maxCAPTCHATokenBytes     = 8192
+	maxCAPTCHAAnswerBytes    = 256
+	maxSliderNumberBytes     = 16
+	maxSliderTrackBytes      = 16384
 )
 
 var generateBotPolicySecret = config.GenerateSecret
@@ -211,7 +215,7 @@ func newPolicyWithRuntimeCAPTCHA(cfg config.BotProtectionConfig, clock timekeepe
 		cfg.CAPTCHAMaxAttempts = 20
 	}
 	if cfg.ImageCAPTCHALength <= 0 {
-		cfg.ImageCAPTCHALength = 6
+		cfg.ImageCAPTCHALength = 4
 	}
 	if cfg.ImageCAPTCHAWidth <= 0 {
 		cfg.ImageCAPTCHAWidth = 220
@@ -447,10 +451,13 @@ func (p *Policy) evaluateForSite(r *http.Request, clientIP, site string, waiting
 			Payload:    path,
 		}
 	}
-	if p.powAcceptLegacy && p.effectiveCAPTCHAType(r) == "pow" && p.validAltchaHeaderAnswerForSite(r, clientIP, site) {
-		return nil
+	if (p.captcha || p.jsChallenge) && isDocumentNavigation(r, path) {
+		p.navigation.observe(r, clientIP, site, path, p.now())
 	}
 	risk := p.assessRisk(r, clientIP, site)
+	if risk.band < riskHigh && p.powAcceptLegacy && p.effectiveCAPTCHAType(r) == "pow" && p.validAltchaHeaderAnswerForSite(r, clientIP, site) {
+		return nil
+	}
 	if p.hasClearanceForRisk(r, clientIP, site, risk.band) {
 		return nil
 	}
@@ -501,7 +508,31 @@ func (p *Policy) ServeChallengeForSiteWithWaitingRoom(w http.ResponseWriter, r *
 	p.serveChallengeForSite(w, r, clientIP, site, waitingRoom)
 }
 
+func (p *Policy) noteChallengeBlock(w http.ResponseWriter, clientIP, site, kind string, decision FailureDecision) {
+	remaining := decision.BlockedUntil.Sub(p.now())
+	seconds := int64(1)
+	if remaining > 0 {
+		seconds = int64((remaining-1)/time.Second) + 1
+	}
+	w.Header().Set("Retry-After", strconv.FormatInt(seconds, 10))
+	p.recordChallengeMetric(ChallengeMetricCAPTCHABlocked, site, kind, clientIP)
+}
+
+func (p *Policy) rejectBlockedChallenge(w http.ResponseWriter, clientIP, site, kind string) bool {
+	if p.failureTracker == nil {
+		return false
+	}
+	decision := p.failureTracker.Check(p.failureKey(clientIP, site))
+	if !decision.Blocked {
+		return false
+	}
+	p.noteChallengeBlock(w, clientIP, site, kind, decision)
+	http.Error(w, "verification temporarily unavailable", http.StatusTooManyRequests)
+	return true
+}
+
 func (p *Policy) serveChallengeForSite(w http.ResponseWriter, r *http.Request, clientIP, site string, waitingRoom bool) {
+	w.Header().Set("Cache-Control", "no-store")
 	if p == nil || r == nil || r.URL == nil {
 		http.Error(w, "bot challenge unavailable", http.StatusForbidden)
 		return
@@ -511,8 +542,11 @@ func (p *Policy) serveChallengeForSite(w http.ResponseWriter, r *http.Request, c
 		http.Error(w, "bot challenge unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	if !p.secretReady {
+	if !p.secretReady || r.Context().Err() != nil {
 		http.Error(w, "bot challenge unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	if p.rejectBlockedChallenge(w, clientIP, site, p.captchaType) {
 		return
 	}
 	returnURL := safeChallengeReturnURL(r)
@@ -525,13 +559,23 @@ func (p *Policy) serveChallengeForSite(w http.ResponseWriter, r *http.Request, c
 		p.serveImageAudioForSite(w, r, clientIP, site, token)
 		return
 	}
-	if p.captcha && p.captchaProvider == "cap" && r.Method == http.MethodPost {
-		if r.ContentLength > maxBotCapFormBytes {
+	if r.Method == http.MethodPost && (p.captchaProvider == "cap" || strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "application/x-www-form-urlencoded")) {
+		// Bound the entire form (including escaped fields) before ParseForm.
+		limit := int64(maxBehaviorResponseBytes)
+		if p.captchaProvider == "cap" {
+			limit = maxBotCapFormBytes
+		}
+		if r.ContentLength > limit {
 			http.Error(w, "challenge response too large", http.StatusRequestEntityTooLarge)
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, maxBotCapFormBytes)
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		if err := r.ParseForm(); err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				http.Error(w, "challenge response too large", http.StatusRequestEntityTooLarge)
+				return
+			}
 			http.Error(w, "invalid challenge response", http.StatusBadRequest)
 			return
 		}
@@ -539,7 +583,9 @@ func (p *Policy) serveChallengeForSite(w http.ResponseWriter, r *http.Request, c
 	submittedType := submittedClassicCAPTCHAType(r)
 	selection := p.adaptiveCAPTCHASelection(r, clientIP, site)
 	behaviorChallenge := p.usesBehaviorChallenge(selection, clientIP, site)
-	if behaviorChallenge && (submittedType == "" || submittedType == "cap") {
+	// A classic answer may arrive after the risk has risen. Never promote it
+	// to an interactive clearance just because it was valid when issued.
+	if behaviorChallenge && (submittedType == "" || submittedType == "cap" || selection.stepUp) {
 		p.serveBehaviorChallenge(w, r, clientIP, site, selection.kind)
 		return
 	}
@@ -578,9 +624,7 @@ func (p *Policy) serveChallengeForSite(w http.ResponseWriter, r *http.Request, c
 				return
 			}
 			p.recordChallengeMetric(ChallengeMetricFailure, site, "cap", clientIP)
-			if p.failureTracker.Check(p.failureKey(clientIP, site)).Blocked {
-				p.recordChallengeMetric(ChallengeMetricCAPTCHABlocked, site, "cap", clientIP)
-				http.Error(w, "verification temporarily unavailable", http.StatusTooManyRequests)
+			if p.rejectBlockedChallenge(w, clientIP, site, "cap") {
 				return
 			}
 			selection = p.adaptiveCAPTCHASelection(r, clientIP, site)
@@ -622,9 +666,15 @@ func (p *Policy) serveChallengeForSite(w http.ResponseWriter, r *http.Request, c
 		redirectLocal(w, r, returnURL, status)
 		return
 	}
-	if submittedType != "" && p.usesBehaviorChallenge(selection, clientIP, site) {
-		p.serveBehaviorChallenge(w, r, clientIP, site, selection.kind)
-		return
+	if submittedType != "" {
+		p.recordChallengeMetric(ChallengeMetricFailure, site, submittedType, clientIP)
+		if p.rejectBlockedChallenge(w, clientIP, site, submittedType) {
+			return
+		}
+		if p.usesBehaviorChallenge(selection, clientIP, site) {
+			p.serveBehaviorChallenge(w, r, clientIP, site, selection.kind)
+			return
+		}
 	}
 	// Bound concurrent generation so overload fails closed with 503.
 	releaseWorker, ok := p.tryAcquireChallengeWorker()
@@ -646,18 +696,30 @@ func (p *Policy) serveChallengeForSite(w http.ResponseWriter, r *http.Request, c
 	var powChallenge *PoWChallenge
 	var imageChallenge *captcha.ImageChallenge
 	var sliderChallenge *captcha.SliderChallenge
-	powDelivered := false
+	// A failed write must release pending capacity, not refund generation.
+	delivered := false
 	defer func() {
-		if powChallenge != nil && !powDelivered && p.powManager != nil {
+		if delivered {
+			return
+		}
+		if powChallenge != nil {
 			p.powManager.Revoke(*powChallenge)
+		}
+		if altcha != nil {
+			if id, ok := altchaSaltNonce(altcha.Salt); ok {
+				p.challengeStore.Remove("legacy-altcha:" + id)
+			}
+		}
+		if imageChallenge != nil {
+			p.challengeStore.Remove(p.classicChallengeID(challengeRequest, clientIP, site, "image", imageChallenge.Token))
+		}
+		if sliderChallenge != nil {
+			p.challengeStore.Remove(p.classicChallengeID(challengeRequest, clientIP, site, "slider", sliderChallenge.Token))
 		}
 	}()
 	failedCaptcha := submittedType != ""
 	captchaType := selection.kind
 	usePoW := (p.jsChallenge && !p.captcha) || (p.captcha && captchaType == "pow")
-	if failedCaptcha {
-		p.recordChallengeMetric(ChallengeMetricFailure, site, submittedType, clientIP)
-	}
 	if usePoW {
 		if p.powManager == nil {
 			http.Error(w, "bot challenge unavailable", http.StatusServiceUnavailable)
@@ -750,10 +812,8 @@ func (p *Policy) serveChallengeForSite(w http.ResponseWriter, r *http.Request, c
 		http.Error(w, "bot challenge unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	p.recordChallengeMetric(ChallengeMetricIssued, site, captchaType, clientIP)
 	setChallengeDocumentSecurityHeaders(w, nonce)
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusForbidden)
 	if err := challengeTemplate.Execute(w, data); err != nil {
 		return
@@ -761,7 +821,8 @@ func (p *Policy) serveChallengeForSite(w http.ResponseWriter, r *http.Request, c
 	if err := r.Context().Err(); err != nil {
 		return
 	}
-	powDelivered = true
+	delivered = true
+	p.recordChallengeMetric(ChallengeMetricIssued, site, captchaType, clientIP)
 }
 
 func (p *Policy) usesBehaviorChallenge(selection captchaSelection, clientIP, site string) bool {
@@ -801,7 +862,7 @@ func (p *Policy) serveBehaviorChallenge(w http.ResponseWriter, r *http.Request, 
 	defer releaseWorker()
 	decision := p.failureTracker.Check(p.failureKey(clientIP, site))
 	if decision.Blocked {
-		p.recordChallengeMetric(ChallengeMetricCAPTCHABlocked, site, "behavior", clientIP)
+		p.noteChallengeBlock(w, clientIP, site, "behavior", decision)
 		http.Error(w, "verification temporarily unavailable", http.StatusTooManyRequests)
 		return
 	}
@@ -835,9 +896,11 @@ func (p *Policy) serveBehaviorChallenge(w http.ResponseWriter, r *http.Request, 
 	}
 	returnURL := safeChallengeReturnURL(r)
 	challengeRequest := challengeRequestForReturnURL(r, returnURL)
-	kind := p.behaviorTypeForSelection(selectedType, decision.Level)
+	risk := p.assessRisk(r, clientIP, site)
+	kind, next := p.verificationPlan(selectedType, decision.Level, risk.band)
 	challengePath := mustRequestPath(challengeRequest)
 	opts := p.behaviorOptions(challengeRequest, clientIP, site, kind, challengePath)
+	opts.OrderedText = risk.band >= riskHigh && kind == captcha.BehaviorTextClick
 	challenge, err := p.issueBehaviorChallenge(opts)
 	if err != nil {
 		http.Error(w, "bot challenge unavailable", http.StatusInternalServerError)
@@ -859,8 +922,8 @@ func (p *Policy) serveBehaviorChallenge(w http.ResponseWriter, r *http.Request, 
 		http.Error(w, "bot challenge unavailable", http.StatusInternalServerError)
 		return
 	}
-	risk := p.assessRisk(r, clientIP, site)
-	pending := behaviorPending{path: challengePath, method: r.Method, kind: challenge.Type, level: int(risk.band), owner: owner, peer: peer, expires: expires}
+	pending := behaviorPending{path: challengePath, method: r.Method, kind: challenge.Type, next: next,
+		issued: p.now(), level: int(risk.band), owner: owner, peer: peer, expires: expires}
 	if err := r.Context().Err(); err != nil {
 		http.Error(w, "bot challenge unavailable", http.StatusServiceUnavailable)
 		return
@@ -882,7 +945,7 @@ func (p *Policy) serveBehaviorChallenge(w http.ResponseWriter, r *http.Request, 
 	}
 	setChallengeDocumentSecurityHeaders(w, nonce)
 	w.WriteHeader(http.StatusForbidden)
-	if _, err := io.WriteString(w, html); err != nil {
+	if n, err := io.WriteString(w, html); err != nil || n != len(html) {
 		return
 	}
 	if err := r.Context().Err(); err != nil {
@@ -890,6 +953,22 @@ func (p *Policy) serveBehaviorChallenge(w http.ResponseWriter, r *http.Request, 
 	}
 	delivered = true
 	p.recordChallengeMetric(ChallengeMetricIssued, site, string(challenge.Type), clientIP)
+}
+
+func decodeBehaviorResponse(w http.ResponseWriter, body io.ReadCloser, response *captcha.BehaviorResponse) error {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, body, maxBehaviorResponseBytes))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(response); err != nil {
+		return err
+	}
+	// Read through any trailing whitespace under the same size limit.
+	if _, err := decoder.Token(); err != io.EOF {
+		if err != nil {
+			return err
+		}
+		return errors.New("expected a single behavior response")
+	}
+	return nil
 }
 
 func (p *Policy) VerifyBehaviorChallenge(w http.ResponseWriter, r *http.Request, clientIP, site string) {
@@ -900,10 +979,30 @@ func (p *Policy) VerifyBehaviorChallenge(w http.ResponseWriter, r *http.Request,
 		writeBehaviorVerifyError(w, http.StatusUnauthorized)
 		return
 	}
+	if r == nil || r.Context().Err() != nil {
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeBehaviorVerifyError(w, http.StatusMethodNotAllowed)
+		return
+	}
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+		writeBehaviorVerifyError(w, http.StatusForbidden)
+		return
+	}
+	key := p.failureKey(clientIP, site)
+	if decision := p.failureTracker.Check(key); decision.Blocked {
+		p.noteChallengeBlock(w, clientIP, site, "behavior", decision)
+		writeBehaviorVerifyError(w, http.StatusTooManyRequests)
+		return
+	}
+	if r.ContentLength > maxBehaviorResponseBytes {
+		writeBehaviorVerifyError(w, http.StatusRequestEntityTooLarge)
+		return
+	}
 	var response captcha.BehaviorResponse
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 64<<10))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&response); err != nil {
+	if err := decodeBehaviorResponse(w, r.Body, &response); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
 			writeBehaviorVerifyError(w, http.StatusRequestEntityTooLarge)
@@ -923,22 +1022,26 @@ func (p *Policy) VerifyBehaviorChallenge(w http.ResponseWriter, r *http.Request,
 		return
 	}
 	pending, claimed := p.behaviorPending.Claim(jti, owner)
-	key := p.failureKey(clientIP, site)
 	if !claimed {
-		decision, failureErr := p.failureTracker.RecordFailure(key)
-		if failureErr != nil {
-			decision.Blocked = true
-		}
+		// An expired or already submitted challenge is not a new attempt.
+		// Only charge the shared failure budget for a claimed challenge.
 		p.recordChallengeMetric(ChallengeMetricFailure, site, "behavior", clientIP)
-		if decision.Blocked {
-			p.recordChallengeMetric(ChallengeMetricCAPTCHABlocked, site, "behavior", clientIP)
-		}
-		writeBehaviorVerifyError(w, behaviorFailureStatus(decision))
+		writeBehaviorVerifyError(w, http.StatusUnauthorized)
+		return
+	}
+	if pending.peer != site+"\x00"+clientIP || r.Context().Err() != nil {
+		p.behaviorPending.Release(jti)
+		writeBehaviorVerifyError(w, http.StatusUnauthorized)
 		return
 	}
 	opts := p.behaviorOptions(r, clientIP, site, pending.kind, pending.path)
 	result := captcha.VerifyBehaviorChallenge(opts, response)
-	if !result.Valid {
+	if result.Reason == "binding_mismatch" {
+		p.behaviorPending.Release(jti)
+		writeBehaviorVerifyError(w, http.StatusUnauthorized)
+		return
+	}
+	if !result.Valid || !pending.validTiming(response, p.now()) {
 		p.behaviorPending.Finalize(jti)
 		decision, failureErr := p.failureTracker.RecordFailure(key)
 		if failureErr != nil {
@@ -946,9 +1049,44 @@ func (p *Policy) VerifyBehaviorChallenge(w http.ResponseWriter, r *http.Request,
 		}
 		p.recordChallengeMetric(ChallengeMetricFailure, site, string(pending.kind), clientIP)
 		if decision.Blocked {
-			p.recordChallengeMetric(ChallengeMetricCAPTCHABlocked, site, string(pending.kind), clientIP)
+			p.noteChallengeBlock(w, clientIP, site, string(pending.kind), decision)
 		}
 		writeBehaviorVerifyError(w, behaviorFailureStatus(decision))
+		return
+	}
+	p.completeBehaviorStage(w, r, clientIP, site, jti, pending)
+}
+
+func (p *Policy) completeBehaviorStage(w http.ResponseWriter, r *http.Request, clientIP, site, jti string, pending behaviorPending) {
+	key := p.failureKey(clientIP, site)
+	decision := p.failureTracker.Check(key)
+	if decision.Blocked {
+		p.behaviorPending.Finalize(jti)
+		p.noteChallengeBlock(w, clientIP, site, string(pending.kind), decision)
+		writeBehaviorVerifyError(w, http.StatusTooManyRequests)
+		return
+	}
+	if !p.now().Before(pending.expires) || r.Context().Err() != nil {
+		p.behaviorPending.Finalize(jti)
+		writeBehaviorVerifyError(w, http.StatusConflict)
+		return
+	}
+	if pending.next != "" {
+		if !p.behaviorPending.Finalize(jti) {
+			writeBehaviorVerifyError(w, http.StatusConflict)
+			return
+		}
+		p.continueVerification(w, r, clientIP, site, pending)
+		return
+	}
+	method := pending.verificationMethod()
+	high := pending.level >= int(riskHigh)
+	raised := (decision.Failures >= 2 && p.stepUpKind() != "") || p.navigation.level(r, clientIP, site, p.now()) >= 2
+	if (raised && !high) || (high && !p.meetsStepUp(method)) {
+		// Intervening activity raised the requirement after this task was
+		// issued. Start afresh, without counting the old answer as a failure.
+		p.behaviorPending.Finalize(jti)
+		writeBehaviorVerifyError(w, http.StatusConflict)
 		return
 	}
 	binding, err := ComputeClearanceBinding(p.bindingMode, clientIP, r.UserAgent())
@@ -968,21 +1106,26 @@ func (p *Policy) VerifyBehaviorChallenge(w http.ResponseWriter, r *http.Request,
 	if p.clearanceMethodScope {
 		requestMethod = pending.method
 	}
-	token, err := p.clearanceSigner.Sign(ClearanceClaims{JTI: clearanceJTI, Site: site, Policy: "bot", PolicyVersion: p.policyVersion, Level: pending.level, Method: string(pending.kind), Path: pending.path, RequestMethod: requestMethod, Binding: binding, IssuedAt: now.Unix(), ExpiresAt: now.Add(p.ttl).Unix()})
+	ttl := p.clearanceLifetime(riskBand(pending.level))
+	token, err := p.clearanceSigner.Sign(ClearanceClaims{JTI: clearanceJTI, Site: site, Policy: "bot", PolicyVersion: p.policyVersion, Level: pending.level, Method: method, Path: pending.path, RequestMethod: requestMethod, Binding: binding, IssuedAt: now.Unix(), ExpiresAt: now.Add(ttl).Unix()})
 	if err != nil {
 		p.behaviorPending.Release(jti)
 		writeBehaviorVerifyError(w, http.StatusServiceUnavailable)
 		return
 	}
-	if err = p.clearanceState.Issue(clearanceJTI, clearanceCapacityOwner(site, binding), now.Add(p.ttl)); err != nil {
+	if err = p.clearanceState.Issue(clearanceJTI, clearanceCapacityOwner(site, binding), now.Add(ttl)); err != nil {
 		p.behaviorPending.Release(jti)
 		writeBehaviorVerifyError(w, http.StatusServiceUnavailable)
 		return
 	}
-	p.behaviorPending.Finalize(jti)
+	if !p.behaviorPending.Finalize(jti) {
+		p.clearanceState.Revoke(clearanceJTI)
+		writeBehaviorVerifyError(w, http.StatusConflict)
+		return
+	}
 	p.failureTracker.Reset(key)
 	p.recordChallengeMetric(ChallengeMetricSuccess, site, string(pending.kind), clientIP)
-	writeChallengeCookie(w, r, &http.Cookie{Name: p.cookieName, Value: token, Path: "/", MaxAge: int(p.ttl.Seconds()), HttpOnly: true, SameSite: http.SameSiteLaxMode})
+	writeChallengeCookie(w, r, &http.Cookie{Name: p.cookieName, Value: token, Path: "/", MaxAge: int(ttl.Seconds()), HttpOnly: true, SameSite: http.SameSiteLaxMode})
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, `{"data":{"valid":true,"clearance":true}}`)
 }
@@ -1052,7 +1195,17 @@ func (p *Policy) behaviorTypeForSelection(selectedType string, level int) captch
 		if index >= len(p.escalationTypes) {
 			index = len(p.escalationTypes) - 1
 		}
-		return p.escalationTypes[index]
+		kind := p.escalationTypes[index]
+		// Older policies often list background work first. If a visual
+		// challenge failed, prefer an available interaction over less work.
+		if kind == captcha.BehaviorPOW && selectedType != "pow" {
+			for _, alternative := range p.escalationTypes {
+				if interactionFamily(alternative) != "" {
+					return alternative
+				}
+			}
+		}
+		return kind
 	}
 	return behaviorType(selectedType)
 }
@@ -1154,6 +1307,8 @@ func sampleUnitInterval(key string) float64 {
 func (p *Policy) assessRisk(r *http.Request, clientIP, site string) botRisk {
 	score, evidence := 0, 0
 	strongSuspicion := false
+	declaredCrawler := false
+	repeated := false
 
 	flags := make([]string, 0, 8)
 	ua := strings.ToLower(strings.TrimSpace(r.UserAgent()))
@@ -1203,6 +1358,7 @@ func (p *Policy) assessRisk(r *http.Request, clientIP, site string) botRisk {
 	}
 	if p.failureTracker != nil {
 		failure := p.failureTracker.Check(p.failureKey(clientIP, site))
+		repeated = failure.Failures >= 2
 		score += failure.Failures * 15
 		if failure.Failures > 0 {
 			evidence++
@@ -1228,6 +1384,7 @@ func (p *Policy) assessRisk(r *http.Request, clientIP, site string) botRisk {
 		if uaTokenMatch(ua, crawler) {
 			score += 35
 			evidence++
+			declaredCrawler = true
 			flags = append(flags, "unverified_ai_crawler")
 			break
 		}
@@ -1251,6 +1408,28 @@ func (p *Policy) assessRisk(r *http.Request, clientIP, site string) botRisk {
 	medium := p.riskMediumThreshold + adjustment
 	high := p.riskHighThreshold + adjustment
 	block := p.riskBlockThreshold + adjustment
+	// Read-only assessment: only the original protected navigation records
+	// traffic. Neither a static asset nor a log snapshot adds another visit.
+	submitted := r.Method == http.MethodPost && r.PostForm != nil && classicCAPTCHAFormType(r.PostForm) != ""
+	if (p.captcha || p.jsChallenge) && (isDocumentNavigation(r, path) || submitted) {
+		switch p.navigation.level(r, clientIP, site, p.now()) {
+		case 1:
+			flags = append(flags, "navigation_burst")
+			floor := medium
+			if declaredCrawler || strongSuspicion {
+				floor = high
+			}
+			score = max(score, min(floor, block-1))
+			evidence++
+		case 2:
+			flags = append(flags, "navigation_fanout")
+			score = max(score, min(high, block-1))
+			evidence += 2
+		}
+	}
+	if repeated && p.stepUpKind() != "" {
+		score = max(score, min(high, block-1))
+	}
 	band := riskTrusted
 	switch {
 	case score >= block:
@@ -1279,11 +1458,15 @@ func (p *Policy) assessRisk(r *http.Request, clientIP, site string) botRisk {
 type captchaSelection struct {
 	kind     string
 	behavior bool
+	stepUp   bool
 }
 
 func (p *Policy) adaptiveCAPTCHASelection(r *http.Request, clientIP, site string) captchaSelection {
 	risk := p.assessRisk(r, clientIP, site)
 	if risk.band >= riskHigh && len(p.escalationTypes) > 0 {
+		if kind := p.stepUpKind(); kind != "" {
+			return captchaSelection{kind: string(kind), behavior: true, stepUp: true}
+		}
 		return captchaSelection{kind: string(p.escalationTypes[len(p.escalationTypes)-1]), behavior: true}
 	}
 	kind := p.effectiveCAPTCHAType(r)
@@ -1436,7 +1619,7 @@ func (p *Policy) issueClearanceForSite(r *http.Request, clientIP, site string) (
 		return "", 0, errors.New("request and site required")
 	}
 	risk := p.assessRisk(r, clientIP, site)
-	return p.issueClearanceForRiskAndSite(r, clientIP, site, risk.band, "pow")
+	return p.issueClearanceForRiskAndSite(r, clientIP, site, risk.band, p.challengeAnswerType(r))
 }
 
 func (p *Policy) issueClearanceForRisk(r *http.Request, clientIP string, band riskBand, methodName string) (string, int, error) {
@@ -1452,10 +1635,7 @@ func (p *Policy) issueClearanceForRiskAndSite(r *http.Request, clientIP, site st
 		return "", 0, errors.New("request and site required")
 	}
 	now := p.now()
-	ttl := p.ttl
-	if band == riskLow && ttl > lowRiskClearanceTTL {
-		ttl = lowRiskClearanceTTL
-	}
+	ttl := p.clearanceLifetime(band)
 	jti, err := randomToken(18)
 	if err != nil {
 		return "", 0, err
@@ -1531,7 +1711,7 @@ func (p *Policy) hasClearanceForSite(r *http.Request, clientIP, site string) boo
 
 func (p *Policy) hasClearanceForRisk(r *http.Request, clientIP, site string, current riskBand) bool {
 	site = strings.TrimSpace(site)
-	if p == nil || r == nil || site == "" || !p.secretReady {
+	if p == nil || r == nil || site == "" || !p.secretReady || current >= riskExtreme {
 		return false
 	}
 	var token string
@@ -1548,11 +1728,11 @@ func (p *Policy) hasClearanceForRisk(r *http.Request, clientIP, site string, cur
 	}
 	if strings.Count(token, ".") == 1 && p.clearanceSigner != nil {
 		if claims, err := p.clearanceSigner.Verify(token, ClearanceContext{Site: site, Policy: "bot", PolicyVersion: p.policyVersion, ClientIP: clientIP, UserAgent: r.UserAgent(), Path: mustRequestPath(r), RequestMethod: r.Method, BindingMode: p.bindingMode}); err == nil && p.clearanceState.Valid(claims.JTI) && int(current) <= claims.Level {
-			return true
+			return current < riskHigh || p.meetsStepUp(claims.Method)
 		}
 		return false
 	}
-	if !p.clearanceAcceptLegacy || strings.Count(token, ":") != 1 {
+	if current >= riskHigh || !p.clearanceAcceptLegacy || strings.Count(token, ":") != 1 {
 		return false
 	}
 	parts := strings.SplitN(token, ":", 2)
@@ -1628,7 +1808,7 @@ func (p *Policy) allowCAPTCHAAudio(r *http.Request, clientIP, token string) bool
 	if p == nil || r == nil || strings.TrimSpace(token) == "" {
 		return false
 	}
-	if p.challengeStore.Status(captchaChallengeJTI("image", token)) != ChallengePending {
+	if p.captchaLocked(r, clientIP, "image", token) {
 		return false
 	}
 	key := p.captchaAttemptKey(r, clientIP, "image-audio", token)
@@ -1655,24 +1835,11 @@ func (p *Policy) allowCAPTCHAAudio(r *http.Request, clientIP, token string) bool
 }
 
 func (p *Policy) captchaLocked(r *http.Request, clientIP, kind, token string) bool {
-	if p == nil || r == nil || strings.TrimSpace(token) == "" {
+	if p == nil || p.challengeStore == nil || r == nil || strings.TrimSpace(token) == "" {
 		return true
 	}
-	key := p.captchaAttemptKey(r, clientIP, kind, token)
-	now := p.now().Unix()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.purgeCAPTCHAAttemptsLocked(now)
-	attempt, ok := p.attempts[key]
-	if ok {
-		return attempt.expires > now && attempt.failures >= p.captchaMaxAttempts
-	}
-	if len(p.attempts) >= maxCAPTCHAAttemptEntries {
-		// Preserve admission for a real, issued challenge while rejecting
-		// arbitrary tokens under pressure. Invalid tokens never enter attempts.
-		return p.challengeStore.Status(captchaChallengeJTI(kind, token)) != ChallengePending
-	}
-	return false
+	id := p.classicChallengeID(r, clientIP, captchaSite(r), kind, token)
+	return p.challengeStore.Status(id) != ChallengePending
 }
 
 func (p *Policy) recordCAPTCHAAnswer(r *http.Request, clientIP, kind, token string, success bool) {
@@ -1732,7 +1899,7 @@ func (p *Policy) purgeCAPTCHAAttemptsLocked(now int64) {
 
 func (p *Policy) captchaAttemptKey(r *http.Request, clientIP, kind, token string) string {
 	mac := hmac.New(sha256.New, p.secret)
-	for _, item := range []string{"captcha-attempt-v1", kind, clientIP, r.UserAgent(), mustRequestPath(r), token} {
+	for _, item := range []string{"captcha-attempt-v2", p.policyVersion, captchaSite(r), kind, clientIP, r.UserAgent(), mustRequestPath(r), token} {
 		_, _ = mac.Write([]byte(item))
 		_, _ = mac.Write([]byte{'\n'})
 	}
@@ -1871,8 +2038,7 @@ func (p *Policy) newImageChallenge(r *http.Request, clientIP string) (captcha.Im
 
 func (p *Policy) newImageChallengeForSite(r *http.Request, clientIP, site string) (captcha.ImageChallenge, error) {
 	exp := p.now().Add(2 * time.Minute)
-	owner := clientIP + "\n" + r.UserAgent()
-	peer := strings.TrimSpace(site) + "\x00" + clientIP
+	owner, peer := classicChallengeScope(r, clientIP, site)
 	reservation, err := p.challengeStore.ReserveScoped(owner, peer, exp)
 	if err != nil {
 		return captcha.ImageChallenge{}, err
@@ -1886,7 +2052,7 @@ func (p *Policy) newImageChallengeForSite(r *http.Request, clientIP, site string
 		p.challengeStore.Rollback(reservation)
 		return captcha.ImageChallenge{}, err
 	}
-	if err := p.challengeStore.Commit(reservation, captchaChallengeJTI("image", challenge.Token), exp); err != nil {
+	if err := p.challengeStore.Commit(reservation, p.classicChallengeID(r, clientIP, site, "image", challenge.Token), exp); err != nil {
 		p.challengeStore.Rollback(reservation)
 		return captcha.ImageChallenge{}, err
 	}
@@ -1898,6 +2064,7 @@ func (p *Policy) serveImageAudio(w http.ResponseWriter, r *http.Request, clientI
 }
 
 func (p *Policy) serveImageAudioForSite(w http.ResponseWriter, r *http.Request, clientIP, site, token string) {
+	r = r.WithContext(context.WithValue(r.Context(), captchaSiteKey{}, site))
 	if !p.allowCAPTCHAAudio(r, clientIP, token) {
 		http.Error(w, "audio challenge rate limited", http.StatusTooManyRequests)
 		return
@@ -1942,13 +2109,12 @@ func (p *Policy) sliderOptionsForSite(r *http.Request, clientIP, site string) ca
 }
 
 func (p *Policy) newSliderChallenge(r *http.Request, clientIP string) (captcha.SliderChallenge, error) {
-	return captcha.NewSliderChallenge(p.sliderOptions(r, clientIP))
+	return p.newSliderChallengeForSite(r, clientIP, canonicalSite(r.Host))
 }
 
 func (p *Policy) newSliderChallengeForSite(r *http.Request, clientIP, site string) (captcha.SliderChallenge, error) {
 	exp := p.now().Add(2 * time.Minute)
-	owner := clientIP + "\n" + r.UserAgent()
-	peer := strings.TrimSpace(site) + "\x00" + clientIP
+	owner, peer := classicChallengeScope(r, clientIP, site)
 	reservation, err := p.challengeStore.ReserveScoped(owner, peer, exp)
 	if err != nil {
 		return captcha.SliderChallenge{}, err
@@ -1962,11 +2128,43 @@ func (p *Policy) newSliderChallengeForSite(r *http.Request, clientIP, site strin
 		p.challengeStore.Rollback(reservation)
 		return captcha.SliderChallenge{}, err
 	}
-	if err := p.challengeStore.Commit(reservation, captchaChallengeJTI("slider", challenge.Token), exp); err != nil {
+	if err := p.challengeStore.Commit(reservation, p.classicChallengeID(r, clientIP, site, "slider", challenge.Token), exp); err != nil {
 		p.challengeStore.Rollback(reservation)
 		return captcha.SliderChallenge{}, err
 	}
 	return challenge, nil
+}
+
+// Keep admission quotas shared across paths. Only the individual pending
+// challenge is tied to its canonical path and policy version.
+func classicChallengeScope(r *http.Request, clientIP, site string) (owner, peer string) {
+	return clientIP + "\n" + r.UserAgent(), strings.TrimSpace(site) + "\x00" + clientIP
+}
+
+func (p *Policy) classicChallengeID(r *http.Request, clientIP, site, kind, token string) string {
+	path, ok := requestPath(r)
+	if !ok {
+		return ""
+	}
+	owner, peer := classicChallengeScope(r, clientIP, site)
+	return captchaChallengeJTI(kind, strings.Join([]string{p.policyVersion, path, owner, peer, strings.TrimSpace(token)}, "\x00"))
+}
+
+// A complete submission spends its challenge before the verifier runs. Only
+// the caller that consumed the pending entry may update the failure budget.
+func (p *Policy) consumeClassicChallenge(r *http.Request, clientIP, site, kind, token string) bool {
+	_, ok := p.claimClassicChallenge(r, clientIP, site, kind, token)
+	return ok
+}
+
+func (p *Policy) claimClassicChallenge(r *http.Request, clientIP, site, kind, token string) (time.Duration, bool) {
+	if p.failureTracker != nil && p.failureTracker.Check(p.failureKey(clientIP, site)).Blocked {
+		return 0, false
+	}
+	owner, peer := classicChallengeScope(r, clientIP, site)
+	id := p.classicChallengeID(r, clientIP, site, kind, token)
+	status, age, consumed := p.challengeStore.consume(id, owner, peer, true)
+	return age, consumed && status == ChallengeUsed
 }
 
 func captchaChallengeJTI(kind, token string) string {
@@ -1986,10 +2184,7 @@ func captchaFormValue(r *http.Request, key string) string {
 	if err := r.ParseForm(); err != nil {
 		return ""
 	}
-	if value := strings.TrimSpace(r.PostForm.Get(key)); value != "" {
-		return value
-	}
-	return strings.TrimSpace(r.Form.Get(key))
+	return strings.TrimSpace(r.PostForm.Get(key))
 }
 
 func (p *Policy) validChallengeAnswer(r *http.Request, clientIP string) bool {
@@ -2040,17 +2235,22 @@ func (p *Policy) challengeAnswerType(r *http.Request) string {
 }
 
 func submittedClassicCAPTCHAType(r *http.Request) string {
-	if r == nil {
+	if r == nil || r.Method != http.MethodPost || r.ParseForm() != nil {
 		return ""
 	}
+	return classicCAPTCHAFormType(r.PostForm)
+}
+
+func classicCAPTCHAFormType(form url.Values) string {
+	has := func(key string) bool { return strings.TrimSpace(form.Get(key)) != "" }
 	switch {
-	case captchaFormValue(r, "cw_cap_challenge_id") != "" || captchaFormValue(r, "cw_cap_token") != "":
+	case has("cw_cap_challenge_id") || has("cw_cap_token"):
 		return "cap"
-	case captchaFormValue(r, "cw_image_token") != "":
+	case has("cw_image_token"):
 		return "image"
-	case captchaFormValue(r, "cw_slider_token") != "":
+	case has("cw_slider_token"):
 		return "slider"
-	case captchaFormValue(r, "cw_pow_token") != "" || captchaFormValue(r, "cw_altcha") != "" || captchaFormValue(r, "cw_pow") != "":
+	case has("cw_pow_token") || has("cw_altcha") || has("cw_pow"):
 		return "pow"
 	default:
 		return ""
@@ -2076,20 +2276,10 @@ func (p *Policy) validImageQueryAnswerForSite(r *http.Request, clientIP, site st
 	if strings.TrimSpace(token) == "" || strings.TrimSpace(answer) == "" {
 		return false
 	}
-	if p.challengeStore.Status(captchaChallengeJTI("image", token)) != ChallengePending {
-		return false
-	}
-	if p.captchaLocked(r, clientIP, "image", token) {
-		p.recordChallengeMetric(ChallengeMetricCAPTCHABlocked, site, "image", clientIP)
+	if !p.consumeClassicChallenge(r, clientIP, site, "image", token) {
 		return false
 	}
 	ok := captcha.VerifyImage(p.imageOptionsForSite(r, clientIP, site), captcha.ImagePayload{Token: token, Answer: answer})
-	if ok {
-		status, consumed := p.challengeStore.Consume(captchaChallengeJTI("image", token))
-		if !consumed || status != ChallengeUsed {
-			ok = false
-		}
-	}
 	p.recordCAPTCHAAnswer(r, clientIP, "image", token, ok)
 	return ok
 }
@@ -2112,37 +2302,22 @@ func (p *Policy) validSliderQueryAnswerForSite(r *http.Request, clientIP, site s
 	if len(token) > maxCAPTCHATokenBytes || len(rawX) > maxSliderNumberBytes || len(rawDragMS) > maxSliderNumberBytes || len(track) > maxSliderTrackBytes {
 		return false
 	}
-	if strings.TrimSpace(token) == "" {
-		return false
-	}
-	if p.challengeStore.Status(captchaChallengeJTI("slider", token)) != ChallengePending {
-		return false
-	}
-	if p.captchaLocked(r, clientIP, "slider", token) {
-		p.recordChallengeMetric(ChallengeMetricCAPTCHABlocked, site, "slider", clientIP)
+	if token == "" || (p.sliderTrackRequired && track == "") {
 		return false
 	}
 	x, err := strconv.Atoi(rawX)
 	if err != nil {
-		p.recordCAPTCHAAnswer(r, clientIP, "slider", token, false)
 		return false
 	}
 	dragMS, err := strconv.Atoi(rawDragMS)
 	if err != nil {
-		p.recordCAPTCHAAnswer(r, clientIP, "slider", token, false)
 		return false
 	}
-	if p.sliderTrackRequired && strings.TrimSpace(track) == "" {
-		p.recordCAPTCHAAnswer(r, clientIP, "slider", token, false)
+	age, claimed := p.claimClassicChallenge(r, clientIP, site, "slider", token)
+	if !claimed {
 		return false
 	}
-	ok := captcha.VerifySlider(p.sliderOptionsForSite(r, clientIP, site), captcha.SliderPayload{Token: token, X: x, DragMS: dragMS, Track: track})
-	if ok {
-		status, consumed := p.challengeStore.Consume(captchaChallengeJTI("slider", token))
-		if !consumed || status != ChallengeUsed {
-			ok = false
-		}
-	}
+	ok := captcha.ValidSliderTiming(age, p.sliderCAPTCHAMinDrag, dragMS) && captcha.VerifySlider(p.sliderOptionsForSite(r, clientIP, site), captcha.SliderPayload{Token: token, X: x, DragMS: dragMS, Track: track})
 	p.recordCAPTCHAAnswer(r, clientIP, "slider", token, ok)
 	return ok
 }
@@ -2628,9 +2803,9 @@ type ChallengeText struct {
 	Lang, Title, Heading, Protected, FailedTitle, FailedBody                             string
 	ImageInstruction, ImageAlt, AudioHint, AnswerLabel, AnswerPlaceholder, Verify        string
 	SliderInstruction, SliderImageAlt, Checking, SliderNoticeTitle, SecurityVerification string
-	SliderLabel, SliderThumbLabel, SliderCopy, RefreshLabel                              string
+	SliderLabel, SliderThumbLabel, SliderCopy, SliderKeyboardHelp, RefreshLabel          string
 	AltchaInstruction, PoWInstruction, NoScript                                          string
-	ReleaseTitle, DragFirstTitle, DragFirstBody, SubmittedTitle, Elapsed                 string
+	ReleaseTitle, DragFirstTitle, DragFirstBody, SubmittedTitle                          string
 }
 
 type WaitingText struct {
@@ -2639,9 +2814,9 @@ type WaitingText struct {
 
 func localizedChallengeText(r *http.Request) ChallengeText {
 	if preferredLanguage(r) == "zh-CN" {
-		return ChallengeText{Lang: "zh-CN", Title: "浏览器验证", Heading: "浏览器验证", Protected: "CheeseWAF 正在保护本次请求。", FailedTitle: "验证失败", FailedBody: "已生成新的验证，请重试。", ImageInstruction: "请输入图片中的数字；如果图片不清晰，可以使用音频验证。", ImageAlt: "包含数字的验证码图片", AudioHint: "音频由服务端根据不透明挑战令牌生成，地址中不包含答案。", AnswerLabel: "验证码答案", AnswerPlaceholder: "输入数字", Verify: "验证", SliderInstruction: "拖动滑块，使拼图片与缺口重合；松开后将立即验证。", SliderImageAlt: "滑块拼图验证码图片", Checking: "正在验证", SliderNoticeTitle: "拖动拼图片填入缺口", SecurityVerification: "安全验证", SliderLabel: "滑块拼图位置", SliderThumbLabel: "拖动滑块；也可使用方向键调整，按 Enter 提交", SliderCopy: "拖动拼图片对齐缺口", RefreshLabel: "刷新验证", AltchaInstruction: "CheeseWAF 正在浏览器本地完成后台安全校验。", PoWInstruction: "CheeseWAF 正在确认本次访问环境，完成后台安全校验后将自动刷新。", NoScript: "后台安全校验和滑块验证需要 JavaScript；如需无 JavaScript 访问，请使用图形验证码模式。", ReleaseTitle: "对齐后松开滑块", DragFirstTitle: "请先拖动滑块", DragFirstBody: "请将拼图片移动到图片缺口。", SubmittedTitle: "已提交验证", Elapsed: "耗时"}
+		return ChallengeText{Lang: "zh-CN", Title: "浏览器验证", Heading: "浏览器验证", Protected: "CheeseWAF 正在保护本次请求。", FailedTitle: "验证失败", FailedBody: "已生成新的验证，请重试。", ImageInstruction: "请输入图片中的数字；如果图片不清晰，可以使用音频验证。", ImageAlt: "包含数字的验证码图片", AudioHint: "音频由服务端根据不透明挑战令牌生成，地址中不包含答案。", AnswerLabel: "验证码答案", AnswerPlaceholder: "输入数字", Verify: "验证", SliderInstruction: "拖动滑块，将拼图移到形状相同的缺口，松开即可验证。", SliderImageAlt: "滑块拼图验证码图片", Checking: "正在验证", SliderNoticeTitle: "将拼图移到形状相同的缺口", SecurityVerification: "安全验证", SliderLabel: "滑块拼图位置", SliderThumbLabel: "拖动滑块；也可使用方向键调整，按 Enter 提交", SliderCopy: "拖到同形缺口", SliderKeyboardHelp: "用方向键逐步调整位置，对齐后按 Enter 验证。", RefreshLabel: "刷新验证", AltchaInstruction: "CheeseWAF 正在浏览器本地完成后台安全校验。", PoWInstruction: "CheeseWAF 正在确认本次访问环境，完成后台安全校验后将自动刷新。", NoScript: "后台安全校验和滑块验证需要 JavaScript；如需无 JavaScript 访问，请使用图形验证码模式。", ReleaseTitle: "对齐后松开滑块", DragFirstTitle: "请先拖动滑块", DragFirstBody: "请将拼图移到形状相同的缺口。", SubmittedTitle: "已提交验证"}
 	}
-	return ChallengeText{Lang: "en", Title: "Browser verification", Heading: "Browser verification", Protected: "CheeseWAF is protecting this request.", FailedTitle: "Verification failed", FailedBody: "A new challenge has been generated. Please try again.", ImageInstruction: "Enter the digits shown in the image, or use the audio challenge if the image is unclear.", ImageAlt: "CAPTCHA image with digits", AudioHint: "Audio is generated server-side from an opaque challenge token; the URL does not contain the answer.", AnswerLabel: "CAPTCHA answer", AnswerPlaceholder: "Enter digits", Verify: "Verify", SliderInstruction: "Drag the slider so the puzzle piece fits the image gap. Verification is checked when you release it.", SliderImageAlt: "Puzzle slider CAPTCHA image", Checking: "Checking verification", SliderNoticeTitle: "Drag to fill the image gap", SecurityVerification: "Security verification", SliderLabel: "Puzzle slider position", SliderThumbLabel: "Drag slider, or use arrow keys and press Enter to submit", SliderCopy: "Drag to fit the puzzle piece", RefreshLabel: "Refresh challenge", AltchaInstruction: "CheeseWAF is completing a background security check in this browser.", PoWInstruction: "CheeseWAF is checking this browsing environment and will reload after the background security check completes.", NoScript: "JavaScript is required for the background security check and slider verification. Use image CAPTCHA mode if JavaScript-free access is required.", ReleaseTitle: "Release after aligning the piece", DragFirstTitle: "Drag the slider first", DragFirstBody: "Move the puzzle piece to the image gap.", SubmittedTitle: "Verification submitted", Elapsed: "Elapsed"}
+	return ChallengeText{Lang: "en", Title: "Browser verification", Heading: "Browser verification", Protected: "CheeseWAF is protecting this request.", FailedTitle: "Verification failed", FailedBody: "A new challenge has been generated. Please try again.", ImageInstruction: "Enter the digits shown in the image, or use the audio challenge if the image is unclear.", ImageAlt: "CAPTCHA image with digits", AudioHint: "Audio is generated server-side from an opaque challenge token; the URL does not contain the answer.", AnswerLabel: "CAPTCHA answer", AnswerPlaceholder: "Enter digits", Verify: "Verify", SliderInstruction: "Drag the piece to the gap with the same shape. Release to verify.", SliderImageAlt: "Puzzle slider CAPTCHA image", Checking: "Checking verification", SliderNoticeTitle: "Drag to the matching gap", SecurityVerification: "Security verification", SliderLabel: "Puzzle slider position", SliderThumbLabel: "Drag slider, or use arrow keys and press Enter to submit", SliderCopy: "Match the shape", SliderKeyboardHelp: "Use the arrow keys to adjust the piece, then press Enter to verify.", RefreshLabel: "Refresh challenge", AltchaInstruction: "CheeseWAF is completing a background security check in this browser.", PoWInstruction: "CheeseWAF is checking this browsing environment and will reload after the background security check completes.", NoScript: "JavaScript is required for the background security check and slider verification. Use image CAPTCHA mode if JavaScript-free access is required.", ReleaseTitle: "Release after aligning the piece", DragFirstTitle: "Drag the slider first", DragFirstBody: "Move the piece to the gap with the same shape.", SubmittedTitle: "Verification submitted"}
 }
 
 func localizedWaitingText(r *http.Request) WaitingText {
@@ -2905,7 +3080,11 @@ var challengeTemplate = template.Must(template.New("bot-challenge").Parse(`<!doc
     .slider-stage{position:relative;width:min(100%,var(--slider-width,100%));height:auto;line-height:0;user-select:none}
     .slider-stage img{display:block;width:100%;height:auto;user-select:none;-webkit-user-drag:none}
     .slider-stage::after{position:absolute;inset:0;content:"";pointer-events:none;border-radius:inherit;box-shadow:inset 0 1px 0 rgba(255,255,255,.55),inset 0 0 0 1px rgba(255,255,255,.12)}
-    .slider-piece{position:absolute;left:0;top:0;width:var(--piece);height:var(--piece);filter:drop-shadow(0 0 .8px rgba(255,255,255,.96)) drop-shadow(0 0 .7px rgba(15,23,42,.7)) drop-shadow(1.2px 0 0 rgba(255,255,255,.72)) drop-shadow(-1.2px 0 0 rgba(15,23,42,.5)) drop-shadow(0 -1.2px 0 rgba(15,23,42,.36)) drop-shadow(0 1.2px 0 rgba(255,255,255,.62)) drop-shadow(0 8px 12px rgba(15,23,42,.2));pointer-events:none;transition:transform .18s cubic-bezier(.22,.8,.22,1)}
+    {{if .UseSlider}}
+    .slider-stage,.slider-track{--slider-width:{{.SliderWidth}}px}
+    .slider-stage .slider-piece{width:calc(100% * {{.SliderPieceSize}} / {{.SliderWidth}})}
+    {{end}}
+    .slider-piece{position:absolute;left:0;top:0;filter:drop-shadow(0 0 .8px rgba(255,255,255,.96)) drop-shadow(0 0 .7px rgba(15,23,42,.7)) drop-shadow(1.2px 0 0 rgba(255,255,255,.72)) drop-shadow(-1.2px 0 0 rgba(15,23,42,.5)) drop-shadow(0 -1.2px 0 rgba(15,23,42,.36)) drop-shadow(0 1.2px 0 rgba(255,255,255,.62)) drop-shadow(0 8px 12px rgba(15,23,42,.2));pointer-events:none;transition:transform .18s cubic-bezier(.22,.8,.22,1)}
     .stage-tip{position:absolute;left:50%;bottom:10px;z-index:3;max-width:calc(100% - 28px);padding:7px 11px;border:1px solid rgba(182,106,20,.38);border-radius:999px;background:var(--warning-bg);color:var(--warning);box-shadow:0 12px 28px rgba(182,106,20,.12);font-size:12px;font-weight:700;line-height:1.35;text-align:center;transform:translateX(-50%)}
     .slider-track{position:relative;width:min(100%,var(--slider-width,100%));height:40px;border:1px solid var(--line);border-radius:999px;background:linear-gradient(180deg,#fff,var(--soft));overflow:hidden;touch-action:none;cursor:grab;box-shadow:inset 0 1px 0 rgba(255,255,255,.52),0 8px 18px rgba(24,34,52,.08)}
     .slider-track::after{position:absolute;inset:1px;content:"";border-radius:inherit;background:linear-gradient(100deg,transparent 0%,rgba(255,255,255,.56) 46%,transparent 58%);opacity:.28;pointer-events:none;transform:translateX(-100%);animation:shimmer 2.6s ease-in-out infinite}
@@ -2944,13 +3123,13 @@ var challengeTemplate = template.Must(template.New("bot-challenge").Parse(`<!doc
     {{else if .UseSlider}}
       <p>{{.SliderInstruction}}</p>
       <form id="slider-form" class="captcha" method="post" action="{{.ReturnURL}}" autocomplete="off">
-        <div class="slider-stage" style="--piece:{{.SliderPieceSize}}px;--slider-width:{{.SliderWidth}}px">
+        <div class="slider-stage">
           <img src="{{.SliderImage}}" width="{{.SliderWidth}}" height="{{.SliderHeight}}" alt="{{.SliderImageAlt}}" draggable="false">
           <img id="slider-piece" class="slider-piece" src="{{.SliderPiece}}" width="{{.SliderPieceSize}}" height="{{.SliderPieceSize}}" alt="" draggable="false">
           <div id="stage-tip" class="stage-tip" role="status" aria-live="polite" hidden>{{.Checking}}</div>
         </div>
         <div id="slider-notice" class="notice" role="status" aria-live="polite" hidden><strong>{{.SliderNoticeTitle}}</strong><span>{{.SecurityVerification}}</span></div>
-        <div id="slider-track" class="slider-track" role="group" aria-label="{{.SliderLabel}}" style="--piece:{{.SliderPieceSize}}px;--slider-width:{{.SliderWidth}}px">
+        <div id="slider-track" class="slider-track" role="group" aria-label="{{.SliderLabel}}">
           <span id="slider-fill" class="slider-fill"></span>
           <button id="slider-thumb" class="slider-thumb" type="button" role="slider" aria-label="{{.SliderThumbLabel}}" aria-valuemin="0" aria-valuemax="{{.SliderTrackWidth}}" aria-valuenow="0">&rarr;</button>
           <span id="slider-copy" class="slider-copy">{{.SliderCopy}}</span>
@@ -3020,12 +3199,14 @@ var challengeTemplate = template.Must(template.New("bot-challenge").Parse(`<!doc
       const minDragMS = {{.SliderMinDragMS}};
       let drag = null;
       let locked = false;
-      let trackPoints = [];
+      const travel = () => Math.max(1, track.clientWidth - thumb.offsetWidth);
+      const value = () => Number(thumb.getAttribute("aria-valuenow"));
       function apply(x){
         const next = Math.max(0, Math.min(trackWidth, Math.round(x)));
-        thumb.style.transform = "translateX(" + next + "px)";
-        piece.style.transform = "translate3d(" + next + "px," + targetY + "px,0)";
-        fill.style.width = (next + pieceSize / 2) + "px";
+        const offset = next / trackWidth * travel();
+        thumb.style.transform = "translateX(" + offset + "px)";
+        piece.style.transform = "translate3d(" + (100 * next / pieceSize) + "%," + (100 * targetY / pieceSize) + "%,0)";
+        fill.style.width = (offset + thumb.offsetWidth / 2) + "px";
         thumb.setAttribute("aria-valuenow", String(next));
         return next;
       }
@@ -3035,77 +3216,100 @@ var challengeTemplate = template.Must(template.New("bot-challenge").Parse(`<!doc
         notice.querySelector("strong").textContent = title;
         notice.querySelector("span").textContent = body;
       }
-      function rel(event, x, type){
-        const rect = track.getBoundingClientRect();
-        const scaledX = rect.width > 0 ? Math.round(Math.max(0, Math.min(trackWidth, x))) : Math.round(x);
-        const scaledY = rect.height > 0 ? Math.round(event.clientY - rect.top) : 0;
-        return {x: scaledX, y: scaledY, t: drag ? Math.max(0, Math.round(performance.now() - drag.at)) : 0, type: type};
+      function begin(id, origin, x, y){
+        drag = {id, origin, start:x, at:performance.now(), moves:0, stride:1, points:[{x,y,t:0,type:"down"}]};
       }
-      function start(event){
-        if (locked) return;
-        track.setPointerCapture(event.pointerId);
-        event.preventDefault();
-        drag = {id:event.pointerId, origin:event.clientX, start: Number(thumb.getAttribute("aria-valuenow") || "0"), at: performance.now()};
-        trackPoints = [rel(event, drag.start, "down")];
-        setNotice("", "{{.ReleaseTitle}}", "{{.SecurityVerification}}");
+      const elapsed = () => Math.max(0, Math.round(performance.now() - drag.at));
+      function sample(x, y){
+        // Decimate the entire gesture uniformly, leaving room for down and up.
+        drag.moves++;
+        if (drag.moves % drag.stride !== 0) return;
+        if (drag.points.length >= 63) {
+          drag.points = drag.points.filter((_, i) => i % 2 === 0);
+          drag.stride *= 2;
+          if (drag.moves % drag.stride !== 0) return;
+        }
+        drag.points.push({x,y,t:elapsed(),type:"move"});
       }
-      function move(event){
-        if (!drag || drag.id !== event.pointerId) return;
-        const x = apply(drag.start + event.clientX - drag.origin);
-        trackPoints.push(rel(event, x, "move"));
-        if (trackPoints.length > 96) trackPoints.splice(1, trackPoints.length - 96);
-      }
-      function finish(event){
-        if (!drag || drag.id !== event.pointerId) return;
-        const x = apply(drag.start + event.clientX - drag.origin);
-        trackPoints.push(rel(event, x, "up"));
-        inputX.value = String(x);
-        inputMS.value = String(Math.max(0, Math.round(performance.now() - drag.at)));
-        inputTrack.value = JSON.stringify(trackPoints);
-        drag = null;
-        if (x <= 0) {
-          setNotice("warning", "{{.DragFirstTitle}}", "{{.DragFirstBody}}");
-          apply(0);
+      function submit(x, y){
+        const duration = elapsed();
+        const positions = new Set(drag.points.map(point => point.x));
+        positions.add(x);
+        if (x <= 0 || positions.size < 3 || duration < minDragMS) {
+          if (drag.id === null) {
+            setNotice("warning", "{{.SliderNoticeTitle}}", "{{.SliderKeyboardHelp}}");
+          } else {
+            drag = null;
+            apply(0);
+            setNotice("warning", "{{.DragFirstTitle}}", "{{.DragFirstBody}}");
+          }
           return;
         }
+        drag.points.push({x,y,t:duration,type:"up"});
+        inputX.value = String(x);
+        inputMS.value = String(duration);
+        inputTrack.value = JSON.stringify(drag.points);
+        drag = null;
         locked = true;
+        refresh.disabled = true;
         tip.hidden = false;
-        setNotice("success", "{{.SubmittedTitle}}", "{{.Elapsed}} " + (Number(inputMS.value) / 1000).toFixed(2) + "s");
+        setNotice("success", "{{.SubmittedTitle}}", "{{.Checking}}");
         copy.textContent = "{{.SubmittedTitle}}";
         window.setTimeout(function(){ document.getElementById("slider-form").submit(); }, 120);
       }
+      const pointerX = event => apply(drag.start + (event.clientX - drag.origin) * trackWidth / travel());
+      const pointerY = event => Math.round(event.clientY - track.getBoundingClientRect().top);
+      function cancel(event){
+        if (!drag || drag.id !== event.pointerId) return;
+        drag = null;
+        apply(0);
+        notice.hidden = true;
+      }
       apply(0);
-      track.addEventListener("pointerdown", start);
-      track.addEventListener("pointermove", move);
-      track.addEventListener("pointerup", finish);
-      track.addEventListener("pointercancel", finish);
+      window.addEventListener("resize", () => apply(value()));
+      track.addEventListener("pointerdown", event => {
+        if (locked || (drag && drag.id !== null) || event.button !== 0) return;
+        event.preventDefault();
+        track.setPointerCapture(event.pointerId);
+        begin(event.pointerId, event.clientX, value(), pointerY(event));
+      });
+      track.addEventListener("pointermove", event => {
+        if (!drag || drag.id !== event.pointerId) return;
+        sample(pointerX(event), pointerY(event));
+      });
+      track.addEventListener("pointerup", event => {
+        if (!drag || drag.id !== event.pointerId) return;
+        submit(pointerX(event), pointerY(event));
+      });
+      track.addEventListener("pointercancel", cancel);
+      track.addEventListener("lostpointercapture", cancel);
       thumb.addEventListener("keydown", function(event){
-        if (locked) return;
-        const current = Number(thumb.getAttribute("aria-valuenow") || "0");
+        if (locked || (drag && drag.id !== null)) return;
+        const current = value();
         let next = current;
         if (event.key === "ArrowLeft" || event.key === "ArrowDown") next = current - (event.shiftKey ? 10 : 2);
         else if (event.key === "ArrowRight" || event.key === "ArrowUp") next = current + (event.shiftKey ? 10 : 2);
-        else if (event.key === "Home") next = 0;
-        else if (event.key === "End") next = trackWidth;
-        else if (event.key === "Enter" || event.key === " ") {
+        else if (event.key === "Home" || event.key === "End") {
           event.preventDefault();
-          const x = apply(current);
-          if (x <= 0) { setNotice("warning", "{{.DragFirstTitle}}", "{{.DragFirstBody}}"); return; }
-          inputX.value = String(x);
-          const keyboardDragMS = Math.max(minDragMS, 500);
-          const middleX = Math.max(1, Math.min(x - 1, Math.round(x / 2)));
-          inputMS.value = String(keyboardDragMS);
-          inputTrack.value = JSON.stringify([{x:0,y:0,t:0,type:"down"},{x:middleX,y:0,t:Math.round(keyboardDragMS / 2),type:"move"},{x:x,y:0,t:keyboardDragMS,type:"up"}]);
-          locked = true;
-          tip.hidden = false;
-          setNotice("success", "{{.SubmittedTitle}}", "{{.Elapsed}} " + (keyboardDragMS / 1000).toFixed(2) + "s");
-          copy.textContent = "{{.SubmittedTitle}}";
-          window.setTimeout(function(){ document.getElementById("slider-form").submit(); }, 120);
+          drag = null;
+          apply(event.key === "Home" ? 0 : trackWidth);
+          setNotice("", "{{.SliderNoticeTitle}}", "{{.SliderKeyboardHelp}}");
+          return;
+        } else if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          if (!drag) {
+            setNotice("warning", "{{.SliderNoticeTitle}}", "{{.SliderKeyboardHelp}}");
+            return;
+          }
+          submit(current, 0);
           return;
         } else return;
         event.preventDefault();
-        apply(next);
-        setNotice("", "{{.ReleaseTitle}}", "{{.SecurityVerification}}");
+        const x = apply(next);
+        if (x === current) return;
+        if (!drag) begin(null, 0, current, 0);
+        sample(x, 0);
+        setNotice("", "{{.SliderNoticeTitle}}", "{{.SliderKeyboardHelp}}");
       });
       refresh.addEventListener("click", function(){ window.location.replace("{{.ReturnURL}}"); });
     })();
