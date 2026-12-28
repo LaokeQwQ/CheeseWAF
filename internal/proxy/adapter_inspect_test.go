@@ -341,3 +341,48 @@ func TestInspectAdapterTreatsBodyTruncatedFlagAsIncomplete(t *testing.T) {
 		t.Fatalf("truncated flag action = %q, want challenge (reason %q)", decision.Action, decision.Reason)
 	}
 }
+
+func TestInspectAdapterPreservesClosedActionForProvisionalHit(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		policy    string
+		severity  engine.Severity
+		bodyState adapterapi.BodyState
+		truncated bool
+		want      adapterapi.Action
+		status    int
+		ruleID    string
+	}{
+		{"marked", config.BudgetPolicyClosed, engine.SeverityHigh, adapterapi.BodyStateTruncated, true, adapterapi.ActionChallenge, http.StatusUnauthorized, "pipeline.incomplete"},
+		{"flag", config.BudgetPolicyClosed, engine.SeverityHigh, "", true, adapterapi.ActionChallenge, http.StatusUnauthorized, "pipeline.incomplete"},
+		{"complete", config.BudgetPolicyClosed, engine.SeverityHigh, "", false, adapterapi.ActionLog, 0, "pre"},
+		{"observe", config.BudgetPolicyObserve, engine.SeverityHigh, "", true, adapterapi.ActionLog, 0, "pre"},
+		{"open", config.BudgetPolicyOpen, engine.SeverityHigh, "", true, adapterapi.ActionLog, 0, "pre"},
+		{"confirmed", config.BudgetPolicyClosed, engine.SeverityCritical, "", true, adapterapi.ActionBlock, http.StatusForbidden, "pre"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Default()
+			cfg.Protection.Policy.WebAttack = config.ProtectionLevelLow
+			cfg.Sites = []config.SiteConfig{{
+				ID: "site-1", Name: "admission", Domains: []string{"app.example"}, Enabled: true,
+				WAF: config.WAFConfig{Enabled: true, Mode: "block", ParanoiaLevel: 3,
+					SemanticPolicy: config.SemanticPolicyConfig{BudgetExhaustedPolicy: tc.policy}},
+			}}
+			server, err := NewServer(&cfg, engine.NewPipeline(adapterStaticResultDetector{engine.DetectionResult{
+				Detected: true, DetectorID: "pre", Category: "exposure", Action: engine.ActionBlock,
+				Confidence: 0.99, Severity: tc.severity, ContinueInspection: tc.severity < engine.SeverityCritical,
+			}}), noopSink{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			d, err := server.InspectAdapter(t.Context(), adapterapi.Request{
+				ContractVersion: adapterapi.Version, Source: adapterapi.SourceGeneric, Authority: "app.example",
+				Method: http.MethodPost, Path: "/upload", BodyForwarded: true, Body: []byte("example"),
+				BodyTruncated: tc.truncated, BodyState: tc.bodyState,
+			})
+			if err != nil || d.Action != tc.want || d.StatusCode != tc.status || d.RuleID != tc.ruleID {
+				t.Fatalf("decision = %+v, err=%v", d, err)
+			}
+		})
+	}
+}
