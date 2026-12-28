@@ -16,7 +16,7 @@ require (
 	github.com/hashicorp/raft v1.8.0
 	github.com/hashicorp/raft-boltdb/v2 v2.4.2
 	github.com/jackc/pgx/v5 v5.14.0
-	github.com/openai/openai-go/v4 v4.4.0
+	github.com/openai/openai-go/v4 v4.16.1
 	github.com/oschwald/maxminddb-golang/v2 v2.10.1
 	github.com/quic-go/quic-go v0.67.0
 	github.com/spf13/cobra v1.10.2
