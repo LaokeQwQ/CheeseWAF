@@ -50,6 +50,81 @@ func TestGraphQLRetainsJSONFieldContext(t *testing.T) {
 	}
 }
 
+func TestGraphQLMatchesJSONRCEVerdict(t *testing.T) {
+	detect := func(t *testing.T, path, body string) *engine.DetectionResult {
+		t.Helper()
+		req := httptest.NewRequest("POST", path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		ctx, err := engine.NewRequestContext(req, "default")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := NewAnalyzer("block", 5, "rce").Detect(t.Context(), ctx)
+		if err != nil {
+			t.Fatalf("%s: %v", path, err)
+		}
+		return got
+	}
+
+	// Check the final decision, not just the presence of a JSON candidate.
+	// Both requests carry the same bytes; only the routing path differs.
+	for _, tc := range []struct {
+		name, body string
+		block      bool
+	}{
+		{"command field", `{"query":"query { catalog { title } }","variables":{"cmd":"id"}}`, true},
+		{"escaped key", `{"query":"query { catalog { title } }","variables":{"c\u006dd":"id"}}`, true},
+		{"localized value", `{"query":"query { catalog { title } }","variables":{"cmd":"预览"}}`, false},
+		{"ordinary field", `{"query":"query { catalog { title } }","variables":{"title":"id"}}`, false},
+		{"ordinary value", `{"query":"query { catalog { title } }","variables":{"cmd":"catalogPreview"}}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plain := detect(t, "/items", tc.body)
+			graphql := detect(t, "/graphql", tc.body)
+			if !tc.block {
+				if plain != nil || graphql != nil {
+					t.Fatalf("expected no findings: JSON=%+v GraphQL=%+v", plain, graphql)
+				}
+				return
+			}
+			if plain == nil || !plain.Detected || plain.Category != "rce" || plain.Action != engine.ActionBlock || plain.Payload != "id" {
+				t.Fatalf("expected RCE block for JSON: %+v", plain)
+			}
+			if graphql == nil || *graphql != *plain {
+				t.Fatalf("different RCE verdicts: JSON=%+v GraphQL=%+v", plain, graphql)
+			}
+		})
+	}
+}
+
+func TestJSONKeyAndValueSurviveCandidateDedup(t *testing.T) {
+	// Place the pair near the middle so the wider input reaches map-based
+	// deduplication before either member of the pair is visited.
+	const extra = `"a":"01","b":"02","c":"03","d":"04","e":"05","f":"06","g":"07",`
+	for _, body := range []string{
+		`{"title":"title"}`,
+		`{` + extra + `"title":"title","items":{` + extra + `"tail":"08"}}`,
+	} {
+		r := httptest.NewRequest("POST", "/items", nil)
+		r.Header.Set("Content-Type", "application/json")
+		ctx := &engine.RequestContext{Request: r, DecodedBody: []byte(body)}
+		var keys, values int
+		for _, c := range extractCandidates(ctx) {
+			if c.input.Source != "body.json" || c.input.Name != "title" || c.text != "title" {
+				continue
+			}
+			if c.input.jsonKey {
+				keys++
+			} else {
+				values++
+			}
+		}
+		if keys != 1 || values != 1 || ctx.Metadata["semantic_input_incomplete"] == true {
+			t.Fatalf("body=%s keys=%d values=%d metadata=%+v", body, keys, values, ctx.Metadata)
+		}
+	}
+}
+
 func TestGraphQLSharesJSONTraversalStatus(t *testing.T) {
 	req := httptest.NewRequest("POST", "/graphql", nil)
 	req.Header.Set("Content-Type", "application/json")

@@ -14,7 +14,7 @@ import (
 func normalizeInputs(in []InputPoint) []string {
 	out := make([]string, 0, len(in))
 	for _, ip := range in {
-		out = append(out, fmt.Sprintf("%s\x00%s\x00%s\x00%v", ip.Source, ip.Name, ip.Raw, ip.Layers))
+		out = append(out, fmt.Sprintf("%s\x00%s\x00%s\x00%v\x00%t", ip.Source, ip.Name, ip.Raw, ip.Layers, ip.jsonKey))
 	}
 	sort.Strings(out)
 	return out
@@ -48,6 +48,35 @@ func assertSameFlattening(t *testing.T, body string) {
 	for i := range got {
 		if got[i] != want[i] {
 			t.Fatalf("input mismatch for %q at %d:\n fast=%q\n dec =%q", body, i, got[i], want[i])
+		}
+	}
+}
+
+func TestJSONObjectKeyAndValueRoles(t *testing.T) {
+	const body = `{"variables":{"title":"title"}}`
+	var stream []InputPoint
+	st := flattenJSONInputsStream("body.json", "", []byte(body), &stream)
+	if st.omitted {
+		t.Fatalf("incomplete stream: %+v", st)
+	}
+	for name, points := range map[string][]InputPoint{
+		"walker":  flattenViaFast(t, body),
+		"decoder": flattenViaDecoder(t, body),
+		"stream":  stream,
+	} {
+		var keys, values int
+		for _, p := range points {
+			if p.Source != "body.json" || p.Name != "variables.title" || p.Raw != "title" {
+				continue
+			}
+			if p.jsonKey {
+				keys++
+			} else {
+				values++
+			}
+		}
+		if keys != 1 || values != 1 {
+			t.Fatalf("%s: got keys=%d values=%d, want one of each", name, keys, values)
 		}
 	}
 }
