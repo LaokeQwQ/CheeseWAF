@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { memo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Eye, EyeOff, KeyRound, LockKeyhole, UserRound } from 'lucide-react';
 import { Input, Label } from '@/components/ui';
@@ -9,14 +9,16 @@ const fields = {
   totp: { icon: KeyRound, autoComplete: 'one-time-code' },
 };
 
+export type LoginFieldName = keyof typeof fields;
+
 type LoginFieldProps = {
-  name: keyof typeof fields;
+  name: LoginFieldName;
   value: string;
-  onChange: (value: string) => void;
+  onChange: (name: LoginFieldName, value: string) => void;
   invalid: boolean;
 };
 
-export function LoginField({ name, value, onChange, invalid }: LoginFieldProps) {
+export const LoginField = memo(function LoginField({ name, value, onChange, invalid }: LoginFieldProps) {
   const { t } = useTranslation();
   const [revealed, setRevealed] = useState(false);
   const { icon: Icon, autoComplete } = fields[name];
@@ -34,6 +36,7 @@ export function LoginField({ name, value, onChange, invalid }: LoginFieldProps) 
           id={id}
           type={name === 'password' && !revealed ? 'password' : 'text'}
           autoComplete={autoComplete}
+          placeholder={name === 'totp' ? t('login.totpPlaceholder') : undefined}
           maxLength={name === 'totp' ? 6 : undefined}
           inputMode={name === 'totp' ? 'numeric' : undefined}
           autoCapitalize="none"
@@ -41,7 +44,7 @@ export function LoginField({ name, value, onChange, invalid }: LoginFieldProps) 
           aria-invalid={invalid}
           aria-describedby={invalid ? 'login-error' : undefined}
           value={value}
-          onChange={(event) => onChange(event.target.value)}
+          onChange={(event) => onChange(name, event.target.value)}
         />
         {name === 'password' && (
           <button
@@ -57,4 +60,4 @@ export function LoginField({ name, value, onChange, invalid }: LoginFieldProps) 
       </div>
     </div>
   );
-}
+});
