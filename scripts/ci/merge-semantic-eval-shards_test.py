@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 """Regression coverage for semantic shard-report merging."""
 
+from contextlib import redirect_stderr, redirect_stdout
+import hashlib
+import io
 import json
+import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 SCRIPT = Path(__file__).with_name("merge-semantic-eval-shards.py")
@@ -22,7 +27,70 @@ def report_with_failed_cases(cases):
     }
 
 
+def publish(root, timestamp):
+    checksums = []
+    files = [root / f"report-shard-{i}.json" for i in range(2)]
+    for path in files:
+        raw = json.dumps({"timestamp": timestamp, "sources": {}}).encode()
+        path.write_bytes(raw)
+        checksums.append(f"{hashlib.sha256(raw).hexdigest()} *{path.name}\n")
+    (root / ".semantic-shards.sha256").write_bytes("".join(checksums).encode())
+    return files
+
+
 class MergeSemanticEvalShardsTests(unittest.TestCase):
+    def assert_rejected(self, *args):
+        result = subprocess.run([sys.executable, SCRIPT, *args], capture_output=True, text=True, timeout=30)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_published_set_requires_all_and_only_committed_shards(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = publish(root, "first")
+            valid = subprocess.run([sys.executable, SCRIPT, *files], capture_output=True, text=True, check=True)
+            self.assertEqual(json.loads(valid.stdout)["shards"], 2)
+            self.assert_rejected(files[0])
+            self.assert_rejected(files[0], files[0])
+            other = root / "other"
+            other.mkdir()
+            self.assert_rejected(files[0], publish(other, "first")[1])
+            (root / "report-shard-preview.json").write_bytes(b"unmanaged")
+            subprocess.run([sys.executable, SCRIPT, "--published", root], capture_output=True, check=True)
+            for lock in (root / ".eval-publish", root / ".eval-publish.reclaim"):
+                lock.mkdir()
+                self.assert_rejected(*files)
+                lock.rmdir()
+            files[1].write_bytes(b'{"timestamp": "different"}')
+            self.assert_rejected(*files)
+            files[1].unlink()
+            self.assert_rejected("--published", root)
+            (root / ".semantic-shards.sha256").unlink()
+            self.assert_rejected("--published", root)
+            # Unmarked, standalone historical reports still support positional arguments.
+            subprocess.run([sys.executable, SCRIPT, files[0]], capture_output=True, check=True)
+
+    def test_publisher_completes_between_two_reads(self):
+        main = runpy.run_path(str(SCRIPT))["main"]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = publish(root, "first")
+            read = Path.read_bytes
+
+            def read_and_publish(path):
+                raw = read(path)
+                if path == files[0]:
+                    publish(root, "second")
+                return raw
+
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with patch.object(sys, "argv", [str(SCRIPT), *map(str, files)]), patch.object(Path, "read_bytes", read_and_publish):
+                with redirect_stdout(stdout), redirect_stderr(stderr):
+                    self.assertNotEqual(main(), 0)
+            self.assertEqual(stdout.getvalue(), "")
+            self.assertIn("second", files[1].read_text())
+
     def test_primary_diagnostics_accept_valid_overlap_and_omitted_scope(self):
         report = {
             "sources": {"requests": {"benign_total": 10, "benign_fp": 2, "attack_total": 10, "attack_hit": 7}},

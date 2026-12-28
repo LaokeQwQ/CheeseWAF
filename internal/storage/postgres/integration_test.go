@@ -95,6 +95,48 @@ func TestPostgreSQLManagementStoreIntegration(t *testing.T) {
 			t.Fatalf("complete review: item=%+v err=%v", completed, err)
 		}
 	})
+	t.Run("AutomaticReviewLeaseRecovery", func(t *testing.T) {
+		item := &storage.ReviewItem{SiteID: "catalog", URI: "/stock", Payload: "sample"}
+		if err := s.CreateReviewItem(ctx, item); err != nil {
+			t.Fatal(err)
+		}
+		abandoned, err := s.ClaimReviewItemForAutomation(ctx, item.ID, "block_payload")
+		if err != nil || abandoned == nil {
+			t.Fatalf("automatic claim: %+v %v", abandoned, err)
+		}
+		if _, err := db.ExecContext(ctx, `UPDATE review_items SET decision_claim_expires_at=$1 WHERE id=$2`, time.Now().UTC().Add(-time.Hour), item.ID); err != nil {
+			t.Fatal(err)
+		}
+		for range 2 {
+			items, err := s.ListExpiredReviewClaims(ctx, time.Now(), "", 10)
+			if err != nil || len(items) != 1 || items[0].ID != item.ID || items[0].SiteID != item.SiteID {
+				t.Fatalf("discovery lost pending recovery: %+v %v", items, err)
+			}
+		}
+		if err := s.ReleaseReviewItem(ctx, item.ID, abandoned.Token); err == nil {
+			t.Fatal("expired worker cleared automatic reservation")
+		}
+		if manual, err := s.ClaimReviewItem(ctx, item.ID, "allow"); err != nil || manual != nil {
+			t.Fatalf("manual decision took unreconciled rule: %+v %v", manual, err)
+		}
+		recovered, err := s.ReclaimExpiredReviewItem(ctx, item.ID)
+		if err != nil || recovered == nil || recovered.Token == abandoned.Token || recovered.Item.Payload != item.Payload {
+			t.Fatalf("recovery did not rotate lease and read current row: %+v %v", recovered, err)
+		}
+		if duplicate, err := s.ReclaimExpiredReviewItem(ctx, item.ID); err != nil || duplicate != nil {
+			t.Fatalf("duplicate recovery: %+v %v", duplicate, err)
+		}
+		if err := s.ReleaseReviewItem(ctx, item.ID, recovered.Token); err != nil {
+			t.Fatal(err)
+		}
+		manual, err := s.ClaimReviewItem(ctx, item.ID, "allow")
+		if err != nil || manual == nil {
+			t.Fatalf("manual decision unavailable after cleanup: %+v %v", manual, err)
+		}
+		if err := s.ReleaseReviewItem(ctx, item.ID, manual.Token); err != nil {
+			t.Fatal(err)
+		}
+	})
 	site := &storage.Site{ID: "site-timestamp-precision", Name: "Timestamp precision", Domains: []string{"example.test"}, Upstreams: []string{"http://127.0.0.1:8080"}}
 	if err := s.CreateSite(ctx, site); err != nil {
 		t.Fatal(err)

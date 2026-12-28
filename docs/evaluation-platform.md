@@ -520,11 +520,24 @@ Run the full evaluation in eight parallel shards and merge the reports:
 SEMANTIC_EVAL_SHARDS=8 SEMANTIC_EVAL_LOG_DIR=/tmp/semantic-eval-shards SEMANTIC_EVAL_TIMEOUT=20m bash scripts/ci/run-semantic-eval-shards.sh
 ```
 
-Merge existing shard reports directly:
+Recompute a committed run on stdout. Do not redirect to the runner's
+`merged-report.json`: shell redirection would truncate it before validation.
 
 ```bash
-python3 scripts/ci/merge-semantic-eval-shards.py /tmp/semantic-eval-shards/report-shard-*.json > /tmp/semantic-eval-shards/merged-report.json
+python3 scripts/ci/merge-semantic-eval-shards.py --published /tmp/semantic-eval-shards
 ```
+
+The runner publishes `.semantic-shards.sha256` last, using `sha256sum` or
+`shasum`. This marker also commits the shards when Python is unavailable and
+no aggregate is generated. The reader checks the publication lock and marker
+before and after reading, then checks the exact bytes it merged. A missing
+shard, a changed generation or an interrupted publication fails without
+printing a partial aggregate. Retry after the publisher finishes, or rerun
+the full evaluation if the set is incomplete.
+
+For standalone historical reports, pass filenames instead of `--published`.
+A marked directory still requires the complete committed set. Unmarked files
+have no proof of common provenance.
 
 ## Semantic engine microbenchmark
 

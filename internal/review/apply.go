@@ -43,8 +43,8 @@ func (m *SiteMutationLock) LockContext(ctx context.Context) error {
 	}
 }
 
-// PayloadRules creates a fresh ID per application. Rollback never matches
-// by payload. Standalone queues without a management API use a local lock.
+// PayloadRules uses stable IDs for automatic decisions and fresh IDs otherwise.
+// Standalone queues without a management API use a local lock.
 type PayloadRules struct {
 	Store storage.Store
 	// Publish reports whether the change may still be visible. On error,
@@ -91,7 +91,7 @@ func (p *PayloadRules) Apply(ctx context.Context, item *storage.ReviewItem) (str
 		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if created {
-			if undoErr := p.removeRule(cleanup, item.SiteID, id); undoErr != nil {
+			if undoErr := p.removeRule(cleanup, item, id); undoErr != nil {
 				return id, errors.Join(err, undoErr)
 			}
 		}
@@ -118,7 +118,7 @@ func (p *PayloadRules) Rollback(ctx context.Context, item *storage.ReviewItem, i
 	}
 	defer lock.Unlock()
 
-	if err := p.removeRule(ctx, item.SiteID, id); err != nil {
+	if err := p.removeRule(ctx, item, id); err != nil {
 		return err
 	}
 	_, err := p.reload(ctx)
@@ -128,8 +128,7 @@ func (p *PayloadRules) Rollback(ctx context.Context, item *storage.ReviewItem, i
 	return err
 }
 
-// Finalize forgets process-local rollback bookkeeping after the store has
-// confirmed the review decision. It performs no rule mutation.
+// Finalize forgets process-local rollback bookkeeping without mutating rules.
 func (p *PayloadRules) Finalize(item *storage.ReviewItem, id string) {
 	if p == nil || item == nil || id == "" {
 		return
@@ -145,13 +144,13 @@ func (p *PayloadRules) forgetOwnership(itemID, ruleID string) {
 
 // Other processes need not share this lock. Rebase on the newest site
 // after a version conflict; never re-submit a stale rules slice.
-func (p *PayloadRules) removeRule(ctx context.Context, siteID, id string) error {
+func (p *PayloadRules) removeRule(ctx context.Context, item *storage.ReviewItem, id string) error {
 	const maxAttempts = 3
 	for attempt := 1; ; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		site, err := p.Store.GetSite(ctx, siteID)
+		site, err := p.Store.GetSite(ctx, item.SiteID)
 		if err != nil {
 			return err
 		}
@@ -161,6 +160,12 @@ func (p *PayloadRules) removeRule(ctx context.Context, siteID, id string) error 
 		rules := site.Advanced.CustomRules
 		i := slices.IndexFunc(rules, func(r storage.SiteCustomRule) bool { return r.ID == id })
 		if i < 0 {
+			break
+		}
+		// An administrator may have edited the rule between the original
+		// publication and recovery. A deterministic ID alone is not proof
+		// that the current contents are still ours to undo.
+		if id == "review-auto-"+item.ID && rules[i] != payloadRule(item, id) {
 			break
 		}
 		site.Advanced.CustomRules = slices.Delete(slices.Clone(rules), i, i+1)
@@ -217,26 +222,12 @@ func addPayloadRuleResult(ctx context.Context, store storage.Store, item *storag
 	if requireAutoAgree && !site.Advanced.SemanticPolicy.AutoAgree {
 		return "", false, fmt.Errorf("site auto-agree disabled")
 	}
-	rule := storage.SiteCustomRule{
-		ID:       "review-" + uuid.NewString(),
-		Name:     "待确认转拦截（payload）",
-		Pattern:  regexp.QuoteMeta(payload),
-		Location: ruleLocation(item.Source),
-		Action:   "block",
-		Severity: "high",
-		Enabled:  true,
-		Priority: 20,
-	}
-	if strings.TrimSpace(item.Severity) != "" {
-		rule.Severity = item.Severity
-	}
+	rule := payloadRule(item, "review-"+uuid.NewString())
 	if strings.HasPrefix(item.AppliedRuleID, "review-auto-") {
 		rule.ID = item.AppliedRuleID
 		for _, existing := range site.Advanced.CustomRules {
 			if existing.ID == rule.ID {
-				if existing.Name != rule.Name || existing.Pattern != rule.Pattern || existing.Location != rule.Location ||
-					existing.Action != rule.Action || existing.Severity != rule.Severity ||
-					existing.Enabled != rule.Enabled || existing.Priority != rule.Priority {
+				if existing != rule {
 					return "", false, fmt.Errorf("auto-review rule id already belongs to different content")
 				}
 				return rule.ID, false, nil
@@ -255,6 +246,23 @@ func addPayloadRuleResult(ctx context.Context, store storage.Store, item *storag
 		return rule.ID, true, err
 	}
 	return rule.ID, true, nil
+}
+
+func payloadRule(item *storage.ReviewItem, id string) storage.SiteCustomRule {
+	rule := storage.SiteCustomRule{
+		ID:       id,
+		Name:     "待确认转拦截（payload）",
+		Pattern:  regexp.QuoteMeta(strings.TrimSpace(item.Payload)),
+		Location: ruleLocation(item.Source),
+		Action:   "block",
+		Severity: "high",
+		Enabled:  true,
+		Priority: 20,
+	}
+	if strings.TrimSpace(item.Severity) != "" {
+		rule.Severity = item.Severity
+	}
+	return rule
 }
 
 func ownershipKey(itemID, ruleID string) string { return itemID + "\x00" + ruleID }

@@ -854,7 +854,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 					s.blockDetection(w, reqCtx, result, http.StatusForbidden, start)
 					return
 				case engine.ActionChallenge:
-					s.challenge(w, publicPolicyRequest(), reqCtx, result.Category, result.Message, start)
+					s.challenge(w, publicPolicyRequest(), reqCtx, result, start)
 					return
 				}
 			}
@@ -867,7 +867,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 			reqCtx.Metadata["detection"] = result
 			switch decision.Action {
 			case engine.ActionChallenge.String():
-				s.challenge(w, publicPolicyRequest(), reqCtx, result.Category, result.Message, start)
+				s.challenge(w, publicPolicyRequest(), reqCtx, result, start)
 				return
 			case engine.ActionBlock.String():
 				s.blockDetection(w, reqCtx, result, http.StatusForbidden, start)
@@ -885,7 +885,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 			s.blockDetection(w, reqCtx, result, http.StatusTooManyRequests, start)
 			return
 		case engine.ActionChallenge.String():
-			s.challenge(w, publicPolicyRequest(), reqCtx, result.Category, result.Message, start)
+			s.challenge(w, publicPolicyRequest(), reqCtx, result, start)
 			return
 		}
 	}
@@ -997,7 +997,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 				s.blockDetection(w, reqCtx, result, http.StatusForbidden, start)
 				return
 			case engine.ActionChallenge.String():
-				s.challenge(w, publicPolicyRequest(), reqCtx, result.Category, result.Message, start)
+				s.challenge(w, publicPolicyRequest(), reqCtx, result, start)
 				return
 			case engine.ActionLog.String():
 				// Explicit pass-through. Most of the time this is the intended
@@ -1729,7 +1729,7 @@ func (s *Server) inspectWebSocketMessage(r *http.Request, handshake config.SiteC
 	globalPolicy := s.protectionPolicy
 	s.runtimeMu.RUnlock()
 	policy := config.EffectiveProtectionPolicy(globalPolicy, site.WAF.ProtectionPolicy)
-	decision := evaluateWebAttackPolicyForSite(policy.WebAttack, result, ctx.Results, *site, ctx)
+	result, decision := resolveWebAttackResult(policy.WebAttack, result, site, ctx)
 	if decision.Action == engine.ActionBlock.String() || decision.Action == engine.ActionChallenge.String() {
 		return fmt.Errorf("WebSocket message rejected: %s", result.Message)
 	}
@@ -1817,7 +1817,26 @@ func evaluateWebAttackPolicyWithEvidence(
 	return evaluateWebAttackPolicyWithLadder(level, result, results, siteParanoiaLevel, webAttackLadder{})
 }
 
-// evaluateWebAttackPolicyForSite is the production entry point. It resolves the
+// resolveWebAttackResult compares effective actions within one request identity.
+// The pipeline ranks raw recommendations, so a block can outrank an explicit
+// challenge even when site policy turns the block into a log. In that case
+// restore the administrator's challenge and its attribution, without weakening
+// an effective block or combining evidence from rewrite identities.
+func resolveWebAttackResult(level string, result *engine.DetectionResult, site *config.SiteConfig, view *engine.RequestContext) (*engine.DetectionResult, webAttackPolicyDecision) {
+	decision := evaluateWebAttackPolicyForSite(level, result, view.Results, *site, view)
+	if decision.Action == engine.ActionLog.String() && result != nil && result.Detected &&
+		(result.Action == engine.ActionBlock || result.Action == engine.ActionChallenge) {
+		for i := range view.Results {
+			rule := &view.Results[i]
+			if rule.Detected && rule.Category == "custom_rule" && rule.Action == engine.ActionChallenge {
+				return rule, evaluateWebAttackPolicyForSite(level, rule, view.Results, *site, view)
+			}
+		}
+	}
+	return result, decision
+}
+
+// evaluateWebAttackPolicyForSite resolves the
 // site's waf.semantic_policy action thresholds and the first matching route
 // override for this request, then maps the detection onto block/challenge/log.
 //
@@ -2575,14 +2594,17 @@ func (s *Server) blockPageData(reqCtx *engine.RequestContext, attackType, messag
 	return data
 }
 
-func (s *Server) challenge(w http.ResponseWriter, r *http.Request, reqCtx *engine.RequestContext, category, message string, start time.Time) {
+func (s *Server) challenge(w http.ResponseWriter, r *http.Request, reqCtx *engine.RequestContext, result *engine.DetectionResult, start time.Time) {
+	category := result.Category
 	if category == "" {
 		category = "bot"
 	}
 	s.bot.ServeChallengeForSiteWithWaitingRoom(w, r, reqCtx.ClientIP, reqCtx.SiteID, s.waitingRoomForSite(reqCtx.SiteID))
 	s.writeLog(r.Context(), reqCtx, "challenge", http.StatusForbidden, start, &storage.LogEntry{
-		Category: category,
-		Message:  message,
+		Category:   category,
+		Message:    result.Message,
+		DetectorID: result.DetectorID,
+		Severity:   result.Severity.String(),
 	})
 }
 

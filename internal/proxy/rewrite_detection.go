@@ -21,7 +21,7 @@ type identityDecision struct {
 func (s *Server) decideIdentity(site *config.SiteConfig, level string, view *engine.RequestContext, result *engine.DetectionResult) identityDecision {
 	d := identityDecision{result: result}
 	if result != nil && result.Detected {
-		d.policy = evaluateWebAttackPolicyForSite(level, result, view.Results, *site, view)
+		d.result, d.policy = resolveWebAttackResult(level, result, site, view)
 		// Preserve enforcement (including operational challenges) and explicit
 		// custom passes. A log-only finding must not suppress a review candidate.
 		if d.policy.Action != engine.ActionLog.String() {

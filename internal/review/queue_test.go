@@ -189,7 +189,7 @@ func TestQueueStopFinishesDecisionAlreadyBeingApplied(t *testing.T) {
 			AnalyzeItem: func(context.Context, *storage.ReviewItem) *ai.AttackAnalysis {
 				return &ai.AttackAnalysis{AIUsed: true, Risk: "high"}
 			},
-			AutoAgree: func(string) bool { return true },
+			AutoAgree: func(context.Context, string) (bool, error) { return true, nil },
 			ApplyBlock: func(ctx context.Context, _ *storage.ReviewItem) (string, error) {
 				if _, ok := ctx.Deadline(); !ok {
 					t.Error("missing original decision deadline")

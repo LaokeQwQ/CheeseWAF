@@ -14,6 +14,7 @@ import base64
 import collections
 import gzip
 import hashlib
+import itertools
 import json
 import os
 import pathlib
@@ -105,8 +106,12 @@ def normalize_row(raw: dict[str, Any], line_no: int) -> dict[str, Any]:
             raise ValueError(f"line {line_no}: invalid base64 body: {exc}") from exc
     elif encoding != "utf8":
         raise ValueError(f"line {line_no}: unsupported body_encoding {encoding!r}")
+    if not isinstance(raw["version"], str) or not raw["version"].strip():
+        raise ValueError(f"line {line_no}: version must be a nonempty string")
     if "ws_message" not in raw:
         raise ValueError(f"line {line_no}: ws_message field is required for protocol coverage")
+    if raw["ws_message"] is not None and not isinstance(raw["ws_message"], str):
+        raise ValueError(f"line {line_no}: ws_message must be a string or null")
 
     # Keep only the stable, non-sensitive control schema. Timestamps and source
     # labels are retained for provenance but never become WAF prediction input.
@@ -146,7 +151,7 @@ def rows_from_source(source: pathlib.Path) -> tuple[list[dict[str, Any]], dict[s
             row = normalize_row(raw, line_no)
             rows.append(row)
             apps[row["app_family"]] += 1
-            versions[str(row["version"])] += 1
+            versions[row["version"]] += 1
             encodings[row["body_encoding"]] += 1
             decisions[row["strict_decision"]] += 1
     if not rows:
@@ -184,9 +189,19 @@ def main() -> int:
         raise SystemExit(f"source does not exist: {source}")
     if source.suffix != ".gz":
         raise SystemExit("source must be a gzip JSONL file")
-    rows, summary = rows_from_source(source)
     output = args.output
     manifest = args.manifest
+    paths = (source, output.resolve(), manifest.resolve())
+    for left, right in itertools.combinations(paths, 2):
+        # Resolve aliases even for new files; samefile also catches existing hard links.
+        if (left == right or left in right.parents or right in left.parents
+                or (left.exists() and right.exists() and left.samefile(right))):
+            raise SystemExit("--source, --output and --manifest must be distinct, non-overlapping files")
+    try:
+        rows, summary = rows_from_source(source)
+    except ValueError as exc:
+        raise SystemExit(str(exc)) from exc
+    source_sha256 = sha256_file(source)
     written = atomic_write_gzip(output, rows)
     if written != summary["records"]:
         raise SystemExit(f"wrote {written} rows, expected {summary['records']}")
@@ -194,7 +209,7 @@ def main() -> int:
         "schema": "cheesewaf.waf2026.normal-controls.v1",
         "source": "2026 WAF cleaned protocol-control package",
         "source_filename": source.name,
-        "source_sha256": sha256_file(source),
+        "source_sha256": source_sha256,
         "output_filename": output.name,
         "output_sha256": sha256_file(output),
         "label": "benign_control_only",
