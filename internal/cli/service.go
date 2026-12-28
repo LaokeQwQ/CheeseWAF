@@ -49,6 +49,7 @@ import (
 	"github.com/LaokeQwQ/CheeseWAF/internal/ota"
 	"github.com/LaokeQwQ/CheeseWAF/internal/passkey"
 	"github.com/LaokeQwQ/CheeseWAF/internal/perf/gctune"
+	"github.com/LaokeQwQ/CheeseWAF/internal/protection/attackguard"
 	webshellprotect "github.com/LaokeQwQ/CheeseWAF/internal/protection/webshell"
 	"github.com/LaokeQwQ/CheeseWAF/internal/proxy"
 	"github.com/LaokeQwQ/CheeseWAF/internal/realtime"
@@ -1640,6 +1641,16 @@ func buildPipeline(cfg *config.Config) (*engine.Pipeline, error) {
 		if !site.Enabled || !site.WAF.Enabled || site.WAF.Mode == "off" {
 			continue
 		}
+		switches := site.WAF.SemanticEngines
+		// The guard checks specific endpoints and request shapes, not whole
+		// semantic categories. It can only inherit or soften the site's mode.
+		if site.WAF.AttackGuard != "off" {
+			mode := site.WAF.Mode
+			if site.WAF.AttackGuard == "monitor" || config.EffectiveParanoiaLevel(site.WAF.ParanoiaLevel) == 0 {
+				mode = "monitor"
+			}
+			detectors = append(detectors, siteScopedDetector{siteID: site.ID, detector: attackguard.New(mode)})
+		}
 		if compiled, err := enginerules.FromConfig(site.WAF.CustomRules); err != nil {
 			return nil, err
 		} else if len(compiled) > 0 {
@@ -1659,7 +1670,6 @@ func buildPipeline(cfg *config.Config) (*engine.Pipeline, error) {
 				}),
 			})
 		}
-		switches := site.WAF.SemanticEngines
 		// Single decision path: staged Analyzer covers all enabled categories.
 		// Standalone SQL/XSS/RCE/LFI/XXE/SSRF detectors are intentionally not
 		// mounted here to avoid double-scan cost and divergent FP behavior.

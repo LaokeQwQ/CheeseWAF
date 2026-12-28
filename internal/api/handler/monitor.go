@@ -23,7 +23,8 @@ const (
 
 var prometheusMetricCategories = map[string]struct{}{
 	"apisec": {}, "bot": {}, "custom_rule": {}, "detection_budget": {},
-	"ip_access": {}, "lfi": {}, "log4shell": {}, "nosqli": {},
+	"exposure": {}, "ip_access": {}, "lfi": {}, "log4shell": {}, "nosqli": {},
+	"origin_capacity": {}, "protocol_enforcement": {},
 	"proxy_error": {}, "ratelimit": {}, "rce": {}, "request_too_large": {},
 	"response": {}, "shellshock": {}, "sqli": {}, "ssrf": {}, "ssti": {},
 	"tamper": {}, "threat_intel": {}, "waiting_room": {}, "webshell": {},
