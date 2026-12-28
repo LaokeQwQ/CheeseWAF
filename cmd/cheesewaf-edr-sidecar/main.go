@@ -10,7 +10,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,23 +51,35 @@ func (h *edrHandler) OnConfig(_ context.Context, cfg hostapi.Config) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if value, ok := cfg.Values["policy_epoch"]; ok {
-		switch typed := value.(type) {
+		var epoch uint64
+		switch v := value.(type) {
 		case float64:
-			if typed >= 0 {
-				h.policyEpoch.Store(uint64(typed))
+			// hostapi decodes dynamic JSON numbers as float64. Never silently
+			// truncate a fractional or already rounded policy version.
+			if v < 0 || v > 1<<53-1 || v != math.Trunc(v) {
+				return fmt.Errorf("invalid policy epoch")
 			}
+			epoch = uint64(v)
 		case json.Number:
-			if parsed, err := typed.Int64(); err == nil && parsed >= 0 {
-				h.policyEpoch.Store(uint64(parsed))
+			parsed, err := strconv.ParseUint(v.String(), 10, 64)
+			if err != nil {
+				return fmt.Errorf("invalid policy epoch")
 			}
+			epoch = parsed
+		default:
+			return fmt.Errorf("invalid policy epoch")
 		}
+		if epoch < h.policyEpoch.Load() {
+			return fmt.Errorf("stale policy epoch")
+		}
+		h.policyEpoch.Store(epoch)
 	}
 	return nil
 }
 
 func (h *edrHandler) OnEvent(_ context.Context, payload json.RawMessage) error {
-	var event edr.Event
-	if err := json.Unmarshal(payload, &event); err != nil {
+	event, err := edr.DecodeEvent(payload)
+	if err != nil {
 		return err
 	}
 	hints := h.engine.Observe(event, h.policyEpoch.Load())

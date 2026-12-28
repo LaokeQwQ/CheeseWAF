@@ -1,26 +1,36 @@
 package edr
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
 
+func testHash(subject string) string {
+	digest := sha256.Sum256([]byte(subject))
+	return hex.EncodeToString(digest[:])
+}
+
 func testEvent(at time.Time, kind, subject string) Event {
-	return Event{
+	event := Event{
 		EventID:       kind + "-" + subject + "-" + at.Format(time.RFC3339Nano),
 		EventType:     kind,
 		ObservedAt:    at,
 		TenantRef:     "tenant-1",
 		SiteRef:       "site-1",
 		RouteRef:      "/api/login",
-		SubjectHash:   subject,
+		SubjectHash:   testHash(subject),
 		Severity:      "medium",
 		Count:         1,
 		WindowSeconds: 60,
 		EvidenceRefs:  []string{"evidence:" + kind},
 	}
+	event.Metadata.RuleFamily = "none"
+	return event
 }
 
 func TestAuthBurstEmitsAndSuppresses(t *testing.T) {
@@ -50,6 +60,66 @@ func TestChallengeBypass(t *testing.T) {
 	hints := engine.Observe(testEvent(now.Add(6*time.Second), "waf_rule_hit", "subject-2"), 1)
 	if len(hints) != 1 || hints[0].Risk.Band != "high" {
 		t.Fatalf("hints = %#v", hints)
+	}
+}
+
+func TestMultiFamilyAttackBurstEmitsReviewHint(t *testing.T) {
+	engine := NewEngine()
+	now := time.Date(2026, 10, 24, 12, 0, 0, 0, time.UTC)
+	families := []string{"injection", "protocol"}
+	var hints []Hint
+	for i, family := range families {
+		event := testEvent(now.Add(time.Duration(i)*time.Second), "waf_rule_hit", "subject-cve")
+		event.Metadata.RuleFamily = family
+		hints = append(hints, engine.Observe(event, 9)...)
+	}
+	if len(hints) != 1 {
+		t.Fatalf("hints = %d, want 1", len(hints))
+	}
+	if hints[0].Risk.Band != "high" || hints[0].Risk.ProposedDisposition != "review" || hints[0].PolicyEpoch != 9 {
+		t.Fatalf("hint = %#v", hints[0])
+	}
+}
+
+func TestObserveDeduplicatesEventIDsWithinSubjectWindow(t *testing.T) {
+	engine := NewEngine()
+	now := time.Date(2026, 10, 24, 12, 0, 0, 0, time.UTC)
+	first := testEvent(now, "waf_rule_hit", "subject-dedupe")
+	first.Metadata.RuleFamily = "injection"
+	if hints := engine.Observe(first, 1); len(hints) != 0 {
+		t.Fatalf("first event unexpectedly emitted a hint: %#v", hints)
+	}
+	duplicate := first
+	duplicate.Metadata.RuleFamily = "protocol"
+	if hints := engine.Observe(duplicate, 1); len(hints) != 0 {
+		t.Fatalf("duplicate event unexpectedly emitted a hint: %#v", hints)
+	}
+	second := testEvent(now.Add(time.Second), "waf_rule_hit", "subject-dedupe")
+	second.Metadata.RuleFamily = "protocol"
+	hints := engine.Observe(second, 1)
+	if len(hints) != 1 || hints[0].Risk.Band != "high" {
+		t.Fatalf("distinct exploit families should trigger a hint; got %#v", hints)
+	}
+}
+
+func TestObserveRejectsUnboundedOrRawRouteMetadata(t *testing.T) {
+	engine := NewEngine()
+	now := time.Date(2026, 10, 24, 12, 0, 0, 0, time.UTC)
+	for name, route := range map[string]string{
+		"oversized":        strings.Repeat("/x", maxIDBytes),
+		"query-bearing":    "/search?q=secret",
+		"fragment-bearing": "/search#token",
+	} {
+		t.Run(name, func(t *testing.T) {
+			event := testEvent(now, "waf_rule_hit", "subject-raw-route-"+name)
+			event.RouteRef = route
+			if hints := engine.Observe(event, 1); len(hints) != 0 {
+				t.Fatalf("invalid route metadata generated a hint: %#v", hints)
+			}
+		})
+	}
+	if got := len(engine.states); got != 0 {
+		t.Fatalf("invalid metadata created %d subject states", got)
 	}
 }
 
@@ -87,7 +157,7 @@ func TestRouteBookkeepingStaysBounded(t *testing.T) {
 		t.Fatalf("first hint risk = %#v, want the multi-route-probe scoring", hints[0].Risk)
 	}
 
-	key := "tenant-1\x00site-1\x00subject-many-routes"
+	key := "tenant-1\x00site-1\x00" + testHash("subject-many-routes")
 	engine.mu.Lock()
 	state := engine.states[key]
 	tracked := len(engine.states)
@@ -166,6 +236,7 @@ func TestObservePruneMatchesFullSweep(t *testing.T) {
 	} {
 		now := base.Add(input.offset)
 		event := testEvent(now, "request", input.subject)
+		event.EventID += "-step-" + strconv.Itoa(step)
 		for key, at := range last {
 			if at.Before(now.Add(-30 * time.Minute)) {
 				delete(last, key)
@@ -198,9 +269,12 @@ func TestObserveRouteWindowBoundary(t *testing.T) {
 		{5*time.Minute + time.Nanosecond, 0},
 	} {
 		engine := NewEngine()
+		sequence := 0
 		add := func(at time.Time, route string) int {
 			event := testEvent(at, "request", "visitor")
 			event.RouteRef = route
+			event.EventID += "-route-" + strconv.Itoa(sequence)
+			sequence++
 			return len(engine.Observe(event, 1))
 		}
 		for i := range 18 {
@@ -214,5 +288,135 @@ func TestObserveRouteWindowBoundary(t *testing.T) {
 		if got := add(now, "/checkout"); got != tc.want {
 			t.Fatalf("age %s: got %d hints, want %d", tc.age, got, tc.want)
 		}
+	}
+}
+
+func TestExploitChallengeLoopDistinctObservations(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name string
+		age  time.Duration
+		want int
+	}{
+		{"inclusive", 5 * time.Minute, 1},
+		{"expired", 5*time.Minute + time.Nanosecond, 0},
+		{"future", -time.Second, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := NewEngine()
+			first := testEvent(now.Add(-tc.age), "waf_rule_hit", "loop")
+			first.Count = 100 // One aggregate is not 100 independent observations.
+			e.Observe(first, 1)
+			for i, kind := range []string{"challenge_failed", "waf_rule_hit", "challenge_failed"} {
+				ev := testEvent(now.Add(time.Duration(i-3)*time.Second), kind, "loop")
+				for range 2 {
+					if hints := e.Observe(ev, 1); len(hints) > 0 {
+						t.Fatalf("early hint: %+v", hints)
+					}
+				}
+			}
+			final := testEvent(now, "waf_rule_hit", "loop")
+			hints := e.Observe(final, 1)
+			if len(hints) != tc.want {
+				t.Fatalf("got %d hints; want %d", len(hints), tc.want)
+			}
+			if len(hints) > 0 {
+				h := hints[0]
+				if h.Risk != (Risk{Score: 85, Confidence: 78, Band: "high", ProposedDisposition: "contain"}) ||
+					h.PluginVersion != "1.1.0" || !h.ExpiresAt.Equal(now.Add(10*time.Minute)) {
+					t.Fatalf("hint: %+v", h)
+				}
+			}
+		})
+	}
+}
+
+func TestAttackBurstIsolation(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		name   string
+		change func(*Event)
+	}{
+		{"tenant", func(ev *Event) { ev.TenantRef = "tenant-2" }},
+		{"site", func(ev *Event) { ev.SiteRef = "site-2" }},
+		{"subject", func(ev *Event) { ev.SubjectHash = testHash("other") }},
+		{"unrelated", func(ev *Event) { ev.EventType = "auth_failure" }},
+		{"other-family", func(ev *Event) { ev.Metadata.RuleFamily = "bot" }},
+		{"same-family", func(ev *Event) { ev.Metadata.RuleFamily = "injection" }},
+		{"stale", func(ev *Event) { ev.ObservedAt = now.Add(5*time.Minute + time.Nanosecond) }},
+		{"out-of-order", func(ev *Event) { ev.ObservedAt = now.Add(-time.Second) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := NewEngine()
+			first := testEvent(now, "waf_rule_hit", "visitor")
+			first.Metadata.RuleFamily = "injection"
+			e.Observe(first, 1)
+			second := testEvent(now.Add(time.Second), "waf_rule_hit", "visitor")
+			second.Metadata.RuleFamily = "protocol"
+			tc.change(&second)
+			if hints := e.Observe(second, 1); len(hints) != 0 {
+				t.Fatalf("invalid correlation: %+v", hints)
+			}
+		})
+	}
+}
+
+func TestPolicyChangeIsolatesEvents(t *testing.T) {
+	e := NewEngine()
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	add := func(second int, family string, epoch uint64) int {
+		event := testEvent(now.Add(time.Duration(second)*time.Second), "waf_rule_hit", "visitor")
+		event.Metadata.RuleFamily = family
+		return len(e.Observe(event, epoch))
+	}
+	if add(1, "injection", 7) != 0 || add(2, "protocol", 8) != 0 || add(3, "injection", 7) != 0 ||
+		add(4, "injection", 8) != 1 || add(5, "protocol", 9) != 0 || add(6, "injection", 9) != 1 {
+		t.Fatal("policy update reused old observations or suppression")
+	}
+}
+
+func TestRouteFanoutCollisionAndTimeBounds(t *testing.T) {
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	// All route digests start in the same bucket; repeated values and
+	// out-of-window values must not inflate the distinct count.
+	var records []eventRecord
+	for i := range 19 {
+		ev := eventRecord{at: now, route: digest{31, byte(i)}}
+		records = append(records, ev, ev)
+	}
+	records = append(records, eventRecord{at: now.Add(time.Nanosecond), route: digest{31, 19}})
+	if countWindow(records, now).fanout {
+		t.Fatal("future route was counted")
+	}
+	if !countWindow(records, now.Add(time.Nanosecond)).fanout {
+		t.Fatal("distinct colliding routes were lost")
+	}
+}
+
+func TestWindowWrapDropsOnlyOldestIDs(t *testing.T) {
+	e := NewEngine()
+	e.maxPerKey = 3
+	now := time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)
+	for i := range 4 {
+		ev := testEvent(now.Add(time.Duration(i)*time.Second), "waf_rule_hit", "visitor")
+		if i == 0 {
+			ev.Metadata.RuleFamily = "injection"
+		}
+		e.Observe(ev, 1)
+	}
+	ev := testEvent(now.Add(3*time.Second), "waf_rule_hit", "visitor")
+	ev.Metadata.RuleFamily = "injection"
+	if len(e.Observe(ev, 1)) != 0 {
+		t.Fatal("event ID replay was counted after wrap")
+	}
+	ev = testEvent(now.Add(4*time.Second), "waf_rule_hit", "visitor")
+	ev.Metadata.RuleFamily = "protocol"
+	if len(e.Observe(ev, 1)) != 0 {
+		t.Fatal("expired or replayed injection was retained")
+	}
+	ev = testEvent(now.Add(5*time.Second), "waf_rule_hit", "visitor")
+	ev.Metadata.RuleFamily = "injection"
+	if len(e.Observe(ev, 1)) != 1 {
+		t.Fatal("fresh injection missing after wrap")
 	}
 }
