@@ -970,7 +970,7 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 		)
 		reqCtx.Metadata["budget_exhausted_policy"] = budgetPolicy
 
-		result, err := s.detectRequestIdentities(r.Context(), pipeline, reqCtx, publicRequest, rewritten, policy, site)
+		verdict, err := s.detectRequestIdentities(r.Context(), pipeline, reqCtx, publicRequest, rewritten, policy, site)
 		if err != nil {
 			if requestBodyTooLarge(err) {
 				s.proxyError(w, r, site, reqCtx, "request_too_large", "request body exceeds site limit", http.StatusRequestEntityTooLarge, start, err)
@@ -984,18 +984,12 @@ func (s *Server) handle(w http.ResponseWriter, r *http.Request) {
 			s.proxyError(w, r, site, reqCtx, "proxy_error", message, status, start, err)
 			return
 		}
-		if (result == nil || !result.Detected) && s.promotes.Active(site.ID, s.wallNow()) {
-			if promoted := detectionFromReviewCandidate(reqCtx); promoted != nil {
-				if reqCtx.Metadata == nil {
-					reqCtx.Metadata = map[string]any{}
-				}
-				reqCtx.Metadata["detection"] = promoted
-				s.blockDetection(w, reqCtx, promoted, http.StatusForbidden, start)
-				return
-			}
+		if verdict.promoted != nil {
+			s.blockDetection(w, reqCtx, verdict.promoted, http.StatusForbidden, start)
+			return
 		}
-		if result != nil && result.Detected {
-			decision := evaluateWebAttackPolicyForSite(policy.WebAttack, result, reqCtx.Results, site, reqCtx)
+		if result := verdict.result; result != nil && result.Detected {
+			decision := verdict.policy
 			reqCtx.Metadata["waf_policy_decision"] = decision
 			reqCtx.Metadata["detection"] = result
 			switch decision.Action {
