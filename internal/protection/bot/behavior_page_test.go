@@ -111,6 +111,29 @@ func TestBehaviorPageLocalizesTypeTitleAndDynamicPrompt(t *testing.T) {
 	}
 }
 
+func TestBehaviorPageKeepsOriginalShell(t *testing.T) {
+	page := renderBehaviorPage(t, BehaviorPageInput{
+		Challenge: captcha.BehaviorChallenge{Type: captcha.BehaviorTextClick, Presentation: captcha.BehaviorPresentation{
+			Image: testPNGData, Piece: testPNGData, ClickCount: 3,
+		}},
+		Locale: "zh-CN",
+	})
+	doc := parseBehaviorPage(t, page)
+	verify, undo := findByID(doc, "verify"), findByID(doc, "undo")
+	if verify == nil || verify.Parent.Data != "main" || undo == nil || undo.Parent != findByID(doc, "instruction") {
+		t.Fatal("the full-width verify action and the inline undo must not share a button row")
+	}
+	for _, want := range []string{
+		`<div class="mark" aria-hidden="true">C</div>`,
+		`--accent:#1769e0`, `width:min(92vw,430px)`,
+		`@media(max-width:480px){.shell{width:100%;min-height:100svh`,
+	} {
+		if !strings.Contains(page, want) {
+			t.Errorf("missing original verification style: %s", want)
+		}
+	}
+}
+
 func TestBehaviorPageHasTypeSpecificControls(t *testing.T) {
 	page := renderBehaviorPage(t, BehaviorPageInput{Challenge: captcha.BehaviorChallenge{Type: captcha.BehaviorRandom, Token: "t"}})
 	doc := parseBehaviorPage(t, page)
@@ -282,7 +305,7 @@ async function check(method, kind, statusCode) {
     assert.notEqual(initial,el("verify"));
     assert.equal(el("title").textContent,"本地演示");
     assert.equal(el("checking").textContent,"请再完成一种验证");
-    assert.equal(el("verify").disabled,true);
+    assert.equal(el("verify").disabled,kind==="unavailable");
     assert.ok(el("drag-handle").classList.contains("hidden"));
     key(oldStage,"keydown");
     initial.click();
@@ -341,23 +364,38 @@ function checkOrder() {
     const key=k=>stage.dispatchEvent(new w.KeyboardEvent("keydown",{key:k,shiftKey:true}));
     const advance=()=>{ key("ArrowRight");key("ArrowRight");key("Enter"); };
     const count=()=>w.document.querySelectorAll(".picked").length;
+    let attempts=0;
+    w.fetch=async()=>{ attempts++; throw Error("unexpected submission"); };
+    const incomplete=()=>{
+      el("verify").click();
+      assert.equal(attempts,0);
+      assert.equal(el("status").textContent,"请先按提示完成操作。");
+      assert.equal(el("verify").disabled,false);
+    };
+    assert.equal(w.document.querySelector("header .mark").textContent,"C");
+    assert.equal(el("checking").textContent,"正在检查您的浏览器");
+    assert.equal(el("verify").parentElement.tagName,"MAIN");
+    assert.equal(el("undo").parentElement,el("instruction"));
+    assert.equal(w.getComputedStyle(el("undo")).visibility,"hidden");
     assert.equal(el("prompt").textContent,"请按顺序点击字母");
     assert.equal(el("letter-order").querySelectorAll("span").length,3);
     assert.equal(el("undo").disabled,true);
-    assert.equal(el("verify").disabled,true);
+    incomplete();
     advance();key("Enter");
+    assert.equal(el("status").textContent,"");
+    assert.equal(w.getComputedStyle(el("undo")).visibility,"visible");
     assert.equal(count(),1);
     advance();el("undo").click();
     assert.equal(count(),1);
     key("Backspace");
     assert.equal(count(),0);
     advance();advance();
-    assert.equal(el("verify").disabled,true);
+    incomplete();
     advance();
     assert.equal(count(),3);
     assert.equal(el("verify").disabled,false);
     key("Escape");
-    assert.equal(el("verify").disabled,true);
+    incomplete();
     assert.equal(count(),0);
   } finally { dom.window.close(); }
 }

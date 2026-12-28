@@ -52,6 +52,7 @@ type behaviorPageText struct {
 	Undo          string `json:"Undo"`
 	Keys          string `json:"Keys"`
 	Progress      string `json:"Progress"`
+	Incomplete    string `json:"Incomplete"`
 }
 
 type behaviorPageView struct {
@@ -144,8 +145,9 @@ func behaviorText(locale string) behaviorPageText {
 			Expired: "本次验证已失效，请重新获取验证题。", Working: "正在验证…", Hint: "请完成下方操作",
 			Unavailable: "此验证题暂时无法显示，请刷新页面。", RetryAfter: "请等待 {seconds} 秒后重试。", Busy: "验证暂不可用，请稍后重试。",
 			Continue: "请再完成一种验证", Restart: "请返回原页面，重新发起验证。", Refresh: "重新获取验证题",
-			Gesture: "操作未完成，请慢一点再试。",
-			Undo:    "撤销", Keys: "方向键移动，按回车选中，退格键撤销。", Progress: "已选 {done} 个，共 {total} 个",
+			Gesture:    "操作未完成，请慢一点再试。",
+			Incomplete: "请先按提示完成操作。",
+			Undo:       "撤销", Keys: "方向键移动，按回车选中，退格键撤销。", Progress: "已选 {done} 个，共 {total} 个",
 		}
 	case "ja-JP":
 		return behaviorPageText{
@@ -154,8 +156,9 @@ func behaviorText(locale string) behaviorPageText {
 			Expired: "確認の有効期限が切れました。新しい問題を取得してください。", Working: "確認しています…", Hint: "下の操作を完了してください",
 			Unavailable: "問題を表示できません。ページを更新してください。", RetryAfter: "{seconds} 秒後にもう一度お試しください。", Busy: "現在確認できません。しばらくしてからもう一度お試しください。",
 			Continue: "別の方法でもう一度確認してください", Restart: "元のページに戻り、確認をやり直してください。", Refresh: "新しい問題を取得",
-			Gesture: "もう少しゆっくり操作してください。",
-			Undo:    "戻す", Keys: "矢印キーで移動、Enter で選択、Backspace で取り消します。", Progress: "{total} 個中 {done} 個を選択",
+			Gesture:    "もう少しゆっくり操作してください。",
+			Incomplete: "先に上の操作を完了してください。",
+			Undo:       "戻す", Keys: "矢印キーで移動、Enter で選択、Backspace で取り消します。", Progress: "{total} 個中 {done} 個を選択",
 		}
 	default:
 		return behaviorPageText{
@@ -164,8 +167,9 @@ func behaviorText(locale string) behaviorPageText {
 			Expired: "This challenge has expired. Please request a new one.", Working: "Verifying…", Hint: "Complete the action below",
 			Unavailable: "Unable to display this challenge. Refresh the page.", RetryAfter: "Please wait {seconds} seconds before trying again.", Busy: "Verification unavailable. Please try again later.",
 			Continue: "Please complete one more check", Restart: "Return to the original page and start verification again.", Refresh: "Get a new challenge",
-			Gesture: "Try again with a slower movement.",
-			Undo:    "Undo", Keys: "Use arrows to move, Enter to select and Backspace to undo.", Progress: "{done} of {total} selected",
+			Gesture:    "Try again with a slower movement.",
+			Incomplete: "Complete the action above before verifying.",
+			Undo:       "Undo", Keys: "Use arrows to move, Enter to select and Backspace to undo.", Progress: "{done} of {total} selected",
 		}
 	}
 }
@@ -303,75 +307,64 @@ const behaviorPageHTML = `<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
 <title>CheeseWAF</title>
 <style nonce="{{.Nonce}}">
-:root{color-scheme:light;--ink:#192c3b;--muted:#536878;--line:#d7e2e6;--paper:white;--accent:#087b71;--bad:#b42318;--ok:#067061;--soft:#edf5f5;--bg:#f3f7f8}
+:root{color-scheme:light;--ink:#202124;--muted:#667085;--line:#d9dde5;--accent:#1769e0;--bad:#b42318;--ok:#16803a}
 *{box-sizing:border-box}
-body{margin:0;min-height:100svh;display:grid;place-items:center;padding:16px 12px;background:radial-gradient(ellipse at 12% 0%,#0eaa9414,transparent 60%),var(--bg);color:var(--ink);font:15px/1.5 system-ui,-apple-system,"Segoe UI",sans-serif}
-.shell{width:min(100%,406px);min-width:0;padding:24px;background:var(--paper);border:1px solid var(--line);border-radius:18px;box-shadow:0 12px 45px #13344413,0 2px 6px #13344406}
-header{display:flex;align-items:center;gap:12px;margin-bottom:19px}
-.mark{width:34px;height:38px;flex:none}
-h1{font-size:19px;line-height:1.35;margin:0;outline:none}
-p{margin:0;color:var(--muted)}
-#checking{font-size:13px;margin-top:2px}
-#instruction{display:flex;gap:8px 12px;align-items:center;justify-content:space-between;flex-wrap:wrap;margin-bottom:12px}
-#prompt{color:var(--ink);font-weight:500}
-#letter-order{position:relative;display:flex;gap:0;height:34px;flex:none;isolation:isolate;overflow:hidden;border-radius:7px;background:#edf3f6}
-#letter-order #challenge-piece{width:100%;height:100%;filter:none;z-index:-1}
-#letter-order span{display:block;width:34px;border:1px solid transparent;border-radius:7px}
-#letter-order .current{border:2px solid #098675}
-#letter-order .done{background:#47c8b566}
-#letter-order .done:after{content:"";display:block;width:10px;height:10px;background:#087b71;border-radius:50%;margin:21px 0 0 22px;box-shadow:0 0 0 1px white}
-#stage{position:relative;overflow:hidden;margin:auto;width:100%;aspect-ratio:320/180;border-radius:10px;background:var(--soft);touch-action:none;user-select:none}
+body{margin:0;min-height:100svh;display:grid;place-items:center;background:#f7f8fa;color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+.shell{width:min(92vw,430px);padding:28px 24px;background:#fff;border:1px solid var(--line);border-radius:8px;box-shadow:0 10px 28px #18223012}
+header{display:flex;align-items:center;gap:12px;margin-bottom:20px}
+.mark{width:36px;height:36px;display:grid;place-items:center;border:2px solid var(--accent);border-radius:50%;color:var(--accent);font-weight:700}
+h1{font-size:20px;margin:0;letter-spacing:0}
+p{margin:4px 0;color:var(--muted)}
+#stage{position:relative;overflow:hidden;margin:auto;width:100%;aspect-ratio:320/180;border:1px solid var(--line);border-radius:6px;background:#f1f3f6;touch-action:none;user-select:none}
+.hidden{display:none!important}
+.slider{width:100%;margin:18px 0 4px;accent-color:var(--accent)}
+#unavailable{position:absolute;inset:0;display:grid;place-items:center;padding:24px;text-align:center;color:var(--bad);background:#fff}
+button#verify{min-height:44px;width:100%;margin-top:14px;border:0;border-radius:6px;background:var(--accent);color:#fff;cursor:pointer}
+button:disabled{opacity:.58;cursor:wait}
+.status{min-height:24px;margin-top:12px;text-align:center}
+.status.bad{color:var(--bad)}
+.status.ok{color:var(--ok)}
 #stage.round{width:min(100%,220px);aspect-ratio:1;border-radius:50%}
 #challenge-image,#restore-strip-image{position:absolute;inset:0;width:100%;height:100%;object-fit:fill;display:block;pointer-events:none}
 #rotate-object{position:absolute;left:50%;top:50%;aspect-ratio:1;overflow:hidden;border-radius:50%;box-shadow:0 0 0 1px #fff9,0 0 0 2px #1769e080;pointer-events:none}
 #rotate-image{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);max-width:none;pointer-events:none}
-#challenge-piece{position:absolute;left:0;top:0;filter:drop-shadow(0 2px 2px #0005);pointer-events:none}
+#challenge-piece{position:absolute;left:0;top:0;z-index:3;filter:drop-shadow(0 2px 2px #0005);pointer-events:none}
 #challenge-piece.curve-piece{inset:0;width:100%;height:100%;max-width:none;filter:none}
 #interaction-overlay,#scratch-canvas{position:absolute;inset:0;width:100%;height:100%;cursor:crosshair}
-#drag-handle,.picked{position:absolute;width:24px;height:24px;margin:-12px;border:3px solid #fff;border-radius:50%;background:#0d8272;box-shadow:0 1px 5px #0007;pointer-events:none}
-#drag-handle{background:#087b7140;box-shadow:0 0 0 2px #116659}
-.picked:after{content:"";display:block;border:solid white;border-width:0 2px 2px 0;width:5px;height:10px;transform:rotate(45deg);margin:1px 0 0 6px}
-.hidden{display:none!important}
+#drag-handle{position:absolute;width:26px;height:26px;margin:-13px;border:3px solid #fff;border-radius:50%;background:var(--accent);box-shadow:0 1px 5px #0007;z-index:4;pointer-events:none}
+.picked{position:absolute;width:28px;height:28px;margin:-14px;border-radius:50%;background:#1769e033;border:2px solid var(--accent);z-index:5;pointer-events:none}
 .sr,#key-help{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 #stage:focus-visible+#key-help:not(:empty){position:static;width:auto;height:auto;clip-path:none;white-space:normal;font-size:12px;margin-top:8px}
-:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
-.slider{appearance:none;width:100%;height:40px;display:block;margin:14px 0 0;cursor:grab;touch-action:none;background:var(--soft);border:1px solid var(--line);border-radius:12px}
-.slider:active{cursor:grabbing}
-.slider::-webkit-slider-thumb{appearance:none;width:44px;height:38px;border-radius:11px;border:0;background:linear-gradient(90deg,transparent 44%,#fff 44% 48%,transparent 48% 54%,#fff 54% 58%,transparent 58%) center / 100% 14px no-repeat,var(--accent);box-shadow:0 1px 4px #13344425}
-.slider::-moz-range-thumb{width:44px;height:38px;border-radius:11px;border:0;background:var(--accent)}
-#unavailable{position:absolute;inset:0;display:grid;place-items:center;padding:20px;text-align:center;color:var(--bad);background:var(--paper)}
-.actions{display:flex;gap:10px;margin-top:16px}
-button{min-height:44px;border:0;border-radius:11px;font:inherit;font-weight:600;cursor:pointer}
-#verify{flex:1;background:var(--accent);color:white}
-#verify:disabled,#undo{color:var(--muted);background:var(--soft)}
-#undo{padding:0 16px}
-#undo:disabled{opacity:.68}
-button:disabled{cursor:default}
-button:enabled:hover{filter:brightness(.95)}
-.status{font-size:14px;text-align:center;color:var(--muted)}
-.status:not(:empty){margin-top:11px}
-.status.bad{color:var(--bad)}
-.status.ok{color:var(--ok)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+#title:focus{outline:none}
 #renew{display:block;text-align:center;color:var(--accent);margin-top:8px}
-@media(max-width:420px){.shell{padding:20px 16px}#prompt{font-size:14px}header{margin-bottom:16px}}
-@media(max-width:359px){.shell{padding:16px 12px}#instruction{column-gap:6px}#letter-order{height:30px}#letter-order span{width:30px}#letter-order .done:after{margin:17px 0 0 17px}}
-@media(prefers-color-scheme:dark){:root{color-scheme:dark;--ink:#ecf4f8;--muted:#afc2ce;--line:#314153;--paper:#182532;--soft:#233644;--bg:#101923;--accent:#27c0a8;--bad:#ffaaa1;--ok:#66e0c7}#verify:enabled{color:#062720}}
-@media(forced-colors:active){.slider{appearance:auto}button{border:1px solid ButtonText}#letter-order .current{outline:2px solid Highlight;outline-offset:-2px}}
+/* Ordered letters extend the existing prompt, not the button row. */
+#instruction{display:contents}
+#instruction.ordered{display:flex;align-items:center;gap:6px;margin-bottom:4px}
+#instruction.ordered p{margin:0}
+#letter-order{position:relative;display:flex;height:30px;flex:none;isolation:isolate}
+#letter-order #challenge-piece{width:100%;height:100%;filter:none;z-index:-1}
+#letter-order span{width:30px}
+#letter-order .current{border-bottom:2px solid var(--accent)}
+#letter-order .done{opacity:.65;background:#fff;box-shadow:inset 0 -2px var(--ok)}
+#undo{min-width:44px;min-height:30px;padding:0 4px;margin-left:auto;color:var(--accent);background:transparent;border:0;font:inherit;cursor:pointer}
+#undo:disabled{visibility:hidden}
+@media(forced-colors:active){button#verify{border:1px solid ButtonText}#letter-order .current{outline:2px solid Highlight;outline-offset:-2px}}
+@media(max-width:480px){.shell{width:100%;min-height:100svh;border:0;border-radius:0;padding:24px 18px;box-shadow:none}}
 @media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important;animation:none!important;transition:none!important}}
 </style>
 </head>
 <body>
 <main class="shell">
   <header>
-    <svg class="mark" viewBox="0 0 36 40" aria-hidden="true" focusable="false">
-      <path fill="#087c72" d="M18 1 34 7v10q0 13-16 22Q2 30 2 17V7Z"/>
-      <path fill="#ffbd49" d="M18 3 4 8v9q0 12 14 20Z"/>
-      <g fill="#bf7719"><circle cx="10" cy="13" r="2.6"/><circle cx="14" cy="21" r="1.7"/><circle cx="11" cy="26" r="1.1"/></g>
-      <path d="m21 18 3 3 6-8" stroke="white" stroke-width="2" stroke-linejoin="round" stroke-linecap="round" fill="none"/>
-    </svg>
+    <div class="mark" aria-hidden="true">C</div>
     <div><h1 id="title" tabindex="-1"></h1><p id="checking" aria-live="polite"></p></div>
   </header>
-  <div id="instruction"><p id="prompt"></p><div id="letter-order" class="hidden"></div></div>
+  <div id="instruction">
+    <p id="prompt"></p>
+    <div id="letter-order" class="hidden"></div>
+    <button id="undo" type="button" class="hidden" disabled></button>
+  </div>
   <div id="stage" role="group" aria-describedby="prompt">
     <img id="challenge-image"{{if .Image}} src="{{.Image}}"{{end}} alt="" draggable="false">
     <div id="rotate-object" class="hidden"><img id="rotate-image" alt="" draggable="false"></div>
@@ -384,11 +377,8 @@ button:enabled:hover{filter:brightness(.95)}
   </div>
   <p id="key-help"></p>
   <span class="sr" id="progress" role="status"></span>
-  <input id="slider-control" class="slider hidden" type="range" min="0" max="10000" value="0">
-  <div class="actions">
-    <button id="undo" type="button" class="hidden" disabled></button>
-    <button id="verify" type="button" disabled></button>
-  </div>
+  <div id="control"><input id="slider-control" class="slider hidden" type="range" min="0" max="10000" value="0"></div>
+  <button id="verify" type="button" disabled></button>
   <div id="status" class="status" role="status" aria-live="polite"></div>
   <a id="renew" class="hidden"></a>
 </main>
@@ -428,12 +418,11 @@ button:enabled:hover{filter:brightness(.95)}
     let submission = null;
 
     $("title").textContent = title || text.Title;
-    $("checking").textContent = continued ? text.Continue : (type === "pow" ? text.Checking : "CheeseWAF · " + text.Title);
+    $("checking").textContent = continued ? text.Continue : text.Checking;
     $("prompt").textContent = P.prompt || text.Hint;
     verify.textContent = text.Verify;
     if (continued) $("title").focus();
-    if (type !== "angle") {
-      stage.style.maxWidth = width + "px";
+    if (type !== "angle" && type !== "text_click" && type !== "icon_click") {
       stage.style.aspectRatio = width + "/" + height;
     }
 
@@ -461,11 +450,10 @@ button:enabled:hover{filter:brightness(.95)}
     }
     function prepare(fields) {
       submission = fields;
-      verify.disabled = !fields;
       show("");
     }
     function coordinate(event) {
-      const rect = stage.getBoundingClientRect();
+      const rect = event.currentTarget.getBoundingClientRect();
       return {x:clamp((event.clientX - rect.left) * 10000 / rect.width),
               y:clamp((event.clientY - rect.top) * 10000 / rect.height)};
     }
@@ -630,6 +618,7 @@ button:enabled:hover{filter:brightness(.95)}
       if (ordered) {
         if (type !== "text_click" || count !== 3 || !P.piece) return unavailable();
         const order = $("letter-order");
+        $("instruction").classList.add("ordered");
         order.classList.remove("hidden");
         order.append(piece);
         piece.classList.remove("hidden");
@@ -809,7 +798,13 @@ button:enabled:hover{filter:brightness(.95)}
     }
 
     async function submit() {
-      if (verify.disabled || !submission || scope.signal.aborted) return;
+      if (verify.disabled || scope.signal.aborted) return;
+      // The original primary action stays available. An incomplete attempt
+      // only displays a local hint; it must never consume a server attempt.
+      if (!submission) {
+        show(text.Incomplete, "bad");
+        return;
+      }
       freeze();
       show(text.Working);
       try {
@@ -846,6 +841,7 @@ button:enabled:hover{filter:brightness(.95)}
     }
 
     on(verify, "click", submit);
+    verify.disabled = false;
     if (type === "pow") {
       stage.classList.add("hidden");
       prepare({});
