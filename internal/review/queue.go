@@ -16,16 +16,18 @@ import (
 
 // Queue writes detected-but-not-blocked items and asks the configured model later.
 type Queue struct {
-	Store          storage.ReviewStore
-	Client         *ai.Client
-	AutoAgree      func(siteID string) bool
+	Store  storage.ReviewStore
+	Client *ai.Client
+	// A lookup error leaves an outstanding automatic decision recoverable;
+	// only a successful lookup can establish that a site disabled it.
+	AutoAgree      func(ctx context.Context, siteID string) (bool, error)
 	PromoteSeconds func(siteID string) int
 	// ApplyBlock returns the new rule ID even when a later reload fails.
 	// RollbackBlock must remove only that specific change.
 	ApplyBlock    func(ctx context.Context, item *storage.ReviewItem) (string, error)
 	RollbackBlock func(ctx context.Context, item *storage.ReviewItem, ruleID string) error
-	// FinalizeBlock releases transient apply/rollback bookkeeping after the
-	// durable review decision is confirmed.
+	// FinalizeBlock discards only transient apply bookkeeping after success
+	// or a deferred recovery attempt. It must not mutate rules or decisions.
 	FinalizeBlock func(item *storage.ReviewItem, ruleID string)
 	Notify        func(ctx context.Context, title, message, target string)
 	// AnalyzeItem is an optional test/integration hook. Production uses the
@@ -43,6 +45,7 @@ type Queue struct {
 	wg            sync.WaitGroup // admitted Enqueue calls and worker lifetimes
 	stopped       bool
 	stopWorkers   context.CancelFunc
+	stopRecovery  context.CancelFunc
 	jobs          chan reviewAnalysisJob
 	queued        int
 	queuedBySite  map[string]int
@@ -51,8 +54,16 @@ type Queue struct {
 }
 
 type reviewAnalysisJob struct {
-	item           *storage.ReviewItem
-	storedAnalysis *ai.AttackAnalysis
+	item     *storage.ReviewItem
+	recovery storage.ReviewClaimRecoveryStore
+}
+
+func (j reviewAnalysisJob) key() string {
+	if j.recovery != nil {
+		// Similar pending items can each have their own published rule.
+		return "recovery:" + j.item.ID
+	}
+	return reviewAnalysisKey(j.item)
 }
 
 const (
@@ -95,43 +106,73 @@ func (q *Queue) Enqueue(ctx context.Context, item *storage.ReviewItem) {
 			q.Notify(ctx, "站点短时按 5 档待审", item.SiteID, "/review")
 		}
 	}
-	q.submitAnalysis(item)
+	q.submit(reviewAnalysisJob{item: item})
 }
 
-// RecoverExpiredClaims releases automatic-review reservations left by a
-// crashed process and resubmits the associated pending items. The store clears
-// the old token in the same transaction, so a stale worker is fenced from
-// completing after recovery.
+// StartClaimRecovery also catches leases that had not yet expired on startup,
+// and work deferred by queue or per-site limits. Stop owns the scanner.
+func (q *Queue) StartClaimRecovery(parent context.Context) {
+	if q == nil {
+		return
+	}
+	if _, ok := q.Store.(storage.ReviewClaimRecoveryStore); !ok {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.stopped || q.stopRecovery != nil {
+		return
+	}
+	ctx, cancel := context.WithCancel(parent)
+	q.stopRecovery = cancel
+	q.wg.Add(1)
+	go func() {
+		defer q.wg.Done()
+		defer cancel()
+		ticker := time.NewTicker(storage.ReviewDecisionClaimLease / 2)
+		defer ticker.Stop()
+		for {
+			if err := q.RecoverExpiredClaims(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("review claim recovery failed: %v", err)
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+}
+
+// RecoverExpiredClaims queues hints, not reservations. If admission fails or
+// shutdown discards a job, the same expired claim remains visible next pass.
 func (q *Queue) RecoverExpiredClaims(ctx context.Context) error {
-	if q == nil || q.Store == nil {
+	if q == nil {
 		return nil
 	}
 	recovery, ok := q.Store.(storage.ReviewClaimRecoveryStore)
 	if !ok {
 		return nil
 	}
+	const batch = 100
+	before := q.now().UTC()
+	afterID := ""
 	for {
-		items, err := recovery.RecoverExpiredReviewClaims(ctx, q.now().UTC(), 100)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		items, err := recovery.ListExpiredReviewClaims(ctx, before, afterID, batch)
 		if err != nil {
 			return err
 		}
-		for i := range items {
-			item := items[i]
-			if analysis := decodeStoredVerdict(item.AIVerdict); analysis != nil && HighConfidence(analysis.Risk, analysis.AIUsed) {
-				if q.AutoAgree == nil || !q.AutoAgree(item.SiteID) || analysis.PromptInjectionSuspected || q.reviewItemTooOld(&item) {
-					q.rollbackRecoveredAutoRule(ctx, &item)
-					continue
-				}
-				q.submitAnalysisWithVerdict(&item, analysis)
-				continue
-			}
-			q.submitAnalysis(&item)
+		for _, item := range items {
+			q.submit(reviewAnalysisJob{item: &item, recovery: recovery})
 		}
-		if len(items) < 100 {
-			break
+		if len(items) < batch {
+			return nil
 		}
+		afterID = items[len(items)-1].ID
 	}
-	return nil
 }
 
 func (q *Queue) now() time.Time {
@@ -151,6 +192,9 @@ func (q *Queue) Stop() {
 	q.mu.Lock()
 	if !q.stopped {
 		q.stopped = true
+		if q.stopRecovery != nil {
+			q.stopRecovery()
+		}
 		if q.stopWorkers != nil {
 			q.stopWorkers()
 			close(q.jobs)
@@ -181,16 +225,10 @@ func (q *Queue) initWorkersLocked() {
 	}
 }
 
-func (q *Queue) submitAnalysis(item *storage.ReviewItem) {
-	q.submitAnalysisWithVerdict(item, nil)
-}
-
-func (q *Queue) submitAnalysisWithVerdict(item *storage.ReviewItem, storedAnalysis *ai.AttackAnalysis) {
-	if q == nil || item == nil {
-		return
-	}
+func (q *Queue) submit(job reviewAnalysisJob) {
+	item := job.item
 	siteID := strings.TrimSpace(item.SiteID)
-	key := reviewAnalysisKey(item)
+	key := job.key()
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.stopped {
@@ -207,20 +245,26 @@ func (q *Queue) submitAnalysisWithVerdict(item *storage.ReviewItem, storedAnalys
 		quota = defaultReviewSiteQuota
 	}
 	if q.MaxQueued > 0 && q.queued >= q.MaxQueued {
-		log.Printf("review analysis queue full; retaining item %s for manual review", item.ID)
+		if job.recovery == nil {
+			log.Printf("review analysis queue full; retaining item %s for manual review", item.ID)
+		}
 		return
 	}
 	if q.queuedBySite[siteID]+q.runningBySite[siteID] >= quota {
-		log.Printf("review analysis site quota reached site=%s; retaining item %s for manual review", siteID, item.ID)
+		if job.recovery == nil {
+			log.Printf("review analysis site quota reached site=%s; retaining item %s for manual review", siteID, item.ID)
+		}
 		return
 	}
 	select {
-	case q.jobs <- reviewAnalysisJob{item: item, storedAnalysis: storedAnalysis}:
+	case q.jobs <- job:
 		q.pendingKeys[key] = struct{}{}
 		q.queued++
 		q.queuedBySite[siteID]++
 	default:
-		log.Printf("review analysis queue full; retaining item %s for manual review", item.ID)
+		if job.recovery == nil {
+			log.Printf("review analysis queue full; retaining item %s for manual review", item.ID)
+		}
 	}
 }
 
@@ -232,7 +276,7 @@ func (q *Queue) worker(ctx context.Context) {
 			continue
 		}
 		siteID := strings.TrimSpace(item.SiteID)
-		key := reviewAnalysisKey(item)
+		key := job.key()
 		q.mu.Lock()
 		q.queued--
 		q.queuedBySite[siteID]--
@@ -244,7 +288,11 @@ func (q *Queue) worker(ctx context.Context) {
 		q.runningBySite[siteID]++
 		q.mu.Unlock()
 
-		q.analyzeWithStoredVerdict(ctx, item, job.storedAnalysis)
+		if job.recovery != nil {
+			q.recoverExpiredClaim(ctx, job.recovery, item.ID)
+		} else {
+			q.analyze(ctx, item)
+		}
 
 		q.mu.Lock()
 		q.runningBySite[siteID]--
@@ -266,10 +314,6 @@ func reviewAnalysisKey(item *storage.ReviewItem) string {
 }
 
 func (q *Queue) analyze(parent context.Context, item *storage.ReviewItem) {
-	q.analyzeWithStoredVerdict(parent, item, nil)
-}
-
-func (q *Queue) analyzeWithStoredVerdict(parent context.Context, item *storage.ReviewItem, stored *ai.AttackAnalysis) {
 	if q == nil || q.Store == nil || item == nil || item.ID == "" {
 		return
 	}
@@ -278,12 +322,8 @@ func (q *Queue) analyzeWithStoredVerdict(parent context.Context, item *storage.R
 	if ctx.Err() != nil {
 		return
 	}
-	analysis := stored
-	if analysis != nil {
-		// A recovered pending claim may have already published its deterministic
-		// rule. Reuse the persisted verdict instead of asking a nondeterministic
-		// model whether to reconcile that committed side effect.
-	} else if q.AnalyzeItem != nil {
+	var analysis *ai.AttackAnalysis
+	if q.AnalyzeItem != nil {
 		analysis = q.AnalyzeItem(ctx, item)
 	} else {
 		analysis = ai.AnalyzeLogBestEffortWithLanguage(ctx, q.Client, storage.LogEntry{
@@ -304,19 +344,54 @@ func (q *Queue) analyzeWithStoredVerdict(parent context.Context, item *storage.R
 	if ctx.Err() != nil {
 		return
 	}
-	if stored == nil {
-		if err := q.Store.SetReviewAIVerdict(ctx, item.ID, formatVerdict(analysis)); err != nil {
-			log.Printf("review verdict write failed id=%s: %v", item.ID, err)
-			return
-		}
+	if err := q.Store.SetReviewAIVerdict(ctx, item.ID, formatVerdict(analysis)); err != nil {
+		log.Printf("review verdict write failed id=%s: %v", item.ID, err)
+		return
 	}
 	if ctx.Err() == nil {
-		if stored != nil && HighConfidence(stored.Risk, stored.AIUsed) &&
-			(q.AutoAgree == nil || !q.AutoAgree(item.SiteID) || stored.PromptInjectionSuspected || q.reviewItemTooOld(item)) {
-			q.rollbackRecoveredAutoRule(ctx, item)
-			return
-		}
 		q.maybeAutoAgree(ctx, item, analysis)
+	}
+}
+
+func (q *Queue) recoverExpiredClaim(parent context.Context, recovery storage.ReviewClaimRecoveryStore, id string) {
+	ctx, cancel := context.WithTimeout(parent, defaultReviewTimeout)
+	defer cancel()
+	if ctx.Err() != nil || q.AutoAgree == nil {
+		return
+	}
+	// Recheck provenance and expiry atomically. Another worker or an admin
+	// may have taken ownership since discovery.
+	claim, err := recovery.ReclaimExpiredReviewItem(ctx, id)
+	if err != nil {
+		log.Printf("review auto-agree recovery claim failed id=%s: %v", id, err)
+		return
+	}
+	if claim == nil || claim.Token == "" || claim.Item == nil || claim.Item.ID != id || claim.Item.Status != "pending" {
+		return
+	}
+	item := claim.Item
+	// Keep renewal active while resolving the current site policy. Lookup
+	// cancellation is not permission to remove a previously published rule.
+	deadline, _ := ctx.Deadline()
+	decisionCtx, finish := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+	defer finish()
+	stopRenew := q.renewClaim(decisionCtx, id, claim.Token)
+	defer stopRenew()
+	enabled, err := q.AutoAgree(ctx, item.SiteID)
+	if err != nil || ctx.Err() != nil {
+		if err != nil && ctx.Err() == nil {
+			log.Printf("review auto-agree recovery policy lookup failed id=%s: %v", id, err)
+		}
+		return
+	}
+	// Never ask the model for a new opinion on an already-applied rule.
+	analysis := decodeStoredVerdict(item.AIVerdict)
+	if !enabled || analysis == nil || !HighConfidence(analysis.Risk, analysis.AIUsed) || analysis.PromptInjectionSuspected {
+		q.undoAutoAgree(decisionCtx, item, claim.Token, "review-auto-"+id, false)
+		return
+	}
+	if q.ApplyBlock != nil {
+		q.applyAutoAgree(decisionCtx, claim, true)
 	}
 }
 
@@ -324,7 +399,11 @@ func (q *Queue) maybeAutoAgree(ctx context.Context, item *storage.ReviewItem, an
 	if q == nil || q.Store == nil || item == nil || analysis == nil || q.AutoAgree == nil || q.ApplyBlock == nil {
 		return
 	}
-	if !HighConfidence(analysis.Risk, analysis.AIUsed) || !q.AutoAgree(item.SiteID) {
+	if !HighConfidence(analysis.Risk, analysis.AIUsed) {
+		return
+	}
+	enabled, err := q.AutoAgree(ctx, item.SiteID)
+	if err != nil || !enabled {
 		return
 	}
 	// A hostile log field must never be able to steer the model into an
@@ -361,44 +440,51 @@ func (q *Queue) maybeAutoAgree(ctx context.Context, item *storage.ReviewItem, an
 		q.undoAutoAgree(ctx, item, claim.Token, "", false)
 		return
 	}
-	// Stable per-item identity makes replay after crash recovery idempotent:
-	// if the previous worker committed the rule but not the DB decision, the
-	// retry finds and reuses the same rule rather than leaving an orphan.
-	applyItem := *latest
-	applyItem.AppliedRuleID = "review-auto-" + item.ID
-	maxAge := q.AutoAgreeTTL
-	if maxAge <= 0 {
-		maxAge = defaultAutoAgreeTTL
-	}
-	if !latest.CreatedAt.IsZero() {
-		now := time.Now().UTC()
-		if q.Now != nil {
-			now = q.Now().UTC()
-		}
-		if now.Before(latest.CreatedAt) || now.Sub(latest.CreatedAt) > maxAge {
-			log.Printf("review auto-agree skipped stale item id=%s", item.ID)
-			q.undoAutoAgree(ctx, latest, claim.Token, "review-auto-"+item.ID, false)
-			return
-		}
-	}
 	stopRenew := q.renewClaim(ctx, item.ID, claim.Token)
 	defer stopRenew()
-	ruleID, err := q.ApplyBlock(ctx, &applyItem)
-	if err != nil || ruleID == "" {
-		log.Printf("review auto-agree apply failed id=%s rule=%s: %v", item.ID, ruleID, err)
-		q.undoAutoAgree(ctx, latest, claim.Token, ruleID, false)
+	q.applyAutoAgree(ctx, claim, false)
+}
+
+func (q *Queue) applyAutoAgree(ctx context.Context, claim *storage.ReviewDecisionClaim, recovering bool) {
+	const decision = "block_payload"
+	latest := claim.Item
+	// Reuse the same deterministic ID even if the previous worker already
+	// published the rule but failed to record the decision.
+	applyItem := *latest
+	applyItem.AppliedRuleID = "review-auto-" + latest.ID
+	if q.reviewItemTooOld(latest) {
+		log.Printf("review auto-agree skipped stale item id=%s", latest.ID)
+		q.undoAutoAgree(ctx, latest, claim.Token, applyItem.AppliedRuleID, false)
 		return
 	}
-	decided, err := q.Store.CompleteReviewItem(ctx, item.ID, claim.Token, storage.ReviewDecision{
+	ruleID, err := q.ApplyBlock(ctx, &applyItem)
+	if err != nil || ruleID == "" {
+		log.Printf("review auto-agree apply failed id=%s rule=%s: %v", latest.ID, ruleID, err)
+		if !recovering {
+			q.undoAutoAgree(ctx, latest, claim.Token, ruleID, false)
+		} else if q.FinalizeBlock != nil {
+			// An empty ID or a failed reload proves nothing about a rule
+			// published by the previous process. Keep the lease for retry.
+			q.FinalizeBlock(latest, applyItem.AppliedRuleID)
+		}
+		return
+	}
+	decided, err := q.Store.CompleteReviewItem(ctx, latest.ID, claim.Token, storage.ReviewDecision{
 		Decision:      decision,
 		AppliedRuleID: ruleID,
 		DecidedByName: "auto-agree",
 		DecidedByRole: "system",
 	})
-	if err != nil || decided == nil || decided.ID != item.ID || decided.Status != "blocked" ||
+	if err != nil || decided == nil || decided.ID != latest.ID || decided.Status != "blocked" ||
 		decided.Decision != decision || decided.AppliedRuleID != ruleID {
-		log.Printf("review auto-agree completion unconfirmed id=%s rule=%s: %v", item.ID, ruleID, err)
-		q.undoAutoAgree(ctx, latest, claim.Token, ruleID, true)
+		log.Printf("review auto-agree completion unconfirmed id=%s rule=%s: %v", latest.ID, ruleID, err)
+		if !recovering {
+			q.undoAutoAgree(ctx, latest, claim.Token, ruleID, true)
+		} else if q.FinalizeBlock != nil {
+			// If the commit succeeded there is no claim left to recover;
+			// otherwise an idempotent replay can finish it after expiry.
+			q.FinalizeBlock(latest, ruleID)
+		}
 		return
 	}
 	if q.FinalizeBlock != nil {
@@ -419,20 +505,6 @@ func (q *Queue) reviewItemTooOld(item *storage.ReviewItem) bool {
 	}
 	now := q.now().UTC()
 	return now.Before(item.CreatedAt) || now.Sub(item.CreatedAt) > maxAge
-}
-
-func (q *Queue) rollbackRecoveredAutoRule(ctx context.Context, item *storage.ReviewItem) {
-	if q == nil || q.Store == nil || item == nil || q.RollbackBlock == nil {
-		return
-	}
-	claim, err := q.claimAutomaticReviewItem(ctx, item.ID, "block_payload")
-	if err != nil || claim == nil || claim.Item == nil {
-		if err != nil {
-			log.Printf("review auto-agree recovery claim failed id=%s: %v", item.ID, err)
-		}
-		return
-	}
-	q.undoAutoAgree(ctx, claim.Item, claim.Token, "review-auto-"+item.ID, false)
 }
 
 func (q *Queue) claimAutomaticReviewItem(ctx context.Context, id, decision string) (*storage.ReviewDecisionClaim, error) {

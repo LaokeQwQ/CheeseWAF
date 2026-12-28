@@ -111,7 +111,7 @@ func TestAutoAgreeDecisionLifecycle(t *testing.T) {
 			}}
 			notifications := 0
 			q := &Queue{
-				Store: store, AutoAgree: func(string) bool { return true },
+				Store: store, AutoAgree: func(context.Context, string) (bool, error) { return true, nil },
 				ApplyBlock: rules.Apply, RollbackBlock: rules.Rollback,
 				FinalizeBlock: rules.Finalize,
 				AnalyzeItem: func(context.Context, *storage.ReviewItem) *ai.AttackAnalysis {
@@ -180,7 +180,7 @@ func TestAutoAgreeCleansUpWithIndependentDeadline(t *testing.T) {
 	defer cancel()
 	store := &cleanupStore{}
 	q := &Queue{
-		Store: store, AutoAgree: func(string) bool { return true },
+		Store: store, AutoAgree: func(context.Context, string) (bool, error) { return true, nil },
 		ApplyBlock: func(context.Context, *storage.ReviewItem) (string, error) {
 			cancel()
 			return "review-new", context.Canceled

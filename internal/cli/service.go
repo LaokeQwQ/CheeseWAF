@@ -323,9 +323,12 @@ func runServe(ctx context.Context) error {
 	reviewQueue := &review.Queue{
 		Store:  store,
 		Client: reviewAI,
-		AutoAgree: func(siteID string) bool {
-			site, err := store.GetSite(runtimeCtx, siteID)
-			return err == nil && site != nil && site.Advanced.SemanticPolicy.AutoAgree
+		AutoAgree: func(ctx context.Context, siteID string) (bool, error) {
+			site, err := store.GetSite(ctx, siteID)
+			if err != nil {
+				return false, err
+			}
+			return site != nil && site.Advanced.SemanticPolicy.AutoAgree, nil
 		},
 		PromoteSeconds: func(siteID string) int {
 			site, err := store.GetSite(runtimeCtx, siteID)
@@ -516,9 +519,7 @@ func runServe(ctx context.Context) error {
 	reviewQueue.ApplyBlock = reviewRules.Apply
 	reviewQueue.RollbackBlock = reviewRules.Rollback
 	reviewQueue.FinalizeBlock = reviewRules.Finalize
-	if err := reviewQueue.RecoverExpiredClaims(runtimeCtx); err != nil {
-		log.Printf("review claim recovery failed: %v", err)
-	}
+	reviewQueue.StartClaimRecovery(runtimeCtx)
 	proxyServer.SetReviewQueue(reviewQueue)
 	// The serving runtime owns renewal even if ACME is enabled later through
 	// settings. Each scan reads the live configuration and skips disabled ACME.

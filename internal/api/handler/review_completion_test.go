@@ -246,7 +246,7 @@ func TestReviewHistoryFailureReleasesAfterRestore(t *testing.T) {
 		AnalyzeItem: func(context.Context, *storage.ReviewItem) *ai.AttackAnalysis {
 			return &ai.AttackAnalysis{AIUsed: true, Risk: "high"}
 		},
-		AutoAgree: func(string) bool { return true },
+		AutoAgree: func(context.Context, string) (bool, error) { return true, nil },
 		ApplyBlock: func(ctx context.Context, item *storage.ReviewItem) (string, error) {
 			defer close(applied)
 			return rules.Apply(ctx, item)

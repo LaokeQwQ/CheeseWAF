@@ -46,7 +46,7 @@ func TestAutoAgreeSkipsExpiredReviewItems(t *testing.T) {
 		t.Fatal(err)
 	}
 	called := false
-	q := &Queue{Store: store, AutoAgree: func(string) bool { return true }, Now: func() time.Time { return time.Date(2020, 1, 2, 0, 0, 0, 0, time.UTC) }, ApplyBlock: func(context.Context, *storage.ReviewItem) (string, error) { called = true; return "rule", nil }}
+	q := &Queue{Store: store, AutoAgree: func(context.Context, string) (bool, error) { return true, nil }, Now: func() time.Time { return time.Date(2020, 1, 2, 0, 0, 0, 0, time.UTC) }, ApplyBlock: func(context.Context, *storage.ReviewItem) (string, error) { called = true; return "rule", nil }}
 	q.maybeAutoAgree(ctx, item, &ai.AttackAnalysis{Risk: "high", AIUsed: true})
 	if called {
 		t.Fatal("expired review item was auto-agreed")
@@ -80,7 +80,7 @@ func TestAddPayloadRuleAndAutoAgree(t *testing.T) {
 	}
 	q := &Queue{
 		Store:     store,
-		AutoAgree: func(string) bool { return true },
+		AutoAgree: func(context.Context, string) (bool, error) { return true, nil },
 		ApplyBlock: func(ctx context.Context, item *storage.ReviewItem) (string, error) {
 			return AddPayloadRule(ctx, store, item)
 		},
@@ -140,7 +140,7 @@ func TestRecoverExpiredClaimReusesStoredHighVerdictAndRule(t *testing.T) {
 	done := make(chan struct{}, 1)
 	rules := &PayloadRules{Store: store, Publish: func([]config.SiteConfig) (bool, error) { return true, nil }}
 	q := &Queue{
-		Store: store, AutoAgree: func(string) bool { return true },
+		Store: store, AutoAgree: func(context.Context, string) (bool, error) { return true, nil },
 		AnalyzeItem: func(context.Context, *storage.ReviewItem) *ai.AttackAnalysis {
 			modelCalls++
 			return &ai.AttackAnalysis{Risk: "low", AIUsed: true, Summary: "changed model answer"}
@@ -233,7 +233,7 @@ func TestAutoAgreeRollsBackAppliedRuleWhenDecisionFails(t *testing.T) {
 	}}
 	q := &Queue{
 		Store:     &failingDecisionReviewStore{store},
-		AutoAgree: func(string) bool { return true },
+		AutoAgree: func(context.Context, string) (bool, error) { return true, nil },
 		ApplyBlock: func(ctx context.Context, item *storage.ReviewItem) (string, error) {
 			return AddPayloadRule(ctx, store, item)
 		},
@@ -339,7 +339,7 @@ func TestAutoAgreeSkipsPromptInjectionSuspectedAnalysis(t *testing.T) {
 	called := false
 	q := &Queue{
 		Store:     store,
-		AutoAgree: func(string) bool { return true },
+		AutoAgree: func(context.Context, string) (bool, error) { return true, nil },
 		ApplyBlock: func(context.Context, *storage.ReviewItem) (string, error) {
 			called = true
 			return "rule", nil
