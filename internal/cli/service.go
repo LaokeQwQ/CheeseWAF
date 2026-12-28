@@ -2098,31 +2098,17 @@ func ensureAuthSecret(baseDir string) (string, error) {
 	return secret, nil
 }
 
+var errAuthSecretPending = errors.New("auth secret has invalid size 0")
+
 func readAuthSecretEventually(path string) (string, error) {
-	var lastErr error
 	for attempt := 0; attempt < 1000; attempt++ {
 		secret, err := readAuthSecret(path)
-		if err == nil {
-			return secret, nil
-		}
-		lastErr = err
-		if !authSecretMayStillBeWritten(path, err) {
-			return "", err
+		if !errors.Is(err, errAuthSecretPending) {
+			return secret, err
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
-	return "", lastErr
-}
-
-func authSecretMayStillBeWritten(path string, readErr error) bool {
-	if errors.Is(readErr, os.ErrNotExist) {
-		return false
-	}
-	if strings.Contains(readErr.Error(), "invalid size 0") {
-		return true
-	}
-	info, err := os.Lstat(path)
-	return err == nil && info.Mode().IsRegular() && info.Size() == 0
+	return "", errAuthSecretPending
 }
 
 func readAuthSecret(path string) (string, error) {
@@ -2132,6 +2118,12 @@ func readAuthSecret(path string) (string, error) {
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return "", fmt.Errorf("auth secret is not a regular file")
+	}
+	// Creation reserves the name before applying the ACL and writing bytes.
+	// Decide whether to retry from this same snapshot: a second stat could
+	// already see the completed file after observing a provisional Windows ACL.
+	if info.Size() == 0 {
+		return "", errAuthSecretPending
 	}
 	if err := validateAuthSecretFilePermissions(path, info); err != nil {
 		return "", err

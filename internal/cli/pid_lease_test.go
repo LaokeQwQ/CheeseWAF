@@ -64,7 +64,7 @@ func TestEnsureAuthSecretRejectsUnsafeExistingFilesAndRacesCreation(t *testing.T
 		t.Fatalf("generated auth.key permissions: %v", err)
 	}
 	if got, err := ensureAuthSecret(base); err != nil || got != secret {
-		t.Fatalf("stable auth secret = %q err=%v", got, err)
+		t.Fatalf("auth secret not stable: %v", err)
 	}
 
 	unsafe := filepath.Join(t.TempDir(), "auth.key")
@@ -74,17 +74,19 @@ func TestEnsureAuthSecretRejectsUnsafeExistingFilesAndRacesCreation(t *testing.T
 	if _, err := ensureAuthSecret(filepath.Dir(unsafe)); err == nil {
 		t.Fatal("accepted undersized auth.key")
 	}
-	symlinkBase := t.TempDir()
-	target := filepath.Join(symlinkBase, "target")
-	if err := os.WriteFile(target, []byte("valid-but-not-used"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(target, authSecretPath(symlinkBase)); err != nil {
-		t.Skipf("symlinks unavailable: %v", err)
-	}
-	if _, err := ensureAuthSecret(symlinkBase); err == nil {
-		t.Fatal("accepted symlink auth.key")
-	}
+	t.Run("symlink", func(t *testing.T) {
+		symlinkBase := t.TempDir()
+		target := filepath.Join(symlinkBase, "target")
+		if err := os.WriteFile(target, []byte("valid-but-not-used"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, authSecretPath(symlinkBase)); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		if _, err := ensureAuthSecret(symlinkBase); err == nil {
+			t.Fatal("accepted symlink auth.key")
+		}
+	})
 
 	raceBase := t.TempDir()
 	var wg sync.WaitGroup
@@ -108,9 +110,34 @@ func TestEnsureAuthSecretRejectsUnsafeExistingFilesAndRacesCreation(t *testing.T
 	for err := range errs {
 		t.Fatal(err)
 	}
+	published, err := readAuthSecret(authSecretPath(raceBase))
+	if err != nil || published == "" {
+		t.Fatalf("read published auth secret: %v", err)
+	}
+	if len(results) != cap(results) {
+		t.Fatalf("only %d of %d callers returned a secret", len(results), cap(results))
+	}
 	for got := range results {
-		if got != secret && got == "" {
-			t.Fatal("empty raced auth secret")
+		if got != published {
+			t.Fatal("concurrent caller received a different auth secret")
+		}
+	}
+}
+
+func TestAuthSecretPendingRequiresEmptyRegularFile(t *testing.T) {
+	path := authSecretPath(t.TempDir())
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readAuthSecret(path); !errors.Is(err, errAuthSecretPending) {
+		t.Fatalf("empty file should require retry: %v", err)
+	}
+	if err := os.WriteFile(path, []byte("short"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{path, filepath.Dir(path)} {
+		if _, err := readAuthSecret(name); err == nil || errors.Is(err, errAuthSecretPending) {
+			t.Fatalf("expected a permanent error for %q: %v", name, err)
 		}
 	}
 }
