@@ -34,12 +34,52 @@ stage="$(mktemp -d "${log_dir%/}/.eval-shards.XXXXXXXX")"
 publishing=false
 reclaiming=false
 reclaim_token="$$.$RANDOM.$RANDOM"
+manifest=.semantic-shards.sha256
+previous="$stage/previous"
+rollback=false
+
+restore_reports() {
+  local report leaf saved failed=false
+  # A multi-file mv may have installed only some files. Remove new names
+  # that had no predecessor, then restore the old aggregate last.
+  for report in "${reports[@]}" "$stage/merged-report.json"; do
+    leaf="${report##*/}"
+    if [[ ! -f "$previous/$leaf" ]]; then
+      rm -f -- "$log_dir/$leaf" || failed=true
+    fi
+  done
+  for saved in "$previous"/report-shard-*.json "$previous/merged-report.json"; do
+    [[ -f "$saved" ]] || continue
+    leaf="${saved##*/}"
+    # Restore by rename without consuming the only copy of the old set.
+    if ! cp -p -- "$saved" "$stage/.restore-$leaf" ||
+       ! mv -f -- "$stage/.restore-$leaf" "$log_dir/$leaf"; then
+      failed=true
+    fi
+  done
+  # Do not mark a partial restoration as committed.
+  [[ "$failed" == false ]] || return 1
+  if [[ -f "$previous/$manifest" ]]; then
+    cp -p -- "$previous/$manifest" "$stage/.pending" || return 1
+    mv -f -- "$stage/.pending" "$log_dir/$manifest"
+  else
+    rm -f -- "$log_dir/$manifest"
+  fi
+}
+
 cleanup() {
+  local keep_stage=false
   if [[ "$publishing" == true ]]; then
     lock="$log_dir/.eval-publish"
     owner=""
     if [[ -r "$lock/owner" ]]; then
       IFS= read -r owner < "$lock/owner" || true
+    fi
+    if [[ "$rollback" == true ]]; then
+      if [[ "$owner" != "$$" ]] || ! restore_reports; then
+        echo "::error::publication rollback failed; previous reports retained in $previous" >&2
+        keep_stage=true
+      fi
     fi
     if [[ "$owner" == "$$" ]]; then
       released="$log_dir/.eval-publish.release.$$.$RANDOM"
@@ -58,7 +98,14 @@ cleanup() {
       rm -rf -- "$reclaim_lock"
     fi
   fi
-  rm -f -- "$stage"/report-shard-*.json "$stage/merged-report.json"
+  if [[ "$keep_stage" == true ]]; then
+    return
+  fi
+  if [[ -d "$previous" ]]; then
+    rm -f -- "$previous"/report-shard-*.json "$previous/merged-report.json" "$previous/$manifest"
+    rmdir -- "$previous"
+  fi
+  rm -f -- "$stage"/report-shard-*.json "$stage/merged-report.json" "$stage/$manifest" "$stage/.pending"
   rmdir -- "$stage"
 }
 trap cleanup EXIT
@@ -108,8 +155,18 @@ if command -v python3 >/dev/null 2>&1; then
   [[ -s "$stage/merged-report.json" ]] || { echo "::error::empty merged report" >&2; exit 1; }
 fi
 
-# Publish only after validation, with the merged file renamed last. Keep the
-# documented report-shard-*.json glob usable when the shard count shrinks.
+# Direct readers use these checksums even when python3 is unavailable here.
+(
+  cd "$stage"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -b -- report-shard-*.json
+  else
+    shasum -a 256 -b -- report-shard-*.json
+  fi
+) > "$stage/$manifest"
+
+# Publish only after validation, with the aggregate as the last report and
+# the checksum manifest as the commit marker for direct readers.
 publish_lock="$log_dir/.eval-publish"
 if ! mkdir -- "$publish_lock" 2>/dev/null; then
   owner=""
@@ -173,17 +230,38 @@ if [[ "$reclaiming" == true ]]; then
   fi
   reclaiming=false
 fi
-for old in "$log_dir"/report-shard-*.json "$log_dir/merged-report.json"; do
+# Snapshot the entire managed set under the lock before making any changes.
+# Failed backup must leave every public file untouched.
+mkdir -- "$previous"
+for old in "$log_dir"/report-shard-*.json "$log_dir/merged-report.json" "$log_dir/$manifest"; do
   leaf="${old##*/}"
+  [[ "$leaf" == "$manifest" || "$leaf" == merged-report.json || "$leaf" =~ ^report-shard-[0-9]+\.json$ ]] || continue
+  [[ -e "$old" || -L "$old" ]] || continue
+  if [[ ! -f "$old" || -L "$old" ]]; then
+    echo "::error::expected a regular report file: $old" >&2
+    exit 1
+  fi
+  cp -p -- "$old" "$previous/"
+done
+
+rollback=true
+# An empty marker also protects an interrupted first publication on disk.
+: > "$stage/.pending"
+mv -f -- "$stage/.pending" "$log_dir/$manifest"
+for saved in "$previous"/report-shard-*.json "$previous/merged-report.json"; do
+  leaf="${saved##*/}"
   # Retire a stale aggregate as well when python3 is unavailable this time.
-  [[ -f "$old" && ! -e "$stage/$leaf" ]] || continue
-  if [[ "$leaf" == merged-report.json || "$leaf" =~ ^report-shard-[0-9]+\.json$ ]]; then
-    mv -f -- "$old" "$log_dir/.$leaf.previous"
+  if [[ -f "$saved" && ! -e "$stage/$leaf" ]]; then
+    rm -f -- "$log_dir/$leaf"
   fi
 done
 mv -f -- "${reports[@]}" "$log_dir/"
 if [[ -f "$stage/merged-report.json" ]]; then
   mv -f -- "$stage/merged-report.json" "$log_dir/"
+fi
+mv -f -- "$stage/$manifest" "$log_dir/"
+rollback=false
+if [[ -f "$log_dir/merged-report.json" ]]; then
   echo "All ${shards} semantic eval shards passed; merged report: ${log_dir}/merged-report.json"
 else
   echo "All ${shards} semantic eval shards passed; reports: ${log_dir}/report-shard-*.json (python3 required to merge)"
