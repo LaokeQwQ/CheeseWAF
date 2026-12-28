@@ -145,6 +145,9 @@ func TestDetectorInspectsComponentsSeparately(t *testing.T) {
 			if hit == nil || hit.DetectorID != detectorID+"."+tc.want || hit.Payload != tc.want || !hit.Detected || hit.Action != engine.ActionBlock {
 				t.Fatalf("want %q, got %+v", tc.want, hit)
 			}
+			if hit.ContinueInspection != (hit.Severity == engine.SeverityHigh) {
+				t.Errorf("wrong early exit for %s", tc.want)
+			}
 			if tc.want == "next-middleware-subrequest" && !strings.Contains(hit.Message, "CVE-2025-29927") {
 				t.Error("missing header rule reference")
 			}

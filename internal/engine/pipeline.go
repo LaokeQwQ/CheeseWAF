@@ -393,12 +393,12 @@ func (p *Pipeline) Detect(ctx context.Context, reqCtx *RequestContext) (*Detecti
 			continue
 		}
 		reqCtx.Results = append(reqCtx.Results, *result)
-		if result.Detected && result.Action == ActionBlock {
-			return result, nil
-		}
-		if result.Detected && firstDetected == nil {
+		if result.Detected && (firstDetected == nil || betterDetectionResult(result, firstDetected)) {
 			snapshot := *result
 			firstDetected = &snapshot
+		}
+		if result.Detected && result.Action == ActionBlock && !result.ContinueInspection {
+			return firstDetected, nil
 		}
 	}
 

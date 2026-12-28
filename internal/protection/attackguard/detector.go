@@ -111,7 +111,11 @@ func (d *Detector) Detect(ctx context.Context, rc *engine.RequestContext) (*engi
 		severity = engine.SeverityHigh
 	}
 	// Never retain a request sample: the fields may contain credentials.
-	return &engine.DetectionResult{Detected: true, DetectorID: detectorID + "." + hit.id,
+	// A high-severity recommendation may only be logged on low-sensitivity
+	// sites. Don't let that hide a critical result from the semantic analyzer.
+	return &engine.DetectionResult{
+		ContinueInspection: severity < engine.SeverityCritical && d.action == engine.ActionBlock,
+		Detected:           true, DetectorID: detectorID + "." + hit.id,
 		Category: hit.category, Severity: severity, Action: d.action, Confidence: 0.99,
 		Message: hit.message, Payload: hit.id}, nil
 }

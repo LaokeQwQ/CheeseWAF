@@ -39,14 +39,18 @@ const (
 // DetectionResult holds the result of a single detector's analysis.
 // 单个检测器的分析结果。
 type DetectionResult struct {
-	Detected   bool     `json:"detected"`    // 是否检测到威胁 / Whether a threat was detected
-	DetectorID string   `json:"detector_id"` // 检测器标识 / Detector identifier
-	Category   string   `json:"category"`    // 攻击类别 (sqli/xss/rce/lfi...) / Attack category
-	Severity   Severity `json:"severity"`    // 严重程度 / Severity level
-	Action     Action   `json:"action"`      // 建议动作 / Recommended action
-	Message    string   `json:"message"`     // 人类可读描述 / Human-readable description
-	Confidence float64  `json:"confidence"`  // 置信度 0.0-1.0 / Confidence score
-	Payload    string   `json:"payload"`     // 触发的恶意载荷 / Malicious payload that triggered detection
+	// ContinueInspection keeps a pre-filter's block recommendation in evidence
+	// while allowing a stronger detector to run. Site policy may downgrade a
+	// non-critical hit to logging. This hint is internal, not a wire action.
+	ContinueInspection bool     `json:"-"`
+	Detected           bool     `json:"detected"`    // 是否检测到威胁 / Whether a threat was detected
+	DetectorID         string   `json:"detector_id"` // 检测器标识 / Detector identifier
+	Category           string   `json:"category"`    // 攻击类别 (sqli/xss/rce/lfi...) / Attack category
+	Severity           Severity `json:"severity"`    // 严重程度 / Severity level
+	Action             Action   `json:"action"`      // 建议动作 / Recommended action
+	Message            string   `json:"message"`     // 人类可读描述 / Human-readable description
+	Confidence         float64  `json:"confidence"`  // 置信度 0.0-1.0 / Confidence score
+	Payload            string   `json:"payload"`     // 触发的恶意载荷 / Malicious payload that triggered detection
 }
 
 // RequestContext carries all information about the current HTTP request
