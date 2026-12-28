@@ -187,6 +187,8 @@ func TestUpdateSitePersistsConsistentlyAcrossStoreAndConfigReload(t *testing.T) 
 	payload.Upstreams = []string{"127.0.0.1:9200", "127.0.0.1:9201"}
 	payload.WAFMode = "monitor"
 	payload.Advanced.Origin.ProxyTimeout = "47s"
+	payload.Advanced.Origin.MaxOriginInflight = 24
+	payload.Advanced.Protection.AttackGuard = "monitor"
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		t.Fatalf("marshal update payload: %v", err)
@@ -217,6 +219,11 @@ func TestUpdateSitePersistsConsistentlyAcrossStoreAndConfigReload(t *testing.T) 
 		t.Fatalf("reloaded config site count=%d, want 1", len(loaded.Sites))
 	}
 	loadedSite := loaded.Sites[0]
+	for source, cfg := range map[string]config.SiteConfig{"sqlite": storage.SiteToConfig(*stored), "yaml": loadedSite, "runtime": handler.currentConfig().Sites[0]} {
+		if cfg.WAF.AttackGuard != "monitor" || cfg.WAF.Performance.MaxOriginInflight != 24 {
+			t.Errorf("admission settings diverged in %s: mode=%q, limit=%d", source, cfg.WAF.AttackGuard, cfg.WAF.Performance.MaxOriginInflight)
+		}
+	}
 	if stored.Name != payload.Name || loadedSite.Name != payload.Name || handler.Config.Sites[0].Name != payload.Name {
 		t.Fatalf("site name diverged after reload: sqlite=%q yaml=%q memory=%q", stored.Name, loadedSite.Name, handler.Config.Sites[0].Name)
 	}
@@ -228,6 +235,36 @@ func TestUpdateSitePersistsConsistentlyAcrossStoreAndConfigReload(t *testing.T) 
 	}
 	if stored.WAFMode != "monitor" || loadedSite.WAF.Mode != "monitor" || loadedSite.WAF.Performance.ProxyTimeout != 47*time.Second {
 		t.Fatalf("site runtime fields diverged after reload: sqlite_mode=%q yaml_mode=%q yaml_timeout=%s", stored.WAFMode, loadedSite.WAF.Mode, loadedSite.WAF.Performance.ProxyTimeout)
+	}
+}
+
+func TestUpdateSiteRejectsInvalidAdmissionBeforePersisting(t *testing.T) {
+	h, store, site := newSiteTestHandler(t)
+	router := chi.NewRouter()
+	router.Put("/sites/{id}", h.UpdateSite)
+	for _, tc := range []struct {
+		mode  string
+		limit int
+	}{{"block", 1}, {"off", -1}, {"monitor", 65537}} {
+		payload := site
+		payload.Advanced.Protection.AttackGuard = tc.mode
+		payload.Advanced.Origin.MaxOriginInflight = tc.limit
+		body, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, withSiteAdminClaims(httptest.NewRequest(http.MethodPut, "/sites/"+site.ID, bytes.NewReader(body))))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("invalid mode=%q limit=%d: HTTP %d", tc.mode, tc.limit, rec.Code)
+		}
+		got, err := store.GetSite(t.Context(), site.ID)
+		if err != nil || got == nil {
+			t.Fatalf("stored site: %v", err)
+		}
+		if got.Advanced.Origin.MaxOriginInflight != 0 || got.Advanced.Protection.AttackGuard != "" || h.currentConfig().Sites[0].WAF.AttackGuard != "" || h.currentConfig().Sites[0].WAF.Performance.MaxOriginInflight != 0 {
+			t.Fatal("invalid site settings reached storage or runtime")
+		}
 	}
 }
 

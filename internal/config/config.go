@@ -436,6 +436,8 @@ type WAFConfig struct {
 	APISecurityEnabled *bool  `yaml:"api_security_enabled,omitempty" json:"api_security_enabled,omitempty"`
 	Enabled            bool   `yaml:"enabled" json:"enabled"`
 	Mode               string `yaml:"mode" json:"mode"`
+	// AttackGuard inherits the site's mode unless set to monitor or off.
+	AttackGuard string `yaml:"attack_guard,omitempty" json:"attack_guard,omitempty"`
 	// Tunnels require explicit consent: HTTP inspection cannot inspect frames.
 	WebSocketEnabled bool `yaml:"websocket_enabled" json:"websocket_enabled"`
 	GRPCEnabled      bool `yaml:"grpc_enabled" json:"grpc_enabled"`
@@ -659,9 +661,12 @@ type CustomRuleConfig struct {
 }
 
 type PerformanceTuningConfig struct {
-	MaxBodyBytes   int64         `yaml:"max_body_bytes" json:"max_body_bytes"`
-	MaxHeaderBytes int           `yaml:"max_header_bytes" json:"max_header_bytes"`
-	ProxyTimeout   time.Duration `yaml:"proxy_timeout" json:"proxy_timeout"`
+	// MaxOriginInflight limits concurrent proxy requests for the site, independent
+	// of WAF mode. Zero leaves origin concurrency unlimited.
+	MaxOriginInflight int           `yaml:"max_origin_inflight,omitempty" json:"max_origin_inflight,omitempty"`
+	MaxBodyBytes      int64         `yaml:"max_body_bytes" json:"max_body_bytes"`
+	MaxHeaderBytes    int           `yaml:"max_header_bytes" json:"max_header_bytes"`
+	ProxyTimeout      time.Duration `yaml:"proxy_timeout" json:"proxy_timeout"`
 }
 
 type ProtectionConfig struct {

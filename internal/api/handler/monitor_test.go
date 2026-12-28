@@ -56,6 +56,9 @@ func TestMetricsUsesExactTotalsAndBoundedSampleDimensions(t *testing.T) {
 	sink := &countingLogSink{
 		items: []storage.LogEntry{
 			{ID: "sample", Timestamp: time.Now().UTC(), Action: "block", Category: "xss", StatusCode: http.StatusForbidden},
+			{ID: "probe", Timestamp: time.Now().UTC(), Action: "block", Category: "exposure", StatusCode: http.StatusForbidden},
+			{ID: "header", Timestamp: time.Now().UTC(), Action: "block", Category: "protocol_enforcement", StatusCode: http.StatusForbidden},
+			{ID: "full", Timestamp: time.Now().UTC(), Action: "error", Category: "origin_capacity", StatusCode: http.StatusServiceUnavailable},
 			{ID: "untrusted", Timestamp: time.Now().UTC(), Action: "pass", Category: "tenant-90210", StatusCode: 9001},
 		},
 		totals: map[string]int64{"": 2501, "block": 1200, "challenge": 801},
@@ -68,7 +71,10 @@ func TestMetricsUsesExactTotalsAndBoundedSampleDimensions(t *testing.T) {
 		"cheesewaf_requests_total 2501",
 		"cheesewaf_blocked_total 1200",
 		"cheesewaf_challenges_total 801",
-		`cheesewaf_status_total{code="403"} 1`,
+		`cheesewaf_status_total{code="403"} 3`,
+		`cheesewaf_attack_category_total{category="exposure"} 1`,
+		`cheesewaf_attack_category_total{category="protocol_enforcement"} 1`,
+		`cheesewaf_attack_category_total{category="origin_capacity"} 1`,
 		`cheesewaf_attack_category_total{category="xss"} 1`,
 		`cheesewaf_attack_category_total{category="other"} 1`,
 	} {

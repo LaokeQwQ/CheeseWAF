@@ -373,7 +373,7 @@ func (p *Pipeline) Detect(ctx context.Context, reqCtx *RequestContext) (*Detecti
 				mergeRequestContext(reqCtx, fork)
 				if result != nil {
 					reqCtx.Results = append(reqCtx.Results, *result)
-					if result.Detected && result.Action == ActionBlock {
+					if result.Detected && result.Action == ActionBlock && !result.ContinueInspection {
 						return result, nil
 					}
 					if result.Detected && (firstDetected == nil || betterDetectionResult(result, firstDetected)) {
@@ -393,12 +393,12 @@ func (p *Pipeline) Detect(ctx context.Context, reqCtx *RequestContext) (*Detecti
 			continue
 		}
 		reqCtx.Results = append(reqCtx.Results, *result)
-		if result.Detected && result.Action == ActionBlock {
-			return result, nil
-		}
-		if result.Detected && firstDetected == nil {
+		if result.Detected && (firstDetected == nil || betterDetectionResult(result, firstDetected)) {
 			snapshot := *result
 			firstDetected = &snapshot
+		}
+		if result.Detected && result.Action == ActionBlock && !result.ContinueInspection {
+			return firstDetected, nil
 		}
 	}
 
@@ -647,8 +647,10 @@ func finalizeAnalysisIncomplete(reqCtx *RequestContext, firstDetected *Detection
 	}
 	reqCtx.Metadata["budget_exhausted_policy"] = policy
 
-	// Real block/challenge always wins over budget fail-mode.
-	if firstDetected != nil && firstDetected.Detected &&
+	// A provisional pre-filter recommendation can still be reduced to a log
+	// by site policy. Keep it as evidence, but do not let it consume a closed
+	// inspection challenge. Open and observe keep the recommendation below.
+	if firstDetected != nil && firstDetected.Detected && !firstDetected.ContinueInspection &&
 		(firstDetected.Action == ActionBlock || firstDetected.Action == ActionChallenge) {
 		return firstDetected
 	}

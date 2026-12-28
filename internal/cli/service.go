@@ -49,6 +49,7 @@ import (
 	"github.com/LaokeQwQ/CheeseWAF/internal/ota"
 	"github.com/LaokeQwQ/CheeseWAF/internal/passkey"
 	"github.com/LaokeQwQ/CheeseWAF/internal/perf/gctune"
+	"github.com/LaokeQwQ/CheeseWAF/internal/protection/attackguard"
 	webshellprotect "github.com/LaokeQwQ/CheeseWAF/internal/protection/webshell"
 	"github.com/LaokeQwQ/CheeseWAF/internal/proxy"
 	"github.com/LaokeQwQ/CheeseWAF/internal/realtime"
@@ -1640,6 +1641,16 @@ func buildPipeline(cfg *config.Config) (*engine.Pipeline, error) {
 		if !site.Enabled || !site.WAF.Enabled || site.WAF.Mode == "off" {
 			continue
 		}
+		switches := site.WAF.SemanticEngines
+		// The guard checks specific endpoints and request shapes, not whole
+		// semantic categories. It can only inherit or soften the site's mode.
+		if site.WAF.AttackGuard != "off" {
+			mode := site.WAF.Mode
+			if site.WAF.AttackGuard == "monitor" || config.EffectiveParanoiaLevel(site.WAF.ParanoiaLevel) == 0 {
+				mode = "monitor"
+			}
+			detectors = append(detectors, siteScopedDetector{siteID: site.ID, detector: attackguard.New(mode)})
+		}
 		if compiled, err := enginerules.FromConfig(site.WAF.CustomRules); err != nil {
 			return nil, err
 		} else if len(compiled) > 0 {
@@ -1659,7 +1670,6 @@ func buildPipeline(cfg *config.Config) (*engine.Pipeline, error) {
 				}),
 			})
 		}
-		switches := site.WAF.SemanticEngines
 		// Single decision path: staged Analyzer covers all enabled categories.
 		// Standalone SQL/XSS/RCE/LFI/XXE/SSRF detectors are intentionally not
 		// mounted here to avoid double-scan cost and divergent FP behavior.
@@ -2088,31 +2098,17 @@ func ensureAuthSecret(baseDir string) (string, error) {
 	return secret, nil
 }
 
+var errAuthSecretPending = errors.New("auth secret has invalid size 0")
+
 func readAuthSecretEventually(path string) (string, error) {
-	var lastErr error
 	for attempt := 0; attempt < 1000; attempt++ {
 		secret, err := readAuthSecret(path)
-		if err == nil {
-			return secret, nil
-		}
-		lastErr = err
-		if !authSecretMayStillBeWritten(path, err) {
-			return "", err
+		if !errors.Is(err, errAuthSecretPending) {
+			return secret, err
 		}
 		time.Sleep(2 * time.Millisecond)
 	}
-	return "", lastErr
-}
-
-func authSecretMayStillBeWritten(path string, readErr error) bool {
-	if errors.Is(readErr, os.ErrNotExist) {
-		return false
-	}
-	if strings.Contains(readErr.Error(), "invalid size 0") {
-		return true
-	}
-	info, err := os.Lstat(path)
-	return err == nil && info.Mode().IsRegular() && info.Size() == 0
+	return "", errAuthSecretPending
 }
 
 func readAuthSecret(path string) (string, error) {
@@ -2122,6 +2118,12 @@ func readAuthSecret(path string) (string, error) {
 	}
 	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
 		return "", fmt.Errorf("auth secret is not a regular file")
+	}
+	// Creation reserves the name before applying the ACL and writing bytes.
+	// Decide whether to retry from this same snapshot: a second stat could
+	// already see the completed file after observing a provisional Windows ACL.
+	if info.Size() == 0 {
+		return "", errAuthSecretPending
 	}
 	if err := validateAuthSecretFilePermissions(path, info); err != nil {
 		return "", err

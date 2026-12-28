@@ -29,7 +29,6 @@ reviews:
     - "scripts/ci/**"
     - "deploy/docker/**"
     - ".github/workflows/**"
-    - ".forgejo/workflows/**"
     - "configs/**"
     - "web/scripts/**"
     - "web/vite.config.ts"

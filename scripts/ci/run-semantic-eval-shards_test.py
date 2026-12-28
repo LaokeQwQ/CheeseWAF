@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -59,34 +60,26 @@ printf '{"timestamp":"%s","sources":{"fixture":{"benign_total":1}}}' "$FIXTURE_M
         shim = ci / "python3"
         shim.write_text('#!/usr/bin/env bash\nexec "$FIXTURE_PYTHON" "$@"\n', encoding="utf-8", newline="\n")
         shim.chmod(0o755)
-        # Gate the stale-lock rename in the concurrency regression below. The
-        # second mover waits until a new owner appears, recreating the old
-        # TOCTOU window in which it could move that live lock.
+        # Only the first publisher gets the barrier. Hold it first while
+        # reclaiming, then while publishing with a live lock. Each contender
+        # must finish before we release the corresponding stage.
         mover = ci / "mv"
         mover.write_text(
             """#!/usr/bin/env bash
 set -eu
-if [[ -n "${FIXTURE_RECLAIM_BARRIER:-}" && "${2:-}" == */.eval-publish && "${3:-}" == *.stale.* ]]; then
-  barrier="$FIXTURE_RECLAIM_BARRIER"
-  old_owner=""
-  if [[ -r "$2/owner" ]]; then IFS= read -r old_owner < "$2/owner" || true; fi
-  printf '%s\\n' "$$" >> "$barrier/arrivals"
-  if mkdir "$barrier/first" 2>/dev/null; then
-    for _ in {1..100}; do
-      count=0
-      [[ ! -f "$barrier/arrivals" ]] || count=$(wc -l < "$barrier/arrivals")
-      [[ "$count" -ge 2 ]] && break
-      sleep 0.01
-    done
-  else
-    for _ in {1..200}; do
-      owner=""
-      if [[ -r "$2/owner" ]]; then IFS= read -r owner < "$2/owner" || true; fi
-      if [[ "$owner" =~ ^[1-9][0-9]*$ && "$owner" != "$old_owner" ]]; then
-        : > "$barrier/stole-live-lock"
-        break
-      fi
-      sleep 0.01
+barrier="${FIXTURE_RECLAIM_BARRIER:-}"
+if [[ -n "$barrier" ]]; then
+  phase=""
+  if [[ "${2:-}" == */.eval-publish && "${3:-}" == *.stale.* ]]; then
+    phase=reclaim
+  elif [[ "${1:-}" == -f && "${3:-}" == */report-shard-0.json ]]; then
+    phase=publish
+  fi
+  if [[ -n "$phase" ]]; then
+    : > "$barrier/$phase.ready"
+    until [[ -e "$barrier/$phase.release" ]]; do
+      if (( SECONDS > 45 )); then echo "barrier timeout: $phase" >&2; exit 1; fi
+      sleep 0.02
     done
   fi
 fi
@@ -182,16 +175,45 @@ exec /usr/bin/mv "$@"
             PATH=str(self.root / "scripts" / "ci") + os.pathsep + os.environ["PATH"],
             GIT_DIR=str(self.root / "no-git"),
         )
-        command = [bash_executable(), "scripts/ci/" + RUNNER]
-        runners = [
-            subprocess.Popen(command, cwd=self.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            for _ in range(2)
+        # Git Bash prepends /usr/bin to an inherited PATH. Put the fixture
+        # first inside bash so mv cannot silently bypass the barriers.
+        command = [
+            bash_executable(), "-c", 'export PATH="$PWD/scripts/ci:$PATH"; exec "$BASH" "$1"',
+            "fixture", "scripts/ci/" + RUNNER,
         ]
-        results = [runner.communicate(timeout=30) for runner in runners]
-        codes = [runner.returncode for runner in runners]
-        if sum(code == 0 for code in codes) != 1:
-            self.fail(f"expected exactly one publisher, exit codes={codes}, stderr={[result[1] for result in results]}")
-        self.assertFalse((barrier / "stole-live-lock").exists(), "a contender tried to move a new live publication lock")
+        publisher = subprocess.Popen(
+            command, cwd=self.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        try:
+            for phase, message in (
+                ("reclaim", "publication lock recovery is already in progress"),
+                ("publish", "owned by live process"),
+            ):
+                deadline = time.monotonic() + 30
+                while not (barrier / f"{phase}.ready").exists():
+                    if publisher.poll() is not None or time.monotonic() >= deadline:
+                        self.fail(f"publisher did not reach the {phase} barrier (exit={publisher.poll()})")
+                    time.sleep(0.02)
+                owner = (lock / "owner").read_bytes()
+                contender = self.evaluate(1, mode="contender")
+                self.assertNotEqual(contender.returncode, 0, f"concurrent publication during {phase}")
+                self.assertIn(message, contender.stderr)
+                self.assertEqual((lock / "owner").read_bytes(), owner)
+                self.assertFalse((self.output / "merged-report.json").exists())
+                (barrier / f"{phase}.release").touch()
+        finally:
+            for phase in ("reclaim", "publish"):
+                (barrier / f"{phase}.release").touch()
+            try:
+                _, stderr = publisher.communicate(timeout=30)
+            except subprocess.TimeoutExpired:
+                publisher.kill()
+                publisher.communicate()
+                raise
+        self.assertEqual(publisher.returncode, 0, stderr)
+        merged = json.loads((self.output / "merged-report.json").read_text(encoding="utf-8"))
+        self.assertEqual(merged["shards"], 1)
+        self.assertFalse((self.output / ".eval-publish.reclaim").exists())
         self.assertTrue((self.output / "merged-report.json").is_file())
         self.assertFalse(lock.exists())
 

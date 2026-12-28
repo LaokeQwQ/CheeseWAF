@@ -190,6 +190,7 @@ sites:
         enabled: true
         mode: block
         paranoia_level: 3
+        # attack_guard: inherit  # inherit, monitor, off
         semantic_engines:
             sql: true
             xss: true
@@ -257,6 +258,7 @@ sites:
         performance:
             max_body_bytes: 8388608
             max_header_bytes: 1048576
+            # max_origin_inflight: 0  # 0: unlimited; 1..65536: concurrent requests to origin per site
             proxy_timeout: 30s
         response:
             enabled: true

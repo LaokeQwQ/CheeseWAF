@@ -115,6 +115,65 @@ func TestPipelineAppliesFailModeToTypedInputIncomplete(t *testing.T) {
 	}
 }
 
+func TestIncompletePolicyWithProvisionalBlock(t *testing.T) {
+	advisory := DetectionResult{
+		Detected: true, DetectorID: "pre", Category: "exposure", ContinueInspection: true,
+		Action: ActionBlock, Severity: SeverityHigh, Confidence: 0.99,
+	}
+	for _, tc := range []struct {
+		policy string
+		want   Action
+		wantID string
+	}{
+		{"closed", ActionChallenge, "pipeline.incomplete"},
+		{"unknown", ActionChallenge, "pipeline.incomplete"},
+		{"observe", ActionBlock, "pre"},
+		{"open", ActionBlock, "pre"},
+	} {
+		t.Run(tc.policy, func(t *testing.T) {
+			rc := &RequestContext{
+				Request:  httptest.NewRequest(http.MethodPost, "/upload", nil),
+				Metadata: map[string]any{"budget_exhausted_policy": tc.policy},
+			}
+			p := NewPipeline(
+				pipelineIncompleteDetector{id: "pre", priority: 288, result: &advisory},
+				pipelineIncompleteDetector{id: "coverage", priority: 290, err: &pipelineInputIncompleteError{reason: "coverage"}},
+			)
+			got, err := p.Detect(t.Context(), rc)
+			if err != nil || got == nil || !got.Detected || got.Action != tc.want || got.DetectorID != tc.wantID {
+				t.Fatalf("decision = %+v, err=%v", got, err)
+			}
+			if rc.Metadata["detection_input_incomplete"] != true || len(rc.Results) == 0 || rc.Results[0] != advisory {
+				t.Fatalf("missing original evidence or audit: %+v", rc.Results)
+			}
+		})
+	}
+	t.Run("provisional result with incomplete input", func(t *testing.T) {
+		rc := &RequestContext{Metadata: map[string]any{"budget_exhausted_policy": "closed"}}
+		got, err := NewPipeline(pipelineIncompleteDetector{
+			id: "pre", priority: 288, result: &advisory, err: &pipelineInputIncompleteError{reason: "coverage"},
+		}).Detect(t.Context(), rc)
+		if err != nil || got == nil || got.Action != ActionChallenge || got.DetectorID != "pipeline.incomplete" || len(rc.Results) != 2 {
+			t.Fatalf("decision = %+v, evidence = %+v, err=%v", got, rc.Results, err)
+		}
+	})
+	for _, tc := range []struct {
+		name   string
+		finish func(*RequestContext, *DetectionResult) *DetectionResult
+	}{
+		{"deadline", finalizeBudgetExhausted},
+		{"overload", finalizeGuardOverload},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc := &RequestContext{Metadata: map[string]any{"budget_exhausted_policy": "closed"}}
+			got := tc.finish(rc, &advisory)
+			if got == nil || got.Action != ActionChallenge || got.DetectorID != "pipeline.budget" || rc.Metadata["detection_budget_exhausted"] != true {
+				t.Fatalf("budget decision = %+v, metadata = %v", got, rc.Metadata)
+			}
+		})
+	}
+}
+
 func TestPipelineRealBlockWinsOverParallelInputIncomplete(t *testing.T) {
 	block := &DetectionResult{
 		Detected: true, DetectorID: "confirmed", Category: "rce",

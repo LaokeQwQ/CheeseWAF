@@ -3,7 +3,7 @@ package version
 import "runtime"
 
 var (
-	Version   = "0.4.5-beta"
+	Version   = "0.4.7"
 	Commit    = "unknown"
 	BuildTime = "unknown"
 	Channel   = "dev-local"
