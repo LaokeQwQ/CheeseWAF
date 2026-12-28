@@ -599,6 +599,23 @@ grep -Fq 'CHEESEWAF_VERSION_PREFIX' scripts/ci/package-release.sh ||
 grep -Fq 'CHEESEWAF_VERSION_PREFIX' .goreleaser.yaml ||
   fail "GoReleaser must use the CHEESEWAF_VERSION_PREFIX env override"
 
+# Keep source, container and private dashboard builds on the same default
+# as the channel artifacts. Explicit release ldflags still take precedence.
+[[ "$(awk '$1 == "Version" && $2 == "=" { gsub(/"/, "", $3); print $3; exit }' internal/version/version.go)" == "$product_version" ]] ||
+  fail "internal/version default must match product-version"
+grep -Fqx "ARG VERSION=$product_version" deploy/docker/Dockerfile ||
+  fail "container default must match product-version"
+python3 - "$product_version" <<'PY'
+import json
+import sys
+from pathlib import Path
+
+package = json.loads(Path("web/package.json").read_text(encoding="utf-8"))
+lock = json.loads(Path("web/package-lock.json").read_text(encoding="utf-8"))
+if not all(item["version"] == sys.argv[1] for item in (package, lock, lock["packages"][""])):
+    raise SystemExit("dashboard package and lock versions must match product-version")
+PY
+
 # Local build naming/ldflags must match the release naming contract and inject
 # the same version/commit/build-time/channel metadata as package-release.sh.
 grep -Fq 'cheesewaf-${goarch}-${goos}-${FILENAME_VERSION}' scripts/build-all.sh ||
