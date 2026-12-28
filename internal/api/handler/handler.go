@@ -1036,14 +1036,15 @@ func (h *Handler) VerifyLoginCAPTCHA(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := h.nowUTC()
-	if !tracker.storeReceiptForSubject(owner, peer, options.Subject, receipt, expires, now) {
+	finish, ok := tracker.stageReceiptForSubject(owner, peer, options.Subject, receipt, expires, now)
+	if !ok {
 		writeLoginCAPTCHARetry(w, http.StatusServiceUnavailable, time.Second)
 		return
 	}
 	data := map[string]any{"valid": true, "receipt": receipt, "expires_in_ms": max(1, expires.Sub(now).Milliseconds())}
-	if err := writeDataResult(w, data); err != nil {
-		tracker.consumeReceiptForClient(owner, peer, receipt, h.nowUTC())
-	}
+	delivered := false
+	defer func() { finish(delivered, h.nowUTC()) }()
+	delivered = writeDataResult(w, data) == nil
 }
 
 var loginDummyHash = func() []byte {

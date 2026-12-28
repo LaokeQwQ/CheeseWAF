@@ -86,6 +86,7 @@ type loginCAPTCHAProofState struct {
 }
 
 type loginCAPTCHAReceiptState struct {
+	Pending bool
 	Subject string
 	Owner   string
 	Peer    string
@@ -656,19 +657,29 @@ func (s *loginCAPTCHAState) storeReceiptForClient(owner, peer, receipt string, e
 }
 
 func (s *loginCAPTCHAState) storeReceiptForSubject(owner, peer, subject, receipt string, expires, now time.Time) bool {
+	finish, ok := s.stageReceiptForSubject(owner, peer, subject, receipt, expires, now)
+	if ok {
+		finish(true, now)
+	}
+	return ok
+}
+
+// Reserve one bounded slot while the HTTP response is written, without
+// holding the tracker lock. Pending receipts cannot be used or rotated.
+func (s *loginCAPTCHAState) stageReceiptForSubject(owner, peer, subject, receipt string, expires, now time.Time) (finish func(delivered bool, at time.Time), ok bool) {
 	owner = strings.TrimSpace(owner)
 	peer = strings.TrimSpace(peer)
 	if s == nil || owner == "" || peer == "" || receipt == "" || !expires.After(now) {
-		return false
+		return nil, false
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.maybePruneLocked(now)
 	if s.cooldowns[owner].until.After(now) {
-		return false
+		return nil, false
 	}
 	ownerCount, peerCount := 0, 0
-	oldest, replace := "", ""
+	oldest := ""
 	for key, entry := range s.receipts {
 		if !entry.Expires.After(now) {
 			delete(s.receipts, key)
@@ -677,31 +688,51 @@ func (s *loginCAPTCHAState) storeReceiptForSubject(owner, peer, subject, receipt
 		if entry.Peer == peer {
 			peerCount++
 		}
-		if entry.Owner == owner {
-			ownerCount++
-			if subject != "" && entry.Subject == subject {
-				replace = key
-			}
-			if oldest == "" || entry.Created.Before(s.receipts[oldest].Created) {
-				oldest = key
-			}
+		if entry.Owner != owner {
+			continue
+		}
+		ownerCount++
+		if !entry.Pending && entry.Subject == subject && entry.Peer == peer &&
+			(oldest == "" || entry.Created.Before(s.receipts[oldest].Created)) {
+			oldest = key
 		}
 	}
-	// Replace a prior receipt only after capacity checks have succeeded.
-	if replace == "" && ownerCount >= loginCAPTCHAReceiptPerClient {
-		replace = oldest
+	key := loginCAPTCHAFingerprint(receipt)
+	if _, exists := s.receipts[key]; exists {
+		return nil, false
 	}
-	if replace != "" && s.receipts[replace].Peer == peer {
-		peerCount--
+
+	// Tabs may verify the same account independently. Only rotate a
+	// delivered receipt at the owner limit, and only within its scope.
+	var previous loginCAPTCHAReceiptState
+	if ownerCount >= loginCAPTCHAReceiptPerClient {
+		if oldest == "" {
+			return nil, false
+		}
+		previous = s.receipts[oldest]
+		delete(s.receipts, oldest)
+	} else if peerCount >= loginCAPTCHAReceiptPerPeer || len(s.receipts) >= loginCAPTCHAReceiptCapacity {
+		return nil, false
 	}
-	if peerCount >= loginCAPTCHAReceiptPerPeer || (replace == "" && len(s.receipts) >= loginCAPTCHAReceiptCapacity) {
-		return false
-	}
-	if replace != "" {
-		delete(s.receipts, replace)
-	}
-	s.receipts[loginCAPTCHAFingerprint(receipt)] = loginCAPTCHAReceiptState{Owner: owner, Peer: peer, Subject: subject, Created: now, Expires: expires}
-	return true
+	staged := loginCAPTCHAReceiptState{Pending: true, Owner: owner, Peer: peer, Subject: subject, Created: now, Expires: expires}
+	s.receipts[key] = staged
+	return func(delivered bool, at time.Time) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.receipts[key] != staged {
+			return
+		}
+		if delivered && expires.After(at) {
+			ready := staged
+			ready.Pending = false
+			s.receipts[key] = ready
+			return
+		}
+		delete(s.receipts, key)
+		if previous.Expires.After(at) {
+			s.receipts[oldest] = previous
+		}
+	}, true
 }
 
 func (s *loginCAPTCHAState) consumeReceiptForClient(owner, peer, receipt string, now time.Time) bool {
@@ -719,7 +750,7 @@ func (s *loginCAPTCHAState) consumeReceiptForClient(owner, peer, receipt string,
 		delete(s.receipts, key)
 		return false
 	}
-	if state.Owner != owner || state.Peer != peer || s.cooldowns[owner].until.After(now) {
+	if state.Pending || state.Owner != owner || state.Peer != peer || s.cooldowns[owner].until.After(now) {
 		return false
 	}
 	delete(s.receipts, key)

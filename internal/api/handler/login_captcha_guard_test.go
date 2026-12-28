@@ -295,7 +295,116 @@ func TestLoginCAPTCHAContextAndReceiptOwnership(t *testing.T) {
 		t.Fatal("accepted over capacity")
 	}
 	consume := func(id string) bool { return s.consumeReceiptForClient("one", "proxy", id, now) }
-	if consume("first") || !consume("latest") || consume("latest") || !consume("other") {
-		t.Fatal("receipt replacement affected another subject or lost old receipt on failed delivery")
+	for _, id := range []string{"first", "latest", "other"} {
+		if !consume(id) || consume(id) {
+			t.Fatalf("receipt %q was lost or could be reused", id)
+		}
 	}
+}
+
+func TestLoginCAPTCHAReceiptRotationIsScopedAndBounded(t *testing.T) {
+	now := time.Unix(1800000000, 0)
+	expires := now.Add(time.Minute)
+	s := newLoginCAPTCHAState()
+	for i := range loginCAPTCHAReceiptPerClient {
+		subject := "a"
+		if i == 0 {
+			subject = "b"
+		}
+		if !s.storeReceiptForSubject("one", "proxy", subject, strconv.Itoa(i), expires, now.Add(time.Duration(i)*time.Second)) {
+			t.Fatalf("slot %d rejected", i)
+		}
+	}
+	at := now.Add(10 * time.Second)
+	if s.storeReceiptForSubject("one", "proxy", "c", "new-subject", expires, at) || s.storeReceiptForSubject("one", "other", "a", "new-peer", expires, at) {
+		t.Fatal("rotation crossed subject or peer scope")
+	}
+	finish, ok := s.stageReceiptForSubject("one", "proxy", "a", "replacement", expires, at)
+	use := func(id string) bool { return s.consumeReceiptForClient("one", "proxy", id, at) }
+	if !ok || len(s.receipts) != loginCAPTCHAReceiptPerClient || use("replacement") {
+		t.Fatal("staged receipt outside quota or usable before delivery")
+	}
+	finish(true, at)
+	finish(false, at) // A late cleanup must not undo the commit or revive the old receipt.
+	if use("1") || !use("0") || !use("replacement") || use("replacement") {
+		t.Fatal("only the oldest receipt of the same account should rotate")
+	}
+}
+
+func TestVerifyLoginCAPTCHAReceiptDeliveryAcrossTabs(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"success":true}`))
+	}))
+	defer server.Close()
+	h := newCapLoginHandler(t, server.URL)
+	var cookie *http.Cookie
+	request := func(path, body string) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		if cookie != nil {
+			req.AddCookie(cookie)
+		}
+		return req
+	}
+	// Use the same browser and account for all tabs. Fail delivery once
+	// below the quota and once when replacing the oldest receipt.
+	var saved []string
+	for i := 0; i < loginCAPTCHAReceiptPerClient+2; i++ {
+		issue := httptest.NewRecorder()
+		h.LoginCAPTCHA(issue, request("/api/auth/captcha", `{"mode":"cap"}`))
+		var challenge struct {
+			Data struct {
+				Cap struct {
+					ID string `json:"challenge_id"`
+				}
+			}
+		}
+		if err := json.Unmarshal(issue.Body.Bytes(), &challenge); err != nil || challenge.Data.Cap.ID == "" {
+			t.Fatalf("issue %d: status=%d err=%v", i, issue.Code, err)
+		}
+		if cookie == nil {
+			cookies := issue.Result().Cookies()
+			if len(cookies) != 1 {
+				t.Fatalf("got %d client cookies, want 1", len(cookies))
+			}
+			cookie = cookies[0]
+		}
+		body := fmt.Sprintf(`{"mode":"cap","provider":"cap","username":"reader","challenge_id":%q,"token":%q}`, challenge.Data.Cap.ID, capLoginTestToken)
+		req := request("/api/auth/captcha/verify", body)
+		rec := httptest.NewRecorder()
+		var writer http.ResponseWriter = rec
+		fail := i == 1 || i == loginCAPTCHAReceiptPerClient+1
+		if fail {
+			writer = failedReceiptWriter{rec}
+		}
+		h.VerifyLoginCAPTCHA(writer, req)
+		var result struct{ Data struct{ Receipt string } }
+		if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil || result.Data.Receipt == "" {
+			t.Fatalf("verify %d: status=%d err=%v", i, rec.Code, err)
+		}
+		if fail {
+			if h.consumeLoginCAPTCHAReceipt(req, h.loginConfig(), "cap", result.Data.Receipt, "reader") {
+				t.Fatalf("undelivered receipt %d was accepted", i)
+			}
+		} else {
+			saved = append(saved, result.Data.Receipt)
+		}
+		if n := len(h.loginCAPTCHATracker().receipts); n != len(saved) {
+			t.Fatalf("after delivery %d: retained %d receipts, want %d", i, n, len(saved))
+		}
+	}
+	login := request("/api/auth/login", "")
+	for i, id := range saved {
+		use := func() bool { return h.consumeLoginCAPTCHAReceipt(login, h.loginConfig(), "cap", id, "reader") }
+		if !use() || use() {
+			t.Fatalf("delivered receipt %d was lost or reusable", i)
+		}
+	}
+}
+
+// Capture the intended payload for assertions while reporting a failed write.
+type failedReceiptWriter struct{ *httptest.ResponseRecorder }
+
+func (w failedReceiptWriter) Write(p []byte) (int, error) {
+	_, _ = w.ResponseRecorder.Write(p)
+	return 0, errors.New("receipt delivery failed")
 }
