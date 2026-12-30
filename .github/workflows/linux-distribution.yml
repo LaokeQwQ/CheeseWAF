@@ -1,0 +1,152 @@
+name: Linux distribution
+
+on:
+  pull_request:
+    branches: [dev, canary, master]
+    paths:
+      - .github/workflows/linux-distribution.yml
+      - .dockerignore
+      - deploy/docker/**
+      - deploy/linux/**
+      - scripts/ci/distribution/**
+      - scripts/ci/docker-build.sh
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing GitHub Latest tag (vX.Y.Z)
+        required: true
+        type: string
+      publish_ghcr:
+        description: Publish the verified two-platform image from master
+        required: true
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+concurrency:
+  group: linux-distribution-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.latest.outputs.tag }}
+      commit: ${{ steps.latest.outputs.commit }}
+    steps:
+      - name: Bind the build to one existing stable release
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          repo=LaokeQwQ/CheeseWAF
+          tag="$(gh api "repos/$repo/releases/latest" --jq .tag_name)"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$GITHUB_EVENT_NAME" == pull_request || "$tag" == "$REQUESTED_TAG" ]]
+          commit="$(gh api "repos/$repo/commits/$tag" --jq .sha)"
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: select
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    env:
+      TAG: ${{ needs.select.outputs.tag }}
+      COMMIT: ${{ needs.select.outputs.commit }}
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
+      - name: Check release input handling
+        run: python3 -B -m unittest discover -s scripts/ci/distribution
+      - name: Check signature, archive and commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 -B scripts/ci/distribution/release.py "$TAG" "$COMMIT" "$ARCH" "$RUNNER_TEMP/server"
+      - name: Build and check native packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends rpm cpio
+          export SOURCE_DATE_EPOCH
+          SOURCE_DATE_EPOCH="$(date -ud "$(jq -er .build_time "$RUNNER_TEMP/server/release.json")" +%s)"
+          bash deploy/linux/build-packages.sh "$RUNNER_TEMP/server" "$RUNNER_TEMP/packages"
+          (cd "$RUNNER_TEMP/packages"; sha256sum -- *.deb *.rpm > SHA256SUMS)
+      - name: Exercise package installation and service restart on the disposable VM
+        run: bash scripts/ci/distribution/packages-test.sh
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Compare gateway and UI bytes, then run the container smoke test
+        run: bash scripts/ci/distribution/image.sh "$RUNNER_TEMP/server" "$ARCH"
+      - name: Save preview packages separately from the stable release
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: packages-${{ env.TAG }}-${{ env.ARCH }}
+          path: ${{ runner.temp }}/packages
+          if-no-files-found: error
+          retention-days: 14
+      - name: Save only the tested image
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_ghcr && github.ref == 'refs/heads/master'
+        run: |
+          cd "$RUNNER_TEMP"
+          docker save --output image.tar "cheesewaf-release:$ARCH"
+          sha256sum image.tar > image.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_ghcr && github.ref == 'refs/heads/master'
+        with:
+          name: image-${{ env.ARCH }}
+          path: |
+            ${{ runner.temp }}/image.tar
+            ${{ runner.temp }}/image.sha256
+          if-no-files-found: error
+          retention-days: 5
+
+  publish:
+    needs: [select, build]
+    if: >-
+      github.repository == 'LaokeQwQ/CheeseWAF' &&
+      github.event_name == 'workflow_dispatch' && inputs.publish_ghcr &&
+      github.ref == 'refs/heads/master' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          path: ${{ runner.temp }}/tested
+          digest-mismatch: error
+      - uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+        with:
+          cosign-release: v3.1.7
+      - name: Publish the signed index and verify both tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.select.outputs.tag }}
+          COMMIT: ${{ needs.select.outputs.commit }}
+        run: bash scripts/ci/distribution/publish.sh "$TAG" "$COMMIT" "$RUNNER_TEMP/tested"
