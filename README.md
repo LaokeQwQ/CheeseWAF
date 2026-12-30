@@ -241,6 +241,8 @@ CheeseWAF provides flexible deployment models across major operating systems.
 
 ### 1. Linux Deployment (Systemd Production)
 
+For project-built DEB and RPM preview packages, see [Linux packages and images](docs/release.md#linux-软件包与容器镜像). The packages use a separate service and state directory; they do not migrate an installer-managed instance.
+
 Recommended for Linux physical servers and virtual machines requiring minimal resource overhead.
 
 #### Recommended: One-command installation
@@ -370,6 +372,8 @@ sudo -u cheesewaf cheesewaf setup token reset
 ---
 
 ### 2. Docker Deployment (Docker Compose)
+
+For the prebuilt [GHCR image and standalone Compose file](docs/release.md#ghcr), no local build is needed. The following steps build from source.
 
 Use Docker Compose to deploy quickly in containerized environments. Containers run as a non-privileged non-root user (UID `10001`) with a read-only root filesystem.
 

@@ -88,3 +88,81 @@ sudo systemctl start cheesewaf
 ```
 
 恢复后再次检查 `/health/ready` 接口和日志。保留失败版本的日志，便于定位迁移或配置兼容问题。
+
+## Linux 软件包与容器镜像
+
+`Linux distribution` 只读取 GitHub 上已经发布的稳定版，不重新编译网关，不替换 Release 附件。构建前校验 `SHA256SUMS` 的签名、归档摘要、版本和提交；构建后对照网关、控制台和许可证。实验性 EDR 仍在原版 Linux 归档的 `experimental/` 中，不随软件包或镜像启动。
+
+| 用途 | 架构 | 安装方式 |
+| --- | --- | --- |
+| 已通过安装脚本管理的主机 | amd64、arm64、loong64 | 继续使用[原安装方式](../README_CN.md#1-linux-部署systemd-生产运行)，不要直接覆盖 |
+| 新主机上的本地预览包 | amd64、arm64 | 通过 APT 或 DNF 安装已下载的文件；未接入发行版默认源 |
+| 容器 | linux/amd64、linux/arm64 | 按版本或摘要拉取 GHCR 镜像 |
+
+### GHCR
+
+从[容器包页面](https://github.com/LaokeQwQ/CheeseWAF/pkgs/container/cheesewaf)核对可用标签。以下命令在仓库根目录运行；也可以只下载 [compose.ghcr.yml](../deploy/docker/compose.ghcr.yml) 并修改 `-f` 后的路径。
+
+```bash
+export CHEESEWAF_IMAGE=ghcr.io/laokeqwq/cheesewaf:v0.4.8
+docker buildx imagetools inspect "$CHEESEWAF_IMAGE"
+docker compose -p cheesewaf-ghcr -f deploy/docker/compose.ghcr.yml pull
+docker compose -p cheesewaf-ghcr -f deploy/docker/compose.ghcr.yml up -d --wait
+docker compose -p cheesewaf-ghcr -f deploy/docker/compose.ghcr.yml exec cheesewaf cat /var/lib/cheesewaf/setup.url
+```
+
+仅在可信终端查看一次性初始化链接，不要粘贴到日志或工单。网关和管理端口分别映射到宿主机的 `127.0.0.1:8080` 和 `127.0.0.1:9443`。如需对外提供业务服务，按部署方案调整 8080 的绑定；管理端口保留本机访问。容器使用 UID/GID 10001、只读根文件系统和两个持久卷，重建容器不要删除卷。
+
+生产部署建议把 `CHEESEWAF_IMAGE` 设为 `ghcr.io/laokeqwq/cheesewaf@sha256:…`，使用整个双架构索引的摘要。用 Cosign 核对该索引的发布身份：
+
+```bash
+cosign verify \
+  --certificate-identity https://github.com/LaokeQwQ/CheeseWAF/.github/workflows/linux-distribution.yml@refs/heads/master \
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+  "$CHEESEWAF_IMAGE"
+```
+
+升级前停服务并备份两个卷，记录旧镜像摘要。回滚时恢复同一次备份的数据和旧镜像，不要让旧版直接打开新版数据库。`latest` 是可变标签，不是回滚依据。
+
+### DEB 和 RPM 预览包
+
+从 [Linux distribution](https://github.com/LaokeQwQ/CheeseWAF/actions/workflows/linux-distribution.yml) 选取在 `master` 上成功完成的手动运行，下载对应架构的 `packages-vX.Y.Z-amd64` 或 `packages-vX.Y.Z-arm64`。构建产物保留 14 天。解压后在该目录执行：
+
+```bash
+sha256sum -c SHA256SUMS
+# Debian / Ubuntu，二选一，不要同时安装两个架构
+sudo apt install ./cheesewaf_0.4.8-1_amd64.deb
+# sudo apt install ./cheesewaf_0.4.8-1_arm64.deb
+
+# Fedora / 兼容的 RPM 系统，按本机架构选择
+# sudo dnf install ./cheesewaf-0.4.8-1.x86_64.rpm
+# sudo dnf install ./cheesewaf-0.4.8-1.aarch64.rpm
+```
+
+这不是带自动更新的软件源。校验和用于检查文件传输是否完整，不替代发行版的包签名。预览包没有 APT 仓库或 RPM 包签名；要求校验包签名的主机请使用现有受信任的发布渠道，不要关闭校验。
+
+软件包只写入 `/usr`，不会自动启用服务、导入数据或创建默认管理员。若主机已有 `/usr/local/bin/cheesewaf` 或 `cheesewaf.service`，先确认旧实例、端口和数据位置。不要在同一组监听端口上直接启动两个实例。
+
+```bash
+/usr/bin/cheesewaf version
+sudo systemctl daemon-reload
+sudo systemctl enable --now cheesewaf-pkg.service
+sudo systemctl is-active cheesewaf-pkg.service
+sudo cat /var/lib/cheesewaf-pkg/data/setup.url
+```
+
+服务使用 systemd 动态用户，建议 systemd 247 及以上版本。首次启动自动创建独立配置 `/var/lib/cheesewaf-pkg/data/config/cheesewaf.yaml`。默认管理端口为本机 HTTPS 9443，启动前检查业务端口 80、443。升级前停服，在受保护的备份目录保留旧包和完整状态：
+
+```bash
+sudo systemctl stop cheesewaf-pkg.service
+sudo sh -c 'umask 077; tar -C /var/lib/cheesewaf-pkg -cpf "/root/cheesewaf-$(date -u +%Y%m%dT%H%M%SZ).tar" data'
+```
+
+安装新包后执行 `sudo systemctl daemon-reload`，再启动服务并检查管理页面。回退时，停服、保留异常现场，恢复旧包和与其匹配的状态目录。卸载前先 `systemctl disable --now cheesewaf-pkg.service`，再使用包管理器删除 `cheesewaf`；备份和状态目录需单独管理。
+
+### 维护者操作
+
+1. 确认发布页最新的非预发布版本和提交。拉取请求只在两种架构上试构建和测试，不推镜像。手动运行时 `tag` 必须与 GitHub Latest 一致；默认只生成预览包。
+2. 从受保护的 `master` 手动选择 `publish_ghcr`，两台原生 Linux 运行器都通过后才上传镜像。发布任务核对配置摘要、平台和索引签名，最后更新 `latest`。没有写 Release 的权限。
+3. 如果上传中断，在镜像工件保留期（5 天）内重跑失败的发布任务。不要用不同内容覆盖同一版本。基础系统包随时间更新，重新构建不保证得到相同的容器摘要。
+4. 首次公开需要包所有者在 [GitHub 包设置](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility) 中单独修改可见性。公开后用未登录的客户端核对版本标签与 `latest` 的摘要、两个平台和索引签名。
