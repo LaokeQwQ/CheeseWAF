@@ -157,7 +157,7 @@ func TestProviderMetadataRetryAfterBoundsAndCancellation(t *testing.T) {
 
 func TestAnthropicDiscoveryIsExplicitlyUnsupportedWithoutCatalog(t *testing.T) {
 	client := NewClient(config.AIConfig{
-		Enabled: true, Provider: "anthropic", APIBase: "https://example.invalid/v1", APIKey: "secret", Model: "claude-test",
+		Enabled: true, Provider: "anthropic", APIBase: "https://example.invalid/v1", APIKey: "secret", Model: "test-model",
 	}, nil)
 	discovery, err := client.DiscoverModels(context.Background())
 	if err != nil {
@@ -170,44 +170,44 @@ func TestAnthropicDiscoveryIsExplicitlyUnsupportedWithoutCatalog(t *testing.T) {
 
 func TestAnthropicDiscoveryUsesOnlyConfiguredCatalog(t *testing.T) {
 	client := NewClient(config.AIConfig{
-		Enabled: true, Provider: "anthropic", APIBase: "https://example.invalid/v1", APIKey: "secret", Model: "claude-invoke",
-		ConfiguredCatalog: []config.AIModelCatalogEntry{{ID: "claude-invoke", DisplayName: "Claude Visible", ContextWindow: 200000}},
+		Enabled: true, Provider: "anthropic", APIBase: "https://example.invalid/v1", APIKey: "secret", Model: "invoke-model",
+		ConfiguredCatalog: []config.AIModelCatalogEntry{{ID: "invoke-model", DisplayName: "Configured Model", ContextWindow: 200000}},
 	}, nil)
 	discovery, err := client.DiscoverModels(context.Background())
 	if err != nil {
 		t.Fatalf("configured catalog: %v", err)
 	}
-	if discovery.Status != ModelDiscoveryConfigured || len(discovery.Models) != 1 || discovery.Models[0].DisplayName != "Claude Visible" {
+	if discovery.Status != ModelDiscoveryConfigured || len(discovery.Models) != 1 || discovery.Models[0].DisplayName != "Configured Model" {
 		t.Fatalf("unexpected configured result: %+v", discovery)
 	}
 }
 
 func TestAnthropicDiscoveryUsesExplicitEndpointWithAnthropicHeaders(t *testing.T) {
 	client := NewClient(config.AIConfig{
-		Enabled: true, Provider: "anthropic", APIBase: "https://anthropic.example/v1", APIKey: "secret", Model: "claude-invoke", ModelListPath: "models",
+		Enabled: true, Provider: "anthropic", APIBase: "https://provider.example/v1", APIKey: "secret", Model: "invoke-model", ModelListPath: "models",
 	}, &http.Client{Transport: aiRoundTripFunc(func(req *http.Request) (*http.Response, error) {
-		if req.URL.String() != "https://anthropic.example/v1/models" {
+		if req.URL.String() != "https://provider.example/v1/models" {
 			t.Fatalf("model endpoint = %s", req.URL)
 		}
 		if req.Header.Get("x-api-key") != "secret" || req.Header.Get("anthropic-version") == "" {
 			t.Fatalf("missing Anthropic discovery headers: %+v", req.Header)
 		}
-		return jsonResponse(http.StatusOK, `{"data":[{"id":"claude-invoke","display_name":"Claude Explicit"}]}`), nil
+		return jsonResponse(http.StatusOK, `{"data":[{"id":"invoke-model","display_name":"Discovered Model"}]}`), nil
 	})})
 
 	discovery, err := client.DiscoverModels(context.Background())
 	if err != nil {
 		t.Fatalf("discover explicit Anthropic catalog: %v", err)
 	}
-	if discovery.Status != ModelDiscoveryAvailable || len(discovery.Models) != 1 || discovery.Models[0].ID != "claude-invoke" {
+	if discovery.Status != ModelDiscoveryAvailable || len(discovery.Models) != 1 || discovery.Models[0].ID != "invoke-model" {
 		t.Fatalf("unexpected Anthropic discovery: %+v", discovery)
 	}
 }
 
 func TestUsageStoreAggregatesBoundedRangesAndFormatsMetadata(t *testing.T) {
 	store := NewUsageStore(UsageStoreOptions{Now: func() time.Time { return time.Date(2026, 9, 9, 12, 0, 0, 0, time.UTC) }})
-	store.Record(UsageEvent{At: time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC), Provider: "openai", Model: "gpt", InputTokens: 1200, OutputTokens: 800})
-	store.Record(UsageEvent{At: time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC), Provider: "openai", Model: "gpt", InputTokens: 1, OutputTokens: 2})
+	store.Record(UsageEvent{At: time.Date(2026, 9, 8, 12, 0, 0, 0, time.UTC), Provider: "openai", Model: "usage-model", InputTokens: 1200, OutputTokens: 800})
+	store.Record(UsageEvent{At: time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC), Provider: "openai", Model: "usage-model", InputTokens: 1, OutputTokens: 2})
 	store.WaitForIdle()
 	snapshot, err := store.Snapshot(UsageRange{Start: time.Date(2026, 9, 8, 0, 0, 0, 0, time.UTC), End: time.Date(2026, 9, 9, 12, 0, 0, 0, time.UTC)})
 	if err != nil {

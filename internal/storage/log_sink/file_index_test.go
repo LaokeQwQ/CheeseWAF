@@ -75,6 +75,11 @@ func TestFileSinkIndexedPagesMatchScan(t *testing.T) {
 				{AfterTime: at(4), AfterID: "b", Ascending: true, Limit: 3},
 				{BeforeTime: at(6), BeforeID: "c", Limit: 2, Offset: 1},
 				{Action: "block", Ascending: true, Limit: 4}, {Limit: 2, Offset: 12},
+				{Kind: "security", Limit: 1}, {Kind: "access", Offset: 1, Limit: 2, Ascending: true},
+				{Kind: "security", Offset: 2, Limit: 2}, {Kind: "access", Limit: 4},
+				{Kind: "security", Action: "pass"}, {Kind: "access", Action: "block"},
+				{Kind: "security", BeforeTime: at(6)}, {Kind: "access", StartTime: at(4)},
+				{Kind: "all", Limit: 2}, {Kind: "unknown", Limit: 1},
 			} {
 				checkIndexedLogFilter(t, sink, filter)
 			}
@@ -179,6 +184,7 @@ func TestFileSinkIndexedBoundaryAfterOversizedRow(t *testing.T) {
 		t.Fatalf("cached %d rows, want 1", sink.recentCount)
 	}
 	checkIndexedLogFilter(t, sink, storage.LogFilter{Limit: 1})
+	checkIndexedLogFilter(t, sink, storage.LogFilter{Kind: "access", Limit: 1})
 	checkIndexedLogFilter(t, sink, storage.LogFilter{StartTime: base.Add(time.Minute), Limit: 1})
 	if err := sink.Close(); err != nil {
 		t.Fatal(err)
@@ -212,6 +218,8 @@ func TestFileSinkIndexedEmptyPageSkipsScan(t *testing.T) {
 		{storage.LogFilter{Action: "block", Offset: 2, Limit: 1}, 1},
 		{storage.LogFilter{Action: "missing", Limit: 1}, 0},
 		{storage.LogFilter{Action: "missing", Offset: -1, Limit: 1}, 0},
+		{storage.LogFilter{Kind: "security", Offset: 1, Limit: 1}, 1},
+		{storage.LogFilter{Kind: " ACCESS ", Offset: 2, Limit: 1, Ascending: true}, 2},
 	} {
 		snap, err := sink.snapshot(ctx, tc.filter, tc.filter.Limit)
 		if err != nil || snap.page == nil || snap.paths != nil || snap.recent != nil {
@@ -324,4 +332,60 @@ func TestFileSinkOutOfOrderWindowKeepsTiesAndTotal(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFileSinkKindIndexPartialCache(t *testing.T) {
+	t.Setenv("CHEESEWAF_FILE_SINK_CACHE_LIMIT", "15")
+	t.Setenv("CHEESEWAF_FILE_SINK_CACHE_BYTES", "65536")
+	sink, err := NewFileSink(filepath.Join(t.TempDir(), "access.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+
+	// The last four rows alone cannot fill either page. The cache contains
+	// enough matching rows, while the retained file exceeds the query window.
+	pattern := []storage.LogEntry{
+		{Action: " BLOCK "},
+		{Action: "pass"},
+		{Action: "challenge", Category: "origin_capacity"},
+		{Action: "error", Category: "origin_capacity", StatusCode: 503},
+		{Action: "proxy_error", StatusCode: 502},
+	}
+	for i := range 1250 {
+		entry := pattern[i%len(pattern)]
+		entry.ID = strconv.Itoa(i)
+		entry.Timestamp = time.Unix(int64(i), 0).UTC()
+		if err := sink.Write(t.Context(), &entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct{ kind, want string }{
+		{" SECURITY ", "1242,1240"},
+		{"access", "1243,1241"},
+	} {
+		filter := storage.LogFilter{Kind: tc.kind, Limit: 2, Offset: 2}
+		snap, err := sink.snapshot(t.Context(), filter, 0)
+		if err != nil || !snap.hasTotal || snap.total != 500 || snap.recent != nil {
+			t.Fatalf("kind=%q count snapshot: n=%d indexed=%t rows=%d err=%v", tc.kind, snap.total, snap.hasTotal, len(snap.recent), err)
+		}
+		items, total, err := sink.Query(t.Context(), filter)
+		if err != nil || total != 500 || strings.Join(ids(items), ",") != tc.want || sink.scanStop != nil {
+			t.Fatalf("kind=%q page=%v total=%d scanned=%t err=%v", tc.kind, ids(items), total, sink.scanStop != nil, err)
+		}
+	}
+
+	for _, filter := range []storage.LogFilter{
+		{Kind: "security", Action: "challenge"},
+		{Kind: "access", Category: "origin_capacity"},
+		{Kind: "access", Search: "missing"},
+		{Kind: "security", AfterID: "1240"},
+		{Kind: "access", SiteID: "shop"},
+	} {
+		if snap, err := sink.snapshot(t.Context(), filter, 0); err != nil || snap.hasTotal {
+			t.Fatalf("filter=%+v used a single-field index or failed: %v", filter, err)
+		}
+	}
+	checkIndexedLogFilter(t, sink, storage.LogFilter{Kind: "security", Limit: 7})
+	checkIndexedLogFilter(t, sink, storage.LogFilter{Kind: "access", Offset: 498, Limit: 5})
 }

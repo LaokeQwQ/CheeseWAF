@@ -726,7 +726,7 @@ export default function ProtectionPage() {
                 </div>
                 <ListEditor label={t('protection.protectedPaths')} hint={t('protection.protectedPathsHint')} placeholder="/" value={botForm.protectedPaths} onChange={(v) => patchBot('protectedPaths', v)} />
                 <ListEditor label={t('protection.exemptPaths')} hint={t('protection.exemptPathsHint')} placeholder="/health" value={botForm.exemptPaths} onChange={(v) => patchBot('exemptPaths', v)} />
-                <ListEditor label={t('protection.allowedUA')} hint={t('protection.allowedUAHint')} placeholder="Googlebot" value={botForm.allowedUA} onChange={(v) => patchBot('allowedUA', v)} />
+                <ListEditor label={t('protection.allowedUA')} hint={t('protection.allowedUAHint')} placeholder="SiteMonitor/1.0" value={botForm.allowedUA} onChange={(v) => patchBot('allowedUA', v)} />
                 <ListEditor label={t('protection.suspiciousUA')} hint={t('protection.suspiciousUAHint')} placeholder="curl" value={botForm.suspiciousUA} onChange={(v) => patchBot('suspiciousUA', v)} />
               </TabsContent>
             </Tabs>

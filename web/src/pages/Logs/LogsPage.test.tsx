@@ -127,6 +127,26 @@ describe('LogsPage', () => {
     });
   });
 
+  it('passes both capacity filters through from monitoring and keeps the 503 visible', async () => {
+    const rejection = { ...items[1], action: 'error', category: 'origin_capacity', status_code: 503, severity: 'info' };
+    apiMocks.fetchLogs.mockResolvedValueOnce({ items: [rejection], total: 1 });
+    renderPage('/logs?kind=all&action=error&category=origin_capacity');
+    const row = (await screen.findByText('503')).closest('li');
+    expect(row?.textContent).toContain('securityCategories.originCapacity');
+    expect(row?.textContent).toContain('logs.error');
+    expect(apiMocks.fetchLogs.mock.calls[0][0]).toMatchObject({
+      kind: 'all', action: 'error', category: 'origin_capacity',
+    });
+  });
+
+  it('accepts the error action in the access log view', async () => {
+    renderPage('/logs?kind=access&action=error');
+    await waitFor(() => expect(apiMocks.fetchLogs).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'access', action: 'error' }),
+    ));
+    expect(screen.getByRole('combobox', { name: 'logs.action' }).textContent).toBe('logs.error');
+  });
+
   it('distinguishes a failed request from an empty result and allows retry', async () => {
     apiMocks.fetchLogs.mockRejectedValueOnce(new Error('offline'));
     renderPage('/logs?action=block');

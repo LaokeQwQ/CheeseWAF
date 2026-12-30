@@ -48,6 +48,18 @@ describe('attackMapData business aggregation', () => {
     expect(['low', 'medium', 'high', 'critical']).toContain(cn.level);
   });
 
+  it('excludes origin capacity errors without hiding same-category security events', () => {
+    const category = 'origin_capacity';
+    const regions = aggregateRegions([
+      entry({ category, action: 'error', severity: 'info', status_code: 503 }),
+      entry({ category, action: 'challenge' }),
+      entry({ category, action: 'block' }),
+    ]);
+    expect(regions).toHaveLength(1);
+    expect(regions[0].attacks).toBe(2);
+    expect(regions[0].events.map(({ action }) => action)).toEqual(['challenge', 'block']);
+  });
+
   it('uses precise metadata coordinates when present', () => {
     const regions = aggregateRegions([
       entry({

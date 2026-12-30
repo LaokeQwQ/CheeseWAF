@@ -4,6 +4,7 @@ import { feature } from 'topojson-client';
 import worldTopology from 'world-atlas/countries-110m.json';
 import type { LogEntry } from '../../types/api';
 import { displayCountry, normalizeCountryCode } from '../../utils/display';
+import { isOriginCapacityRejection } from '../../utils/threats';
 
 export type ThreatLevel = 'low' | 'medium' | 'high' | 'critical';
 export type LocationPrecision = 'street' | 'district' | 'city' | 'region' | 'country' | 'ip-range';
@@ -206,7 +207,7 @@ export const countryNumericIds: Record<string, string> = {
 export function aggregateRegions(entries: LogEntry[]): AttackRegion[] {
   const buckets = new Map<string, RegionBucket>();
   for (const entry of entries) {
-    if (!isSecurityEvent(entry)) {
+    if (!isAttackEntry(entry)) {
       continue;
     }
     const location = resolveLocation(entry);
@@ -483,7 +484,8 @@ function inferCountryFromIP(ip: string | undefined) {
   return 'UNLOCATED';
 }
 
-function isSecurityEvent(entry: LogEntry) {
+export function isAttackEntry(entry: LogEntry) {
+  if (isOriginCapacityRejection(entry)) return false;
   const action = String(entry.action ?? '').toLowerCase();
   return Boolean(entry.category || action === 'block' || action === 'challenge' || entry.status_code === 403 || entry.status_code === 429);
 }

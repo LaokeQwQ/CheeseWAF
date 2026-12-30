@@ -672,6 +672,8 @@ grep -Fq 'cheesewaf-artifacts.cdx.json' scripts/ci/publish-prerelease.sh ||
   fail "publish-prerelease must generate a product-level SBOM"
 grep -Fq 'artifacts.manifest.json' scripts/ci/publish-prerelease.sh ||
   fail "publish-prerelease must provide a minimal artifact manifest fallback"
+grep -Fq 'release-sbom.py" server "$release_dir" "$tag" "$product_sbom"' scripts/ci/publish-prerelease.sh ||
+  fail "versioned releases must inspect the packaged Linux executables"
 grep -Fq 'sign_blob "$product_sbom"' scripts/ci/publish-prerelease.sh ||
   fail "publish-prerelease must sign the product-level SBOM"
 
@@ -807,7 +809,9 @@ if CHEESEWAF_VALIDATE_OUTPUT_DIRS_ONLY=1 \
   bash scripts/ci/package-release.sh >/dev/null 2>&1; then
   fail "package-release accepted release output nested inside its work directory"
 fi
-grep -Fq 'unsafe archive path' scripts/ci/verify-release.sh ||
+grep -Fq 'production_artifact_scan.py" --archive "$artifact"' scripts/ci/verify-release.sh ||
+  fail "release verification must inspect artifacts before extraction"
+grep -Fq 'unsafe archive path' scripts/acceptance/production_artifact_scan.py ||
   fail "release verification must reject path-traversal archive members"
 for release_script in package-release.sh package-macos-dmg.sh publish-prerelease.sh; do
   grep -Fq 'rewrite-release-checksums.sh' "scripts/ci/${release_script}" ||

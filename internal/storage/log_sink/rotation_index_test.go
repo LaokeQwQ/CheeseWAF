@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -53,6 +54,7 @@ func TestRotationIndexMatchesRetainedFiles(t *testing.T) {
 				for _, filter := range []storage.LogFilter{
 					{Limit: 2}, {Limit: 3, Ascending: true}, {Limit: 1, Action: "block"}, {Limit: 2, Offset: 1, Action: "pass"},
 					{Limit: 2, StartTime: time.Unix(5, 0).UTC()},
+					{Limit: 1, Kind: "access"}, {Limit: 2, Offset: 1, Kind: "security"},
 				} {
 					checkIndexedLogFilter(t, sink, filter)
 				}
@@ -96,6 +98,7 @@ func TestRotationIndexRebuildsChangedBackup(t *testing.T) {
 		}
 	}
 	checkIndexedLogFilter(t, sink, storage.LogFilter{Limit: 3})
+	checkIndexedLogFilter(t, sink, storage.LogFilter{Kind: "access", Limit: 3})
 	if sink.total != 2 {
 		t.Fatalf("retained %d rows, want only b and c", sink.total)
 	}
@@ -174,4 +177,55 @@ func TestRotationForgetsExpiredFutureTimestamp(t *testing.T) {
 		t.Fatalf("expired future row still forces a scan: %v", s.maxEvictedTime)
 	}
 	checkIndexedLogFilter(t, s, storage.LogFilter{Limit: 1})
+}
+
+func TestFileSinkKindIndexConcurrentRotation(t *testing.T) {
+	t.Setenv("CHEESEWAF_FILE_SINK_CACHE_LIMIT", "8")
+	t.Setenv("CHEESEWAF_FILE_SINK_CACHE_BYTES", "8192")
+	// Equal-sized rows: keep one per segment, including two backup slots.
+	row := func(n int) storage.LogEntry {
+		return storage.LogEntry{ID: strconv.Itoa(100 + n), Timestamp: time.Unix(int64(n), 0).UTC(), Action: "pass", StatusCode: []int{200, 403}[n%2]}
+	}
+	data, _, err := marshalBoundedLogEntry(row(1), 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sink, err := NewFileSinkWithRotation(filepath.Join(t.TempDir(), "events.log"), int64(len(data)+1), 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+
+	progress := make(chan int)
+	var writeErr error
+	go func() {
+		defer close(progress)
+		for n := 1; n <= 24; n++ {
+			entry := row(n)
+			if writeErr = sink.Write(t.Context(), &entry); writeErr != nil {
+				return
+			}
+			progress <- n
+		}
+	}()
+	// At most one new write can race each query. Count and IDs must be
+	// from the same retained window, either before or after that write.
+	for n := range progress {
+		page, total, err := sink.Query(t.Context(), storage.LogFilter{Kind: "security"})
+		matchesWindow := func(last int) bool {
+			var want []string
+			for i := last; i > max(0, last-3); i-- {
+				if i%2 == 1 {
+					want = append(want, row(i).ID)
+				}
+			}
+			return total == int64(len(want)) && slices.Equal(ids(page), want)
+		}
+		if err != nil || (!matchesWindow(n) && !matchesWindow(min(n+1, 24))) {
+			t.Errorf("write=%d page=%v total=%d err=%v", n, ids(page), total, err)
+		}
+	}
+	if writeErr != nil {
+		t.Fatal(writeErr)
+	}
 }

@@ -174,7 +174,7 @@ jobs:
     services:
       postgres:
         # Pin the official multi-arch image manifest to prevent tag retargeting.
-        image: postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929
+        image: postgres:17.12@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
         env:
           POSTGRES_PASSWORD: cheesewaf-ci-only
           POSTGRES_DB: cheesewaf_test
@@ -204,7 +204,7 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929
+        image: postgres:17.12@sha256:00bac32e99d4924150fa2a55aa5ae7ef0cea493b04f9484af55219ca20152a57
         env:
           POSTGRES_PASSWORD: cheesewaf-ci-only
           POSTGRES_DB: cheesewaf_test
@@ -216,7 +216,7 @@ jobs:
           --health-timeout 5s
           --health-retries 12
       redis:
-        image: redis:7.4.11-alpine3.21@sha256:858f009f9709ce576febc734aa78b8f6d624b82571f9ddb6bda4377c833b3499
+        image: redis:7.4.12-alpine3.22@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
         ports:
           - 6379:6379
         options: >-
@@ -255,7 +255,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24.22.1
+          node-version: 24.24.0
           cache: npm
           cache-dependency-path: web/package-lock.json
       - name: Install dependencies
@@ -293,7 +293,7 @@ jobs:
           go-version-file: go.mod
           cache: true
       - name: Scan Go vulnerabilities
-        run: bash scripts/ci/go-env.sh go run golang.org/x/vuln/cmd/govulncheck@v1.6.0 ./cmd/... ./internal/...
+        run: bash scripts/ci/go-env.sh go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./cmd/... ./internal/...
 
   web-audit:
     name: web-audit
@@ -304,7 +304,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24.22.1
+          node-version: 24.24.0
           cache: npm
           cache-dependency-path: web/package-lock.json
       - name: Install dependencies
@@ -422,14 +422,14 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24.22.1
+          node-version: 24.24.0
           cache: npm
           cache-dependency-path: web/package-lock.json
       - name: Build GoReleaser snapshot
         shell: bash
         run: |
           export CHEESEWAF_VERSION_PREFIX="$(cat scripts/ci/product-version)"
-          bash scripts/ci/go-env.sh go run github.com/goreleaser/goreleaser/v2@v2.17.0 release --snapshot --clean
+          bash scripts/ci/go-env.sh go run github.com/goreleaser/goreleaser/v2@v2.17.1 release --snapshot --clean
       - name: Verify GoReleaser snapshot
         shell: bash
         env:
@@ -451,7 +451,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24.22.1
+          node-version: 24.24.0
           cache: npm
           cache-dependency-path: web/package-lock.json
       - name: Ensure ZIP tools are available
@@ -510,7 +510,7 @@ jobs:
       - name: Setup Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 24.22.1
+          node-version: 24.24.0
           cache: npm
           cache-dependency-path: web/package-lock.json
       - name: Verify stable tag provenance
@@ -647,7 +647,7 @@ jobs:
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
-          cosign-release: v3.1.3
+          cosign-release: v3.1.7
       - name: Publish GitHub pre-release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -678,7 +678,7 @@ jobs:
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
         with:
-          cosign-release: v3.1.3
+          cosign-release: v3.1.7
       - name: Publish stable GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

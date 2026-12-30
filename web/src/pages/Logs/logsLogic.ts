@@ -1,8 +1,10 @@
 import type { LogEntry } from '../../types/api';
+import { isOriginCapacityRejection } from '../../utils/threats';
 
 export type LogViewMode = 'security' | 'access' | 'all';
 
 export function isSecurityEvent(entry: LogEntry) {
+  if (isOriginCapacityRejection(entry)) return false;
   const action = String(entry.action ?? '').toLowerCase();
   const status = Number(entry.status_code ?? 0);
   return Boolean(
@@ -19,6 +21,7 @@ export function isSecurityEvent(entry: LogEntry) {
 }
 
 export function isAccessLog(entry: LogEntry) {
+  if (isOriginCapacityRejection(entry)) return true;
   if (isSecurityEvent(entry)) {
     return false;
   }

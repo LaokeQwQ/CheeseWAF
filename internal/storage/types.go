@@ -35,6 +35,12 @@ type LogEntry struct {
 	Metadata   map[string]any `json:"metadata"`
 }
 
+// IsOriginCapacityRejection reports an operational rejection by the proxy.
+// Match both fields so a rule using the same category remains a security event.
+func (entry LogEntry) IsOriginCapacityRejection() bool {
+	return entry.Action == "error" && entry.Category == "origin_capacity"
+}
+
 // LogSink is the interface for log output backends.
 // Implementations include: local file, ClickHouse, VictoriaLogs, Loki, Elasticsearch, PostgreSQL.
 // 日志输出后端接口。实现包括：本地文件、ClickHouse、VictoriaLogs、Loki、Elasticsearch、PostgreSQL。

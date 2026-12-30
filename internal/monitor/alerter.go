@@ -37,6 +37,19 @@ func NewAlerter(cfg config.AlertEngineConfig) *Alerter {
 	return &Alerter{cfg: cfg, state: map[string]alertState{}, now: time.Now}
 }
 
+// NeedsLogSample reports whether an enabled rule needs more than exact log totals.
+func (a *Alerter) NeedsLogSample() bool {
+	if a == nil || !a.cfg.Enabled {
+		return false
+	}
+	for _, rule := range a.cfg.Rules {
+		if rule.Enabled && rule.Metric == originCapacityRejectionsMetric {
+			return true
+		}
+	}
+	return false
+}
+
 func (a *Alerter) Evaluate(snapshot Snapshot) []Alert {
 	if a == nil || !a.cfg.Enabled {
 		return nil

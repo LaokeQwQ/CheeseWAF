@@ -356,11 +356,13 @@ func postgresqlWhere(filter storage.LogFilter) (string, []any, error) {
 	if search := strings.TrimSpace(filter.Search); search != "" {
 		add(`concat_ws(' ', id, trace_id, site_id, client_ip, method, uri, action, detector_id, category, severity, message, payload, user_agent, country) ILIKE $%d ESCAPE '\'`, "%"+escapeSQLLike(search)+"%")
 	}
+	const capacityRejection = `(coalesce(action,'') = 'error' AND coalesce(category,'') = 'origin_capacity')`
 	switch strings.ToLower(strings.TrimSpace(filter.Kind)) {
 	case "security":
-		clauses = append(clauses, `(coalesce(category,'') <> '' OR coalesce(detector_id,'') <> '' OR coalesce(severity,'') <> '' OR lower(coalesce(action,'')) IN ('block','challenge','log','monitor') OR status_code IN (403,429))`)
+		clauses = append(clauses, `(coalesce(category,'') <> '' OR coalesce(detector_id,'') <> '' OR coalesce(severity,'') <> '' OR lower(coalesce(action,'')) IN ('block','challenge','log','monitor') OR status_code IN (403,429))`, "NOT "+capacityRejection)
 	case "access":
-		clauses = append(clauses, `(coalesce(category,'') = '' AND coalesce(detector_id,'') = '' AND coalesce(severity,'') = '' AND lower(coalesce(action,'')) IN ('','pass','cache_hit','redirect') AND status_code NOT IN (403,429))`)
+		const ordinaryAccess = `(coalesce(category,'') = '' AND coalesce(detector_id,'') = '' AND coalesce(severity,'') = '' AND lower(coalesce(action,'')) IN ('','pass','cache_hit','redirect') AND status_code NOT IN (403,429))`
+		clauses = append(clauses, "("+ordinaryAccess+" OR "+capacityRejection+")")
 	case "", "all":
 	default:
 		clauses = append(clauses, "FALSE")
