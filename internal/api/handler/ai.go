@@ -833,6 +833,21 @@ func errLogReferenceRequired() error {
 	return logReferenceError("reference or log event is required")
 }
 
+// Apply the security filter before the batch limit. Capacity errors and
+// ordinary access logs must not crowd out older security events.
+func (req aiEventsAnalyzePayload) securityLogFilter(limit int, startTime, endTime time.Time) storage.LogFilter {
+	return storage.LogFilter{
+		Kind:      "security",
+		Limit:     limit,
+		Action:    req.Action,
+		Category:  req.Category,
+		ClientIP:  req.ClientIP,
+		TraceID:   req.TraceID,
+		StartTime: startTime,
+		EndTime:   endTime,
+	}
+}
+
 func (h *Handler) AnalyzeEvents(w http.ResponseWriter, r *http.Request) {
 	allowLongResponseWrite(w)
 	var req aiEventsAnalyzePayload
@@ -855,15 +870,7 @@ func (h *Handler) AnalyzeEvents(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "BAD_TIME_RANGE", "end must be after start")
 		return
 	}
-	entries := h.queryLogs(r, storage.LogFilter{
-		Limit:     limit,
-		Action:    req.Action,
-		Category:  req.Category,
-		ClientIP:  req.ClientIP,
-		TraceID:   req.TraceID,
-		StartTime: startTime,
-		EndTime:   endTime,
-	})
+	entries := h.queryLogs(r, req.securityLogFilter(limit, startTime, endTime))
 	ctx, cancel := context.WithTimeout(r.Context(), aiLongRequestTimeout)
 	defer cancel()
 	analyses, err := ai.AnalyzeEventsWithLanguage(ctx, h.aiReasoningClient(), entries, req.Language)
@@ -895,15 +902,7 @@ func (h *Handler) AnalyzeEventsStream(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "BAD_TIME_RANGE", "end must be after start")
 		return
 	}
-	entries := h.queryLogs(r, storage.LogFilter{
-		Limit:     limit,
-		Action:    req.Action,
-		Category:  req.Category,
-		ClientIP:  req.ClientIP,
-		TraceID:   req.TraceID,
-		StartTime: startTime,
-		EndTime:   endTime,
-	})
+	entries := h.queryLogs(r, req.securityLogFilter(limit, startTime, endTime))
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		ctx, cancel := context.WithTimeout(r.Context(), aiLongRequestTimeout)
@@ -1251,7 +1250,7 @@ func (h *Handler) runAssistantAgent(ctx context.Context, req aiAssistantPayload,
 		}
 		snapshot := monitor.Collect(h.StartedAt, len(h.currentConfig().Sites), nil, nil)
 		if canReadLogs {
-			entries = h.queryLogsFromContext(ctx, storage.LogFilter{Limit: limit})
+			entries = h.queryLogsFromContext(ctx, storage.LogFilter{Kind: "security", Limit: limit})
 			snapshot = h.monitorSnapshotFromContext(ctx)
 		}
 		runtime := map[string]any{"snapshot": snapshot}

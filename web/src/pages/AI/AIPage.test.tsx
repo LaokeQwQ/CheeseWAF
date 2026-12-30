@@ -82,7 +82,7 @@ const baseConfig: AIConfig = {
   },
 };
 
-describe('AI self-learning max_events', () => {
+describe('AI page', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     apiMocks.fetchAIConfig.mockResolvedValue(baseConfig);
@@ -114,6 +114,31 @@ describe('AI self-learning max_events', () => {
       }],
       total: 1,
     });
+  });
+
+  it('lists security events before limiting and keeps the batch within the API budget', async () => {
+    apiMocks.fetchLogs.mockResolvedValueOnce({ items: [
+      { id: 'busy', action: 'error', category: 'origin_capacity', uri: '/busy', timestamp: '2026-12-30T09:00:01Z' },
+      { id: 'rule', action: 'block', category: 'origin_capacity', uri: '/rule', timestamp: '2026-12-30T09:00:00Z' },
+    ] });
+    apiMocks.analyzeEventsStream.mockResolvedValueOnce({ items: [], total: 0 });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } });
+
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter>
+          <AIPage />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByTitle('/rule');
+    expect(screen.queryByTitle('/busy')).toBeNull();
+    expect(apiMocks.fetchLogs).toHaveBeenCalledWith(expect.objectContaining({ kind: 'security', limit: 80 }));
+    fireEvent.click(screen.getByRole('button', { name: 'ai.analyzeRecent' }));
+    await waitFor(() => expect(apiMocks.analyzeEventsStream).toHaveBeenCalledWith({
+      limit: 20, start: expect.any(String), end: expect.any(String), language: 'en-US',
+    }, undefined));
   });
 
   it('renders max_events from the loaded config in an editable number input', async () => {
