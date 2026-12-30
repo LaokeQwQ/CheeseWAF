@@ -52,6 +52,7 @@ RUN apt-get update \
     /usr/share/cheesewaf/config \
     /usr/share/cheesewaf/web \
   && chown -R cheesewaf:cheesewaf /var/lib/cheesewaf /var/log/cheesewaf
+COPY LICENSE /usr/share/doc/cheesewaf/LICENSE
 COPY --from=backend /out/cheesewaf /usr/local/bin/cheesewaf
 COPY --from=web /src/web/dist/ /usr/share/cheesewaf/web/
 COPY configs/cheesewaf.yaml /usr/share/cheesewaf/config/cheesewaf.yaml
