@@ -108,10 +108,14 @@ export CHEESEWAF_IMAGE=ghcr.io/laokeqwq/cheesewaf:v0.4.8
 docker buildx imagetools inspect "$CHEESEWAF_IMAGE"
 docker compose -p cheesewaf-ghcr -f deploy/docker/compose.ghcr.yml pull
 docker compose -p cheesewaf-ghcr -f deploy/docker/compose.ghcr.yml up -d --wait
-docker compose -p cheesewaf-ghcr -f deploy/docker/compose.ghcr.yml exec cheesewaf cat /var/lib/cheesewaf/setup.url
+# 只在首次初始化时执行，终端中不要启用录屏或日志转存。
+docker compose -p cheesewaf-ghcr -f deploy/docker/compose.ghcr.yml exec -T cheesewaf \
+  sed -n '1s/^url=//p' /var/lib/cheesewaf/setup.url
 ```
 
-仅在可信终端查看一次性初始化链接，不要粘贴到日志或工单。网关和管理端口分别映射到宿主机的 `127.0.0.1:8080` 和 `127.0.0.1:9443`。如需对外提供业务服务，按部署方案调整 8080 的绑定；管理端口保留本机访问。容器使用 UID/GID 10001、只读根文件系统和两个持久卷，重建容器不要删除卷。
+首次启动后，初始化链接只保留 10 分钟。仅在可信终端中查看，复制完整地址，保留 `#` 后的片段，不要粘贴到日志或工单。默认回环地址需要在宿主机上打开，或经本地端口转发访问。已完成初始化的实例不需要此链接。
+
+网关和管理端口分别映射到宿主机的 `127.0.0.1:8080` 和 `127.0.0.1:9443`。如需对外提供业务服务，按部署方案调整 8080 的绑定；管理端口保留本机访问。容器使用 UID/GID 10001、只读根文件系统和两个持久卷，重建容器不要删除卷。
 
 生产部署建议把 `CHEESEWAF_IMAGE` 设为 `ghcr.io/laokeqwq/cheesewaf@sha256:…`，使用整个双架构索引的摘要。用 Cosign 核对该索引的发布身份：
 
@@ -146,12 +150,22 @@ sudo apt install ./cheesewaf_0.4.8-1_amd64.deb
 ```bash
 /usr/bin/cheesewaf version
 sudo systemctl daemon-reload
-sudo systemctl enable --now cheesewaf-pkg.service
+sudo systemctl start cheesewaf-pkg.service
 sudo systemctl is-active cheesewaf-pkg.service
-sudo cat /var/lib/cheesewaf-pkg/data/setup.url
 ```
 
-服务使用 systemd 动态用户，建议 systemd 247 及以上版本。首次启动自动创建独立配置 `/var/lib/cheesewaf-pkg/data/config/cheesewaf.yaml`。默认管理端口为本机 HTTPS 9443，启动前检查业务端口 80、443。升级前停服，在受保护的备份目录保留旧包和完整状态：
+systemd 显示服务运行，不代表控制台已经就绪。仅在新装时使用下列命令，最多等待 30 秒。已初始化或链接过期时文件可能不存在。请在首次启动后 10 分钟内，在可信终端复制完整地址，保留 `#` 后的片段。回环地址需要在宿主机上打开，或经本地端口转发访问。
+
+```bash
+setup=/var/lib/cheesewaf-pkg/data/setup.url
+for i in $(seq 1 30); do
+  sudo test -s "$setup" && break
+  sleep 1
+done
+sudo test -s "$setup" && sudo sed -n '1s/^url=//p' "$setup"
+```
+
+确认配置和站点可用后，再按需执行 `sudo systemctl enable cheesewaf-pkg.service`。服务使用 systemd 动态用户，建议 systemd 247 及以上版本。首次启动自动创建独立配置 `/var/lib/cheesewaf-pkg/data/config/cheesewaf.yaml`。默认管理端口为本机 HTTPS 9443，启动前检查业务端口 80、443。升级前停服，在受保护的备份目录保留旧包和完整状态：
 
 ```bash
 sudo systemctl stop cheesewaf-pkg.service
