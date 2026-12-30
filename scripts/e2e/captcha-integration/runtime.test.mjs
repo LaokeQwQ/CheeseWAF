@@ -7,7 +7,7 @@ import { startWebRuntime } from './runtime.mjs';
 
 const projectRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
 
-test('web runtime proxies API and health routes to the supplied backend', async () => {
+test('web runtime proxies API and health routes to the supplied backend', async (t) => {
   const requests = [];
   const backend = createServer((request, response) => {
     requests.push(request.url);
@@ -15,6 +15,7 @@ test('web runtime proxies API and health routes to the supplied backend', async 
     response.end(JSON.stringify({ path: request.url }));
   });
   await listen(backend);
+  t.after(() => close(backend));
   const address = backend.address();
   assert.ok(address && typeof address !== 'string');
 
@@ -31,7 +32,6 @@ test('web runtime proxies API and health routes to the supplied backend', async 
     assert.deepEqual(requests, ['/api/auth/login-options', '/health/ready']);
   } finally {
     await runtime.close();
-    await close(backend);
   }
 });
 
