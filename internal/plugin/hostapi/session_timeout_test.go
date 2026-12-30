@@ -88,7 +88,8 @@ func TestSessionWritesRespectCallerDeadline(t *testing.T) {
 
 func TestSessionWriteAndQueueShareAckTimeout(t *testing.T) {
 	caps := []Capability{CapabilityEventsSubscribe}
-	session, _, _, _ := startCapabilitySession(t, SessionOptions{Capabilities: caps, AckTimeout: 30 * time.Millisecond}, caps, nil)
+	session, _, _, _ := startCapabilitySession(t, SessionOptions{Capabilities: caps}, caps, nil)
+	session.opts.AckTimeout = 30 * time.Millisecond
 	results := make(chan error, 2)
 	for range 2 {
 		go func() { results <- session.SendEvent(context.Background(), json.RawMessage(`{}`)) }()
@@ -124,28 +125,18 @@ func TestSessionTimeoutClosesBlockedOSPipeWrite(t *testing.T) {
 	defer hostOutW.Close()
 	defer hostInR.Close()
 	defer hostInW.Close()
+	caps := []Capability{CapabilityEventsSubscribe}
 	session, err := NewSession(hostInR, hostOutW, SessionOptions{
-		Identity: testIdentity(), Capabilities: []Capability{CapabilityEventsSubscribe}, AckTimeout: 30 * time.Millisecond,
+		Identity: testIdentity(), Capabilities: caps,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer session.Close()
-	go func() {
-		hello := readTestFrame(t, bufio.NewReader(hostOutR))
-		var payload HelloPayload
-		if err := json.Unmarshal(hello.Payload, &payload); err != nil {
-			t.Errorf("hello payload: %v", err)
-			return
-		}
-		writeTestFrame(t, hostInW, Frame{Type: FrameReady, SchemaVersion: ProtocolVersion, Payload: mustJSON(t, ReadyPayload{
-			Challenge: payload.Challenge, PluginID: "demo", Version: "1.0.0", AcceptedCapabilities: []Capability{CapabilityEventsSubscribe},
-		})})
-		// Leave hostOutR open without reading any events.
-	}()
-	if err := session.Start(context.Background()); err != nil {
-		t.Fatalf("start: %v", err)
-	}
+	startTestSession(t, session, bufio.NewReader(hostOutR), hostInW, caps)
+	// Leave hostOutR open without reading events. Only the blocked event
+	// write, not the hello exchange, should use the short timeout.
+	session.opts.AckTimeout = 30 * time.Millisecond
 	payload := json.RawMessage(`{"data":"` + strings.Repeat("x", 60<<10) + `"}`)
 	requireBoundedSessionCall(t, session, func() error { return session.SendEvent(context.Background(), payload) }, ErrAckTimeout)
 	select {

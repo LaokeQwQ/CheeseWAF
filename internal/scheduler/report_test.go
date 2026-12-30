@@ -15,6 +15,36 @@ import (
 	"github.com/LaokeQwQ/CheeseWAF/internal/storage"
 )
 
+func TestSecurityReportKeepsCapacityRejectionsOutOfThreatRankings(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "access.log")
+	now := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	var raw []byte
+	for _, entry := range []storage.LogEntry{
+		{Timestamp: now, TraceID: "overload", ClientIP: "192.0.2.1", Action: "error", Category: "origin_capacity", Severity: "high", StatusCode: 503},
+		{Timestamp: now, TraceID: "rule", ClientIP: "192.0.2.2", Action: "block", Category: "origin_capacity", Severity: "high", StatusCode: 403},
+	} {
+		line, err := json.Marshal(entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw = append(append(raw, line...), '\n')
+	}
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	summary, err := SummarizeSecurityLogs(path, "daily", func() time.Time { return now })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if summary.Total != 2 || summary.UniqueIPs != 2 || summary.ByAction["error"] != 1 || summary.Blocked != 1 {
+		t.Fatalf("missing operational traffic: %+v", summary)
+	}
+	if summary.SecurityEvents != 1 || summary.ByCategory["origin_capacity"] != 1 || summary.BySeverity["high"] != 1 ||
+		summary.TopIPs["192.0.2.1"] != 0 || len(summary.RecentHighRisk) != 1 || summary.RecentHighRisk[0].TraceID != "rule" {
+		t.Fatalf("expected only the rule in security rankings: %+v", summary)
+	}
+}
+
 func TestSecurityReportSummarizesLogs(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "access.log")

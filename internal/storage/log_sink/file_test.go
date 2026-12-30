@@ -113,6 +113,56 @@ func TestFileSinkQueryUsesStableKeysetBoundaries(t *testing.T) {
 	}
 }
 
+func TestFileSinkTimeOnlyCursorExcludesTies(t *testing.T) {
+	stamp := time.Date(2026, 12, 30, 12, 0, 0, 123, time.UTC)
+	for _, limit := range []string{"0", "2", "10"} {
+		t.Run("cache-"+limit, func(t *testing.T) {
+			t.Setenv("CHEESEWAF_FILE_SINK_CACHE_LIMIT", limit)
+			sink, err := NewFileSink(filepath.Join(t.TempDir(), "access.log"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer sink.Close()
+			for _, row := range []storage.LogEntry{
+				{ID: "z", Timestamp: stamp.Add(-time.Nanosecond)},
+				{ID: "b", Timestamp: stamp},
+				{TraceID: "c", Timestamp: stamp},
+				{ID: "d", Timestamp: stamp},
+				{ID: "a", Timestamp: stamp.Add(time.Nanosecond)},
+			} {
+				if err := sink.Write(t.Context(), &row); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for _, tc := range []struct {
+				filter storage.LogFilter
+				want   string
+			}{
+				{storage.LogFilter{AfterTime: stamp}, "a"},
+				{storage.LogFilter{BeforeTime: stamp}, "z"},
+				{storage.LogFilter{WatermarkTime: stamp}, "z"},
+				{storage.LogFilter{WatermarkTime: stamp, Ascending: true}, "a"},
+				{storage.LogFilter{StartTime: stamp, EndTime: stamp}, "d,c,b"},
+				{storage.LogFilter{AfterTime: stamp, AfterID: "b", Ascending: true}, "c,d,a"},
+				{storage.LogFilter{BeforeTime: stamp, BeforeID: "d"}, "c,b,z"},
+				{storage.LogFilter{AfterID: "b"}, "d,c,z"},
+			} {
+				items, total, err := sink.Query(t.Context(), tc.filter)
+				var keys []string
+				for _, item := range items {
+					keys = append(keys, logEntryKeyID(item))
+				}
+				if err != nil || strings.Join(keys, ",") != tc.want || int64(len(keys)) != total {
+					t.Errorf("filter=%+v: ids=%v total=%d err=%v; want %s", tc.filter, keys, total, err, tc.want)
+				}
+				if n, ok, err := sink.Count(t.Context(), tc.filter); err != nil || !ok || n != total {
+					t.Errorf("count filter=%+v: got %d ok=%v err=%v; want %d", tc.filter, n, ok, err, total)
+				}
+			}
+		})
+	}
+}
+
 func TestFileSinkQuerySearchKindAndExactID(t *testing.T) {
 	sink, err := NewFileSink(filepath.Join(t.TempDir(), "access.log"))
 	if err != nil {

@@ -78,7 +78,7 @@ func BuildReputationProfiles(cfg config.IPProtectionConfig, entries []storage.Lo
 		if entry.Action == "block" {
 			stat.Blocked++
 		}
-		if entry.Category != "" {
+		if entry.Category != "" && !entry.IsOriginCapacityRejection() {
 			stat.ByType[entry.Category]++
 		}
 		stats[entry.ClientIP] = stat

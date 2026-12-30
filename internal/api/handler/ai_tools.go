@@ -472,7 +472,7 @@ func (t recentSecurityEventsTool) Execute(ctx context.Context, args map[string]a
 		return &ai.ToolResult{Success: true, Output: "[]"}, nil
 	}
 	limit := boundedIntArg(args, "limit", 10, 1, 50)
-	entries, _, err := t.Sink.Query(ctx, storage.LogFilter{Limit: limit * 4})
+	entries, _, err := t.Sink.Query(ctx, storage.LogFilter{Kind: "security", Limit: limit * 4})
 	if err != nil {
 		return nil, err
 	}
@@ -858,6 +858,9 @@ func ensureAssistantConfigWritable(h *Handler) error {
 }
 
 func assistantSecurityEvent(entry storage.LogEntry) bool {
+	if entry.IsOriginCapacityRejection() {
+		return false
+	}
 	return strings.TrimSpace(entry.Category) != "" || entry.Action == "block" || entry.Action == "challenge" || entry.Action == "log"
 }
 

@@ -113,29 +113,6 @@ json_string_value() {
   ' "$metadata"
 }
 
-validate_archive_members() {
-  local artifact="$1"
-  local artifact_name="$2"
-  local members="${tmp_dir}/members.txt"
-  case "$artifact" in
-    *.tar.gz)
-      tar -tzf "$artifact" >"$members" || fail "could not list ${artifact_name}"
-      ;;
-    *.zip)
-      unzip -Z1 "$artifact" >"$members" || fail "could not list ${artifact_name}"
-      ;;
-  esac
-  while IFS= read -r member; do
-    normalized_member="$(printf '%s' "$member" | tr '\\' '/')"
-    normalized_member="${normalized_member#./}"
-    case "$normalized_member" in
-      "" | /* | ../* | */../* | */.. | [A-Za-z]:/*)
-        fail "${artifact_name} contains unsafe archive path: ${member}"
-        ;;
-    esac
-  done <"$members"
-}
-
 run_with_timeout() {
   local seconds="$1"
   shift
@@ -402,7 +379,8 @@ for artifact in "${artifacts[@]}"; do
   map_hash_index="${extract_dir}.map-hashes"
   : >"$map_hash_index"
   mkdir -p "$extract_dir"
-  validate_archive_members "$artifact" "$artifact_name"
+  # Apply the same path, link and editorial checks as the Web build before extraction.
+  python3 -B "${script_dir}/../acceptance/production_artifact_scan.py" --archive "$artifact"
   case "$artifact" in
     *.tar.gz)
       tar -xzf "$artifact" -C "$extract_dir"

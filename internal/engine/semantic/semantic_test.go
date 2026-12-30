@@ -448,7 +448,7 @@ func TestAnalyzerDoesNotFlagBenignText(t *testing.T) {
 	}
 }
 
-func TestAnalyzerAgainstOpenWAFRegressionPayloads(t *testing.T) {
+func TestAnalyzerDetectsRegressionPayloads(t *testing.T) {
 	// Payload shapes are derived from public OWASP CRS regression cases and LFI data files.
 	cases := []struct {
 		name        string
@@ -494,7 +494,7 @@ func TestAnalyzerAgainstOpenWAFRegressionPayloads(t *testing.T) {
 	}
 }
 
-func TestAnalyzerKeepsOpenWAFNegativeCasesClean(t *testing.T) {
+func TestAnalyzerKeepsBenignRegressionCasesClean(t *testing.T) {
 	cases := []struct {
 		name   string
 		body   string
@@ -516,7 +516,7 @@ func TestAnalyzerKeepsOpenWAFNegativeCasesClean(t *testing.T) {
 				t.Fatal(err)
 			}
 			if result != nil {
-				t.Fatalf("expected benign open-WAF negative case to pass, got %+v", result)
+				t.Fatalf("expected benign regression case to pass, got %+v", result)
 			}
 		})
 	}

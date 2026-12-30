@@ -1682,6 +1682,7 @@ export type MonitorSnapshot = {
   requests: number;
   blocked: number;
   challenges: number;
+  origin_capacity_rejections_recent?: number;
   status_codes: Record<string, number>;
   categories: Record<string, number>;
   disk_usage: Record<string, number>;

@@ -333,25 +333,29 @@ rm -f "${release_dir}/SHA256SUMS.bundle"
 # artifact SBOM/fallback below must never consume the pre-DMG manifest.
 bash "${script_dir}/rewrite-release-checksums.sh" "$release_dir"
 
+# Ignore hidden local tools, caches and linked worktrees while keeping the
+# checked-in workflow dependencies under .github in the source inventory.
+source_excludes=()
+for path in "$repo_root"/.[!.]*/; do
+  [[ -d "$path" && "$path" != "$repo_root/.github/" ]] || continue
+  source_excludes+=(--exclude "./${path#"$repo_root"/}**")
+done
 syft scan "dir:${repo_root}" \
   --source-name cheesewaf \
   --source-version "$tag" \
+  "${source_excludes[@]}" \
   --exclude '**/.git/**' \
   --exclude '**/node_modules/**' \
-  --exclude '**/.grok/**' \
   --exclude '**/tmp/**' \
   --exclude '**/release/**' \
   -o "cyclonedx-json=${sbom_file}"
-[[ -s "$sbom_file" ]] || {
-  echo "::error::syft did not write ${sbom_file}" >&2
-  exit 1
-}
+python3 -B "${script_dir}/release-sbom.py" source "$repo_root" "$tag" "$sbom_file"
 
-# Product-level SBOM: scan the release artifacts directory (tarballs, zips,
-# exes, dmg) in addition to the source tree. syft cannot always index opaque
-# tar.gz/exe payloads, so if the scan fails we fall back to a signed
-# artifacts.manifest.json parsed from SHA256SUMS (minimum viable SBOM).
-if ! syft scan "dir:${release_dir}" \
+# Syft can return success with just metadata when it sees compressed archives.
+# Versioned releases must inventory every packaged program before any signing.
+if [[ "$release_kind" == "stable" || "$release_kind" == "beta" ]]; then
+  python3 -B "${script_dir}/release-sbom.py" server "$release_dir" "$tag" "$product_sbom"
+elif ! syft scan "dir:${release_dir}" \
     --source-name cheesewaf-artifacts \
     --source-version "$tag" \
     --exclude '**/.git/**' \
@@ -362,7 +366,8 @@ if ! syft scan "dir:${release_dir}" \
     --exclude '**/artifacts.manifest.json' \
     --exclude '**/SHA256SUMS.bundle' \
     --exclude '**/*.sig' \
-    -o "cyclonedx-json=${product_sbom}" 2>/dev/null; then
+    -o "cyclonedx-json=${product_sbom}" 2>/dev/null ||
+    ! python3 -B "${script_dir}/release-sbom.py" preview "$release_dir" "$tag" "$product_sbom"; then
   echo "syft artifact scan failed; falling back to artifacts.manifest.json"
   rm -f "$product_sbom"
   {
@@ -461,7 +466,20 @@ cat >>"$notes" <<'EOF'
 Linux archives include `systemd/cheesewaf.service`. Verify downloads with `SHA256SUMS`.
 Desktop artifacts are optional and are not part of the server release guarantee.
 
-A source-tree CycloneDX SBOM is attached as `cheesewaf.cdx.json`, and a product-level SBOM for the release artifacts is attached as `cheesewaf-artifacts.cdx.json` (or `artifacts.manifest.json` when the artifact scan falls back). `SHA256SUMS` and the SBOM(s) are signed with Sigstore keyless identities from GitHub Actions. Verify:
+Source dependencies are listed in `cheesewaf.cdx.json`.
+EOF
+if [[ "$release_kind" == "prerelease" ]]; then
+  if [[ "$product_sbom" == "$artifacts_manifest" ]]; then
+    echo 'This Alpha includes only a signed file inventory (`artifacts.manifest.json`), not a dependency SBOM for the packaged programs.' >>"$notes"
+  else
+    echo 'The Alpha artifact inventory is attached as `cheesewaf-artifacts.cdx.json`.' >>"$notes"
+  fi
+else
+  echo '`cheesewaf-artifacts.cdx.json` lists the gateway and experimental EDR sidecar, their SHA-256 hashes and their Go dependencies for all three Linux architectures.' >>"$notes"
+fi
+cat >>"$notes" <<'EOF'
+
+`SHA256SUMS` and both inventories are signed with Sigstore keyless identities from GitHub Actions. Verify:
 
 ```
 cosign verify-blob --bundle SHA256SUMS.bundle \

@@ -1,9 +1,9 @@
-import { Globe, Shield } from 'lucide-react';
+import { Gauge, Globe, Shield } from 'lucide-react';
 import type { Translator } from '@/i18n';
 import type { LogEntry, LogQuery } from '../../types/api';
 import { readTimeWindow, timeParams } from '../../utils/timeWindow';
 import { displayAction } from '../../utils/display';
-import { normalizeThreatCategory, threatIcon, threatLabel } from '../../utils/threats';
+import { isOriginCapacityRejection, normalizeThreatCategory, threatIcon, threatLabel } from '../../utils/threats';
 import { isAccessLog, type LogViewMode } from './logsLogic';
 
 export type LogFilters = Pick<LogQuery, 'category' | 'action' | 'site_id' | 'search' | 'start' | 'end'> & {
@@ -13,12 +13,12 @@ export type LogFilters = Pick<LogQuery, 'category' | 'action' | 'site_id' | 'sea
 export const logCategories = [
   'sqli', 'xss', 'rce', 'lfi', 'ssrf', 'nosqli', 'ssti', 'xxe', 'bot', 'threat_intel',
   'api_security', 'acl', 'custom_rule', 'fingerprint', 'geoip', 'ip_access', 'log4shell',
-  'protocol_enforcement', 'ratelimit', 'request_too_large', 'response', 'semantic',
+  'origin_capacity', 'protocol_enforcement', 'ratelimit', 'request_too_large', 'response', 'semantic',
   'shellshock', 'tamper', 'waiting_room', 'webshell',
 ];
 
 const securityActions = ['block', 'challenge', 'log', 'monitor'];
-const accessActions = ['pass', 'cache_hit', 'redirect'];
+const accessActions = ['pass', 'cache_hit', 'redirect', 'error'];
 export const logActions = {
   security: securityActions,
   access: accessActions,
@@ -28,11 +28,13 @@ export const logActions = {
 export function logActionLabel(action: string, t: Translator) {
   if (action === 'cache_hit') return t('logs.cacheHit');
   if (action === 'redirect') return t('logs.redirect');
+  if (action === 'error') return t('logs.error');
   if (!logActions.all.includes(action) && action !== 'allow') return action || '—';
   return displayAction(action, t);
 }
 
 export function logIdentity(entry: LogEntry, t: Translator) {
+  if (isOriginCapacityRejection(entry)) return { Icon: Gauge, category: t('securityCategories.originCapacity') };
   if (entry.category) return { Icon: threatIcon(entry.category), category: threatLabel(entry.category, t) };
   return isAccessLog(entry)
     ? { Icon: Globe, category: t('logs.viewAccess') }

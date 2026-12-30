@@ -64,6 +64,7 @@ type FileSink struct {
 	lastOrderBreak int64
 	total          int64
 	actionTotals   map[string]int64
+	kindTotals     logKindCounts
 	indexValid     bool
 	// Only sinks with rotation or backups need per-segment counts. Slot 0 is the active
 	// file; slot i describes the sealed .i backup, including gaps.
@@ -72,8 +73,24 @@ type FileSink struct {
 
 type logSegmentIndex struct {
 	actions map[string]int64
+	kinds   logKindCounts
 	sealed  os.FileInfo
 	latest  time.Time
+}
+
+// Some actions belong to neither group, so neither count is the complement
+// of the other. Store only the two queryable kinds, not arbitrary labels.
+type logKindCounts struct {
+	security, access int64
+}
+
+func (c *logKindCounts) add(kind string) {
+	switch kind {
+	case "security":
+		c.security++
+	case "access":
+		c.access++
+	}
 }
 
 func NewFileSink(path string) (*FileSink, error) {
@@ -346,12 +363,9 @@ func (s *FileSink) snapshot(ctx context.Context, filter storage.LogFilter, limit
 		snap.window = window
 	}
 	if s.indexValid {
-		if simpleCountFilter(filter) {
-			snap.hasTotal = true
-			snap.total = s.total
-			if filter.Action != "" {
-				snap.total = s.actionTotals[filter.Action]
-			}
+		unfiltered := filter.Action == "" && filter.Kind == ""
+		snap.total, snap.hasTotal = s.indexedCountLocked(&filter)
+		if snap.hasTotal {
 			if snap.window == 0 {
 				return snap, nil
 			}
@@ -359,7 +373,7 @@ func (s *FileSink) snapshot(ctx context.Context, filter storage.LogFilter, limit
 				snap.page = []storage.LogEntry{}
 				return snap, nil
 			}
-			if filter.Action == "" {
+			if unfiltered {
 				snap.page = s.orderedPageLocked(filter, snap.window)
 				if snap.page != nil {
 					return snap, nil
@@ -369,7 +383,7 @@ func (s *FileSink) snapshot(ctx context.Context, filter storage.LogFilter, limit
 		snap.complete = int64(s.recentCount) == s.total ||
 			(!filter.StartTime.IsZero() && filter.StartTime.After(s.maxEvictedTime))
 		if snap.complete || (snap.hasTotal && !filter.Ascending && snap.window <= s.recentCount) {
-			if snap.hasTotal && filter.Action == "" && snap.window > 0 && !filter.Ascending {
+			if snap.hasTotal && unfiltered && snap.window > 0 && !filter.Ascending {
 				snap.recent = s.latestCandidatesLocked(snap.window)
 			} else {
 				snap.recent = s.recentSnapshotLocked()
@@ -570,6 +584,7 @@ func (s *FileSink) loadIndex() error {
 	s.lastOrderBreak = indexed.lastOrderBreak
 	s.total = indexed.total
 	s.actionTotals = indexed.actionTotals
+	s.kindTotals = indexed.kindTotals
 	s.indexValid = true
 	return nil
 }
@@ -581,18 +596,21 @@ func (s *FileSink) noteEvictionLocked(timestamp time.Time) {
 }
 
 func (s *FileSink) indexEntryLocked(entry storage.LogEntry, size, slot int) {
+	kind := logEntryKind(&entry)
 	if s.segments != nil {
 		segment := &s.segments[slot]
 		if segment.actions == nil {
 			segment.actions = make(map[string]int64)
 		}
 		segment.actions[entry.Action]++
+		segment.kinds.add(kind)
 		if entry.Timestamp.After(segment.latest) {
 			segment.latest = entry.Timestamp
 		}
 	}
 	s.total++
 	s.actionTotals[entry.Action]++
+	s.kindTotals.add(kind)
 	if s.recentMax <= 0 || s.recentMaxBytes <= 0 {
 		s.noteEvictionLocked(entry.Timestamp)
 		return
@@ -817,8 +835,11 @@ func (s *FileSink) advanceIndexLocked() bool {
 		}
 	}
 
+	expired := &s.segments[s.maxBackups]
+	s.kindTotals.security -= expired.kinds.security
+	s.kindTotals.access -= expired.kinds.access
 	var dropped int64
-	for action, n := range s.segments[s.maxBackups].actions {
+	for action, n := range expired.actions {
 		dropped += n
 		s.actionTotals[action] -= n
 		if s.actionTotals[action] == 0 {
@@ -903,16 +924,30 @@ func normalizedLimit(limit int) int {
 	return limit
 }
 
-func simpleCountFilter(filter storage.LogFilter) bool {
-	return !hasTimeFilter(filter) && filter.SiteID == "" &&
-		filter.ClientIP == "" &&
-		filter.Category == "" &&
-		filter.TraceID == "" &&
-		filter.ID == "" &&
-		filter.Search == "" &&
-		filter.Kind == "" &&
-		!hasKeysetFilter(filter) &&
-		len(filter.Tags) == 0
+func (s *FileSink) indexedCountLocked(filter *storage.LogFilter) (int64, bool) {
+	if hasTimeFilter(*filter) || hasKeysetFilter(*filter) || filter.SiteID != "" ||
+		filter.ClientIP != "" || filter.Category != "" || filter.TraceID != "" ||
+		filter.ID != "" || filter.Search != "" || len(filter.Tags) != 0 {
+		return 0, false
+	}
+	if filter.Kind == "" {
+		if filter.Action != "" {
+			return s.actionTotals[filter.Action], true
+		}
+		return s.total, true
+	}
+	// Separate counts do not describe the intersection of action and kind.
+	if filter.Action != "" {
+		return 0, false
+	}
+	switch strings.ToLower(strings.TrimSpace(filter.Kind)) {
+	case "security":
+		return s.kindTotals.security, true
+	case "access":
+		return s.kindTotals.access, true
+	default:
+		return 0, false
+	}
 }
 
 func hasTimeFilter(filter storage.LogFilter) bool {
@@ -1373,6 +1408,11 @@ func compareLogFilterKey(entry storage.LogEntry, timestamp time.Time, id string)
 		}
 		return 0
 	}
+	// Without an ID the cursor covers the entire timestamp, including rows
+	// whose ID (or fallback trace ID) sorts after the empty string.
+	if id == "" {
+		return entry.Timestamp.Compare(timestamp)
+	}
 	return compareLogEntryKey(entry, timestamp, id)
 }
 
@@ -1404,35 +1444,28 @@ func logEntryKeyID(entry storage.LogEntry) string {
 	return entry.TraceID
 }
 
+// File and Loki filter decoded rows here. Keep the other sinks' query
+// predicates in sync so counts and page boundaries agree across backends.
 func matchesLogKind(entry storage.LogEntry, kind string) bool {
-	switch strings.ToLower(strings.TrimSpace(kind)) {
-	case "", "all":
-		return true
-	case "security":
-		return isSecurityLogEntry(entry)
-	case "access":
-		return isAccessLogEntry(entry)
-	default:
-		return false
+	kind = strings.ToLower(strings.TrimSpace(kind))
+	return kind == "" || kind == "all" || kind == logEntryKind(&entry)
+}
+
+func logEntryKind(entry *storage.LogEntry) string {
+	if entry.IsOriginCapacityRejection() {
+		return "access"
 	}
-}
-
-func isSecurityLogEntry(entry storage.LogEntry) bool {
-	action := strings.ToLower(strings.TrimSpace(entry.Action))
-	return entry.Category != "" || entry.DetectorID != "" || entry.Severity != "" ||
-		action == "block" || action == "challenge" || action == "log" || action == "monitor" ||
-		entry.StatusCode == 403 || entry.StatusCode == 429
-}
-
-func isAccessLogEntry(entry storage.LogEntry) bool {
-	if isSecurityLogEntry(entry) {
-		return false
+	if entry.Category != "" || entry.DetectorID != "" || entry.Severity != "" ||
+		entry.StatusCode == 403 || entry.StatusCode == 429 {
+		return "security"
 	}
 	switch strings.ToLower(strings.TrimSpace(entry.Action)) {
+	case "block", "challenge", "log", "monitor":
+		return "security"
 	case "", "pass", "cache_hit", "redirect":
-		return true
+		return "access"
 	default:
-		return false
+		return ""
 	}
 }
 

@@ -111,6 +111,23 @@ func TestTaggerNormalizesTags(t *testing.T) {
 	}
 }
 
+func TestBuildReputationProfilesCountsOriginCapacityOnlyAsTraffic(t *testing.T) {
+	profiles, err := BuildReputationProfiles(config.IPProtectionConfig{}, []storage.LogEntry{
+		{ClientIP: "198.51.100.7", Action: "error", Category: "origin_capacity"},
+		{ClientIP: "198.51.100.7", Action: "block", Category: "sqli"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(profiles) != 1 {
+		t.Fatalf("expected one profile, got %+v", profiles)
+	}
+	got := profiles[0].Stats
+	if got.Total != 2 || got.Blocked != 1 || got.ByType["sqli"] != 1 || len(got.ByType) != 1 {
+		t.Fatalf("unexpected traffic and threat counts: %+v", got)
+	}
+}
+
 func TestBuildReputationProfilesScoresThreats(t *testing.T) {
 	profiles, err := BuildReputationProfiles(config.IPProtectionConfig{
 		Blacklist: []string{"198.51.100.7"},
