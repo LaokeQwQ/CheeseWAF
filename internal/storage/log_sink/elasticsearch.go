@@ -244,6 +244,12 @@ func elasticsearchQuery(filter storage.LogFilter) map[string]any {
 	nonEmptyKeyword := func(field string) map[string]any {
 		return map[string]any{"wildcard": map[string]any{field: map[string]any{"value": "?*"}}}
 	}
+	capacityRejection := func() map[string]any {
+		return map[string]any{"bool": map[string]any{"filter": []map[string]any{
+			{"term": map[string]any{"action.keyword": "error"}},
+			{"term": map[string]any{"category.keyword": "origin_capacity"}},
+		}}}
+	}
 	switch strings.ToLower(strings.TrimSpace(filter.Kind)) {
 	case "security":
 		filters = append(filters, map[string]any{"bool": map[string]any{"should": []map[string]any{
@@ -252,9 +258,9 @@ func elasticsearchQuery(filter storage.LogFilter) map[string]any {
 			nonEmptyKeyword("severity.keyword"),
 			{"terms": map[string]any{"action.keyword": []string{"block", "challenge", "log", "monitor"}}},
 			{"terms": map[string]any{"status_code": []int{403, 429}}},
-		}, "minimum_should_match": 1}})
+		}, "minimum_should_match": 1, "must_not": []map[string]any{capacityRejection()}}})
 	case "access":
-		filters = append(filters, map[string]any{"bool": map[string]any{
+		ordinaryAccess := map[string]any{"bool": map[string]any{
 			"filter": []map[string]any{
 				{"terms": map[string]any{"action.keyword": []string{"", "pass", "cache_hit", "redirect"}}},
 			},
@@ -264,6 +270,10 @@ func elasticsearchQuery(filter storage.LogFilter) map[string]any {
 				nonEmptyKeyword("severity.keyword"),
 				{"terms": map[string]any{"status_code": []int{403, 429}}},
 			},
+		}}
+		filters = append(filters, map[string]any{"bool": map[string]any{
+			"should":               []map[string]any{ordinaryAccess, capacityRejection()},
+			"minimum_should_match": 1,
 		}})
 	case "", "all":
 	default:

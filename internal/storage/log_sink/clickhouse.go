@@ -209,11 +209,13 @@ func clickHouseWhere(filter storage.LogFilter) string {
 		needle := clickHouseStringLiteral(search)
 		clauses = append(clauses, fmt.Sprintf("positionCaseInsensitive(concat(id, ' ', trace_id, ' ', site_id, ' ', client_ip, ' ', method, ' ', uri, ' ', action, ' ', detector_id, ' ', category, ' ', severity, ' ', message, ' ', payload, ' ', user_agent, ' ', country), %s) > 0", needle))
 	}
+	const capacityRejection = `(ifNull(action,'') = 'error' AND ifNull(category,'') = 'origin_capacity')`
 	switch strings.ToLower(strings.TrimSpace(filter.Kind)) {
 	case "security":
-		clauses = append(clauses, `(category != '' OR detector_id != '' OR severity != '' OR lower(action) IN ('block','challenge','log','monitor') OR status_code IN (403,429))`)
+		clauses = append(clauses, `(category != '' OR detector_id != '' OR severity != '' OR lower(action) IN ('block','challenge','log','monitor') OR status_code IN (403,429))`, "NOT "+capacityRejection)
 	case "access":
-		clauses = append(clauses, `(category = '' AND detector_id = '' AND severity = '' AND lower(action) IN ('','pass','cache_hit','redirect') AND status_code NOT IN (403,429))`)
+		const ordinaryAccess = `(category = '' AND detector_id = '' AND severity = '' AND lower(action) IN ('','pass','cache_hit','redirect') AND status_code NOT IN (403,429))`
+		clauses = append(clauses, "("+ordinaryAccess+" OR "+capacityRejection+")")
 	case "", "all":
 	default:
 		clauses = append(clauses, "0")
