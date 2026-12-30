@@ -1546,25 +1546,7 @@ func startRemoteWrite(ctx context.Context, cfg *config.Config, store storage.Sto
 					"data": dirSizes.size(cfg.Setup.DataDir, now),
 					"logs": dirSizes.size(filepath.Dir(cfg.Logging.Output.File.Path), now),
 				}
-				var snapshot monitor.Snapshot
-				// Prefer the sink's exact Count contract for aggregate counters. This
-				// avoids turning a bounded sample into a misleading full-corpus metric.
-				if requests, blocked, challenges, ok := exactMonitorLogTotals(ctx, sink); ok {
-					snapshot = monitor.Collect(startedAt, len(cfg.Sites), nil, diskUsage)
-					snapshot.Requests = intFromMonitorTotal(requests)
-					snapshot.Blocked = intFromMonitorTotal(blocked)
-					snapshot.Challenges = intFromMonitorTotal(challenges)
-				} else {
-					var logs []storage.LogEntry
-					if sink == nil {
-						log.Printf("monitor collection: log sink is unavailable")
-					} else if queried, _, err := sink.Query(ctx, storage.LogFilter{Limit: 1000}); err != nil {
-						log.Printf("monitor collection: log sink query failed: %v", err)
-					} else {
-						logs = queried
-					}
-					snapshot = monitor.Collect(startedAt, len(cfg.Sites), logs, diskUsage)
-				}
+				snapshot := collectScheduledSnapshot(ctx, sink, alerter, startedAt, len(cfg.Sites), diskUsage)
 				if err := writer.Push(ctx, snapshot); err != nil {
 					log.Printf("monitor collection: remote write failed: %v", err)
 				}
@@ -1579,6 +1561,29 @@ func startRemoteWrite(ctx context.Context, cfg *config.Config, store storage.Sto
 			}
 		}
 	}()
+}
+
+func collectScheduledSnapshot(ctx context.Context, sink storage.LogSink, alerter *monitor.Alerter, startedAt time.Time, sites int, diskUsage map[string]int64) monitor.Snapshot {
+	requests, blocked, challenges, exact := exactMonitorLogTotals(ctx, sink)
+	// Only sample on the exact-totals path if a rule needs it. Otherwise
+	// the fallback sample already supplies both counters and rule inputs.
+	var logs []storage.LogEntry
+	if !exact || alerter.NeedsLogSample() {
+		if sink == nil {
+			log.Printf("monitor collection: log sink is unavailable")
+		} else if queried, _, err := sink.Query(ctx, storage.LogFilter{Limit: monitor.LogSampleLimit}); err != nil {
+			log.Printf("monitor collection: log sink query failed: %v", err)
+		} else {
+			logs = queried
+		}
+	}
+	snapshot := monitor.Collect(startedAt, sites, logs, diskUsage)
+	if exact {
+		snapshot.Requests = intFromMonitorTotal(requests)
+		snapshot.Blocked = intFromMonitorTotal(blocked)
+		snapshot.Challenges = intFromMonitorTotal(challenges)
+	}
+	return snapshot
 }
 
 func exactMonitorLogTotals(ctx context.Context, sink storage.LogSink) (requests, blocked, challenges int64, ok bool) {

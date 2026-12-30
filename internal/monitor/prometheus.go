@@ -15,6 +15,12 @@ import (
 	"github.com/LaokeQwQ/CheeseWAF/internal/storage"
 )
 
+const (
+	// LogSampleLimit bounds the shared recent sample used by scrapes and scheduled collection.
+	LogSampleLimit                 = 1000
+	originCapacityRejectionsMetric = "cheesewaf_origin_capacity_rejections_recent"
+)
+
 type Snapshot struct {
 	GeneratedAt   time.Time        `json:"generated_at"`
 	UptimeSeconds int64            `json:"uptime_seconds"`
@@ -29,6 +35,9 @@ type Snapshot struct {
 	StatusCodes   map[int]int      `json:"status_codes"`
 	Categories    map[string]int   `json:"categories"`
 	DiskUsage     map[string]int64 `json:"disk_usage"`
+
+	// Absent without a log sample, e.g. when only exact totals were collected.
+	OriginCapacityRejectionsRecent *int `json:"origin_capacity_rejections_recent,omitempty"`
 }
 
 func Collect(startedAt time.Time, sites int, logs []storage.LogEntry, diskUsage map[string]int64) Snapshot {
@@ -46,6 +55,7 @@ func Collect(startedAt time.Time, sites int, logs []storage.LogEntry, diskUsage 
 		Categories:    map[string]int{},
 		DiskUsage:     diskUsage,
 	}
+	capacityRejections := 0
 	for _, entry := range logs {
 		snapshot.Requests++
 		if entry.Action == "block" {
@@ -57,9 +67,14 @@ func Collect(startedAt time.Time, sites int, logs []storage.LogEntry, diskUsage 
 		if entry.StatusCode != 0 {
 			snapshot.StatusCodes[entry.StatusCode]++
 		}
-		if entry.Category != "" {
+		if entry.IsOriginCapacityRejection() {
+			capacityRejections++
+		} else if entry.Category != "" {
 			snapshot.Categories[entry.Category]++
 		}
+	}
+	if len(logs) > 0 {
+		snapshot.OriginCapacityRejectionsRecent = &capacityRejections
 	}
 	return snapshot
 }
@@ -77,6 +92,9 @@ func RenderPrometheus(snapshot Snapshot) []byte {
 	writeMetric(&buf, "cheesewaf_requests_total", "Observed access log events.", float64(snapshot.Requests), nil)
 	writeMetric(&buf, "cheesewaf_blocked_total", "Blocked access log events.", float64(snapshot.Blocked), nil)
 	writeMetric(&buf, "cheesewaf_challenges_total", "Challenge access log events.", float64(snapshot.Challenges), nil)
+	if n := snapshot.OriginCapacityRejectionsRecent; n != nil {
+		writeMetric(&buf, originCapacityRejectionsMetric, "Requests rejected at the origin concurrency limit in the recent log sample.", float64(*n), nil)
+	}
 	// P0-2: without this counter, access-log events that the sink failed to
 	// persist disappear silently — the WAF looks healthy while losing data.
 	writeMetric(&buf, "cheesewaf_logs_dropped_total", "Access-log events the configured sink could not persist.", float64(storage.ProcessLogWriteFailures()), nil)
@@ -146,6 +164,9 @@ func Values(snapshot Snapshot) map[string]float64 {
 		"cheesewaf_challenges_total":                float64(snapshot.Challenges),
 		"cheesewaf_logs_dropped_total":              float64(storage.ProcessLogWriteFailures()),
 		"cheesewaf_waf_budget_exhausted_pass_total": float64(engine.ProcessBudgetExhaustedPass()),
+	}
+	if n := snapshot.OriginCapacityRejectionsRecent; n != nil {
+		values[originCapacityRejectionsMetric] = float64(*n)
 	}
 	intelMetrics := intel.ProcessMetrics()
 	values["cheesewaf_intel_imports_total:result=ok"] = float64(intelMetrics.ImportsOK)

@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"bytes"
 	"strings"
 	"testing"
 	"time"
@@ -26,6 +27,27 @@ func TestRenderPrometheusIncludesCoreMetrics(t *testing.T) {
 	}
 	if !strings.Contains(out, "cheesewaf_logs_dropped_total 1") {
 		t.Fatalf("expected log failure metric, output:\n%s", out)
+	}
+}
+
+func TestOriginCapacityGaugeDistinguishesNoSampleFromZero(t *testing.T) {
+	const metric = "cheesewaf_origin_capacity_rejections_recent"
+	totalsOnly := Collect(time.Now(), 1, nil, nil)
+	if _, ok := Values(totalsOnly)[metric]; ok || strings.Contains(string(RenderPrometheus(totalsOnly)), metric) {
+		t.Fatal("no sample must not report zero rejections")
+	}
+	sampled := Collect(time.Now(), 1, []storage.LogEntry{
+		{Action: "error", Category: "proxy_error", StatusCode: 503},
+		{Action: "block", Category: "origin_capacity", StatusCode: 403},
+	}, nil)
+	if n, ok := Values(sampled)[metric]; !ok || n != 0 || !strings.Contains(string(RenderPrometheus(sampled)), "\n"+metric+" 0\n") {
+		t.Fatalf("expected a zero gauge for a sample without capacity errors: %+v", sampled)
+	}
+	if bytes.Contains(encodeRemoteWrite(totalsOnly), []byte(metric)) || !bytes.Contains(encodeRemoteWrite(sampled), []byte(metric)) {
+		t.Fatal("remote write must omit the absent gauge and include a sampled zero")
+	}
+	if sampled.Categories["origin_capacity"] != 1 || sampled.Blocked != 1 {
+		t.Fatalf("a same-named rule hit must still count: %+v", sampled)
 	}
 }
 

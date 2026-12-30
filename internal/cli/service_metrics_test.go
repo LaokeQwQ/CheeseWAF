@@ -2,9 +2,13 @@ package cli
 
 import (
 	"context"
+	"errors"
 	"math"
 	"testing"
+	"time"
 
+	"github.com/LaokeQwQ/CheeseWAF/internal/config"
+	"github.com/LaokeQwQ/CheeseWAF/internal/monitor"
 	"github.com/LaokeQwQ/CheeseWAF/internal/storage"
 )
 
@@ -54,6 +58,83 @@ func (*queryOnlyMonitorSink) Query(context.Context, storage.LogFilter) ([]storag
 }
 func (*queryOnlyMonitorSink) Flush(context.Context) error { return nil }
 func (*queryOnlyMonitorSink) Close() error                { return nil }
+
+type scheduledMonitorSink struct {
+	queryOnlyMonitorSink
+	exact    bool
+	queryErr error
+	queries  []storage.LogFilter
+}
+
+func (s *scheduledMonitorSink) LogTotals(context.Context) (storage.LogTotals, bool, error) {
+	return storage.LogTotals{Requests: 2501, Blocked: 1200, Challenges: 801}, s.exact, nil
+}
+
+func (s *scheduledMonitorSink) Query(_ context.Context, filter storage.LogFilter) ([]storage.LogEntry, int64, error) {
+	s.queries = append(s.queries, filter)
+	return []storage.LogEntry{
+		{Action: "error", Category: "origin_capacity", StatusCode: 503},
+		{Action: "block", Category: "sqli", StatusCode: 403},
+	}, 2501, s.queryErr
+}
+
+func TestCollectScheduledSnapshotForOriginCapacityAlerts(t *testing.T) {
+	const metric = "cheesewaf_origin_capacity_rejections_recent"
+	capacity := config.AlertRuleConfig{ID: "capacity", Enabled: true, Metric: metric, Operator: ">", Threshold: 0}
+	disabled := capacity
+	disabled.Enabled = false
+	ordinary := config.AlertRuleConfig{ID: "traffic", Enabled: true, Metric: "cheesewaf_requests_total", Operator: ">", Threshold: 10000}
+	for _, tc := range []struct {
+		name          string
+		exact         bool
+		alertsEnabled bool
+		rules         []config.AlertRuleConfig
+		queryErr      error
+		wantQueries   int
+		wantGauge     bool
+		wantAlert     bool
+	}{
+		{name: "engine disabled", exact: true, rules: []config.AlertRuleConfig{capacity}},
+		{name: "rule disabled", exact: true, alertsEnabled: true, rules: []config.AlertRuleConfig{disabled}},
+		{name: "ordinary rule", exact: true, alertsEnabled: true, rules: []config.AlertRuleConfig{ordinary}},
+		{name: "exact and sampled", exact: true, alertsEnabled: true, rules: []config.AlertRuleConfig{ordinary, capacity}, wantQueries: 1, wantGauge: true, wantAlert: true},
+		{name: "failed sample with partial data", exact: true, alertsEnabled: true, rules: []config.AlertRuleConfig{capacity}, queryErr: errors.New("unavailable"), wantQueries: 1},
+		{name: "fallback shares one sample", alertsEnabled: true, rules: []config.AlertRuleConfig{capacity}, wantQueries: 1, wantGauge: true, wantAlert: true},
+		{name: "fallback with remote write only", wantQueries: 1, wantGauge: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &scheduledMonitorSink{exact: tc.exact, queryErr: tc.queryErr}
+			alerter := monitor.NewAlerter(config.AlertEngineConfig{Enabled: tc.alertsEnabled, Rules: tc.rules})
+			got := collectScheduledSnapshot(t.Context(), sink, alerter, time.Now(), 1, nil)
+			if len(sink.queries) != tc.wantQueries {
+				t.Fatalf("queries = %+v, want %d", sink.queries, tc.wantQueries)
+			}
+			for _, q := range sink.queries {
+				if q.Limit != monitor.LogSampleLimit || q.Kind != "" || q.Action != "" || q.SiteID != "" || q.Category != "" {
+					t.Fatalf("expected one bounded all-traffic sample: %+v", q)
+				}
+			}
+			requests, blocked, challenges := 2, 1, 0
+			if tc.exact {
+				requests, blocked, challenges = 2501, 1200, 801
+			}
+			if got.Requests != requests || got.Blocked != blocked || got.Challenges != challenges {
+				t.Fatalf("unexpected totals: %+v", got)
+			}
+			if value, ok := monitor.Values(got)[metric]; ok != tc.wantGauge || (ok && value != 1) {
+				t.Fatalf("capacity metric = %v, present=%t", value, ok)
+			}
+			alerts := alerter.Evaluate(got)
+			if tc.wantAlert {
+				if len(alerts) != 1 || alerts[0].RuleID != "capacity" || alerts[0].Value != 1 {
+					t.Fatalf("expected one capacity alert, got %+v", alerts)
+				}
+			} else if len(alerts) != 0 {
+				t.Fatalf("unexpected alerts: %+v", alerts)
+			}
+		})
+	}
+}
 
 func TestExactMonitorLogTotalsRejectsInconsistentCounts(t *testing.T) {
 	for _, tc := range []struct {
