@@ -74,13 +74,18 @@ func TestMetricsUsesExactTotalsAndBoundedSampleDimensions(t *testing.T) {
 		`cheesewaf_status_total{code="403"} 3`,
 		`cheesewaf_attack_category_total{category="exposure"} 1`,
 		`cheesewaf_attack_category_total{category="protocol_enforcement"} 1`,
-		`cheesewaf_attack_category_total{category="origin_capacity"} 1`,
+		`cheesewaf_status_total{code="503"} 1`,
+		"# TYPE cheesewaf_origin_capacity_rejections_recent gauge\n",
+		"\ncheesewaf_origin_capacity_rejections_recent 1\n",
 		`cheesewaf_attack_category_total{category="xss"} 1`,
 		`cheesewaf_attack_category_total{category="other"} 1`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("metrics missing %q:\n%s", want, body)
 		}
+	}
+	if strings.Contains(body, `cheesewaf_attack_category_total{category="origin_capacity"}`) {
+		t.Fatalf("origin capacity rejection counted as an attack:\n%s", body)
 	}
 	if strings.Contains(body, "tenant-90210") || strings.Contains(body, `code="9001"`) {
 		t.Fatalf("metrics exposed an unbounded category or invalid status code:\n%s", body)
@@ -154,7 +159,10 @@ func (s *groupedMonitorSink) Count(ctx context.Context, f storage.LogFilter) (in
 func TestMonitorEndpointsUseOneGroupAndOneSample(t *testing.T) {
 	sink := &groupedMonitorSink{
 		countingLogSink: countingLogSink{
-			items:  []storage.LogEntry{{Action: "block", StatusCode: 403, Category: "xss"}},
+			items: []storage.LogEntry{
+				{Action: "block", StatusCode: 403, Category: "xss"},
+				{Action: "error", StatusCode: 503, Category: "origin_capacity"},
+			},
 			totals: map[string]int64{"": 900, "block": 500, "challenge": 200},
 		},
 		group: storage.LogTotals{Requests: 2000, Blocked: 400, Challenges: 60}, supported: true,
@@ -175,10 +183,14 @@ func TestMonitorEndpointsUseOneGroupAndOneSample(t *testing.T) {
 	if got.Requests != 2000 || got.Blocked != 400 || got.Challenges != 60 || got.StatusCodes[403] != 1 || got.Categories["xss"] != 1 {
 		t.Fatalf("summary did not separate totals from sample dimensions: %+v", got)
 	}
+	if got.OriginCapacityRejectionsRecent == nil || *got.OriginCapacityRejectionsRecent != 1 || got.StatusCodes[503] != 1 || len(got.Categories) != 1 {
+		t.Fatalf("unexpected capacity sample: %+v", got)
+	}
 	rec := httptest.NewRecorder()
 	h.Metrics(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	for name, want := range map[string]int{
-		"cheesewaf_requests_total": 2000, "cheesewaf_blocked_total": 400, "cheesewaf_challenges_total": 60,
+		"cheesewaf_origin_capacity_rejections_recent": 1,
+		"cheesewaf_requests_total":                    2000, "cheesewaf_blocked_total": 400, "cheesewaf_challenges_total": 60,
 	} {
 		if response.Data.Metrics[name] != float64(want) || !strings.Contains(rec.Body.String(), name+" "+strconv.Itoa(want)+"\n") {
 			t.Errorf("expected %s=%d in both summary metrics and scrape", name, want)

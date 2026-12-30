@@ -24,6 +24,7 @@ const (
 var prometheusMetricCategories = map[string]struct{}{
 	"apisec": {}, "bot": {}, "custom_rule": {}, "detection_budget": {},
 	"exposure": {}, "ip_access": {}, "lfi": {}, "log4shell": {}, "nosqli": {},
+	// Collect already separates capacity errors. Keep same-named rule hits.
 	"origin_capacity": {}, "protocol_enforcement": {},
 	"proxy_error": {}, "ratelimit": {}, "rce": {}, "request_too_large": {},
 	"response": {}, "shellshock": {}, "sqli": {}, "ssrf": {}, "ssti": {},
@@ -127,9 +128,10 @@ func (h *Handler) monitorSnapshot(r *http.Request) monitor.Snapshot {
 
 func (h *Handler) monitorSnapshotFromContext(ctx context.Context) monitor.Snapshot {
 	// Use the same grouped read as remote write. The single bounded sample
-	// supplies status/category dimensions and all three totals on fallback.
+	// supplies status/category dimensions, the capacity gauge and, only on
+	// fallback, all three totals.
 	totals, supported, err := storage.ReadLogTotals(ctx, h.Sink)
-	logs := h.queryLogsFromContext(ctx, storage.LogFilter{Limit: 1000})
+	logs := h.queryLogsFromContext(ctx, storage.LogFilter{Limit: monitor.LogSampleLimit})
 	cfg := h.currentConfig()
 	snapshot := monitor.Collect(h.StartedAt, len(cfg.Sites), logs, map[string]int64{
 		"data": h.cachedDirSize(cfg.Setup.DataDir),

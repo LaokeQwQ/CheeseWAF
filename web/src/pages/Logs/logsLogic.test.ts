@@ -30,6 +30,20 @@ describe('logsLogic classification', () => {
     expect(isSecurityEvent(entry({ action: 'pass', status_code: 200 }))).toBe(false);
   });
 
+  it('only sends the exact capacity rejection to access logs, not same-category rule hits or other errors', () => {
+    const category = 'origin_capacity';
+    const rejection = entry({ action: 'error', category, severity: 'info', status_code: 503 });
+    const rules = [
+      entry({ action: 'block', category }),
+      entry({ action: 'challenge', category }),
+      entry({ action: 'error', category: 'proxy_error', status_code: 503 }),
+    ];
+    const rows = [rejection, ...rules];
+    expect(filterLogs(rows, { viewMode: 'access', search: '' })).toEqual([rejection]);
+    expect(filterLogs(rows, { viewMode: 'security', search: '' })).toEqual(rules);
+    expect(filterLogs(rows, { viewMode: 'all', search: '' })).toEqual(rows);
+  });
+
   it('access mode excludes security events even if action is pass with category', () => {
     const security = entry({ category: 'xss', action: 'log' });
     const access = entry({ action: 'pass', status_code: 200 });

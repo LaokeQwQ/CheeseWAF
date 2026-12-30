@@ -11,7 +11,7 @@ COPY cmd ./cmd
 COPY internal ./internal
 ARG TARGETOS
 ARG TARGETARCH
-ARG VERSION=0.4.7
+ARG VERSION=0.4.8
 ARG COMMIT=unknown
 ARG BUILD_TIME=unknown
 ARG CHANNEL=container

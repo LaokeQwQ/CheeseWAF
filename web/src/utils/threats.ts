@@ -1,5 +1,6 @@
 import { Activity, Bot, Code2, Database, DoorOpen, FileWarning, Fingerprint, Gauge, Globe, Network, Shield, ShieldAlert, ShieldCheck, Terminal, type LucideIcon } from 'lucide-react';
 import type { Translator } from '@/i18n';
+import type { LogEntry } from '../types/api';
 import { displayCategory } from './display';
 
 const threatCategoryIcons: Record<string, LucideIcon> = {
@@ -44,7 +45,6 @@ const nonThreatCategoryKeys = new Set([
   'detection_incomplete',
   'health',
   'normal',
-  'origin_capacity',
   'other',
   'pass',
   'proxy_error',
@@ -67,6 +67,11 @@ export function threatLabel(value: string, t: Translator) {
   const category = normalizeThreatCategory(value);
   const localized = Object.hasOwn(Object.prototype, category) ? t('securityCategories.unknown') : displayCategory(category, t);
   return category && localized === t('securityCategories.unknown') ? category.replaceAll('_', ' ') : localized;
+}
+
+// Match storage.LogEntry.IsOriginCapacityRejection: rules may use the same category.
+export function isOriginCapacityRejection(entry: LogEntry) {
+  return entry.action === 'error' && entry.category === 'origin_capacity';
 }
 
 export function isThreatCategory(value?: string) {

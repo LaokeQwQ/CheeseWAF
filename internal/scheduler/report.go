@@ -410,7 +410,7 @@ func SummarizeSecurityLogsContext(ctx context.Context, logPath, period string, n
 				topDetectors.Add(entry.DetectorID)
 			}
 		}
-		if isHighRiskReportEvent(action, severity) {
+		if securityEvent && isHighRiskReportEvent(action, severity) {
 			summary.RecentHighRisk = addRecentHighRisk(summary.RecentHighRisk, reportEventFromLog(entry, action, severity), reportRecentRiskLimit)
 		}
 	}
@@ -618,6 +618,9 @@ func isHighRiskReportEvent(action, severity string) bool {
 }
 
 func isSecurityReportEntry(entry storage.LogEntry, action string) bool {
+	if entry.IsOriginCapacityRejection() {
+		return false
+	}
 	if action != "pass" && action != "cache_hit" && action != "redirect" {
 		return true
 	}

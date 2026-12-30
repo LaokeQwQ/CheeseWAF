@@ -23,6 +23,7 @@ import (
 	"github.com/LaokeQwQ/CheeseWAF/internal/netguard"
 	"github.com/LaokeQwQ/CheeseWAF/internal/realtime"
 	"github.com/LaokeQwQ/CheeseWAF/internal/storage"
+	"github.com/LaokeQwQ/CheeseWAF/internal/storage/log_sink"
 	"github.com/go-chi/chi/v5"
 )
 
@@ -342,7 +343,7 @@ func TestAIModelsCanUseUnsavedOpenAIConfig(t *testing.T) {
 		gotPath = r.URL.Path
 		gotAuthorization = r.Header.Get("Authorization")
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"data":[{"id":"deepseek-chat","owned_by":"test"},{"id":"gpt-4o-mini","owned_by":"openai"}]}`))
+		_, _ = w.Write([]byte(`{"data":[{"id":"catalog-alpha","owned_by":"test-alpha"},{"id":"catalog-beta","owned_by":"test-beta"}]}`))
 	}))
 	defer upstream.Close()
 
@@ -383,7 +384,7 @@ func TestAIModelsCanUseUnsavedOpenAIConfig(t *testing.T) {
 	if err := json.NewDecoder(recorder.Body).Decode(&response); err != nil {
 		t.Fatalf("decode response: %v", err)
 	}
-	if response.Data.Total != 2 || response.Data.Items[0].ID != "deepseek-chat" {
+	if response.Data.Total != 2 || response.Data.Items[0].ID != "catalog-alpha" {
 		t.Fatalf("unexpected model response: %+v", response.Data)
 	}
 }
@@ -574,6 +575,40 @@ func TestAnalyzeEventsAppliesTimeRange(t *testing.T) {
 	}
 	if !sink.filter.StartTime.Equal(start) || !sink.filter.EndTime.Equal(end) || sink.filter.Limit != 20 {
 		t.Fatalf("unexpected log filter: %+v", sink.filter)
+	}
+}
+
+func TestAIEventSelectionFiltersCapacityBeforeLimit(t *testing.T) {
+	sink, err := log_sink.NewFileSink(filepath.Join(t.TempDir(), "access.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sink.Close()
+	now := time.Now().UTC()
+	for _, entry := range []storage.LogEntry{
+		{ID: "rule", Timestamp: now.Add(-time.Second), Action: "block", Category: "origin_capacity", StatusCode: 403},
+		{ID: "busy", Timestamp: now, Action: "error", Category: "origin_capacity", StatusCode: 503},
+	} {
+		if err := sink.Write(t.Context(), &entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h := New(Options{Config: ptrConfig(config.Default()), Sink: sink})
+	for path, run := range map[string]http.HandlerFunc{
+		"/api/ai/events/analyze":        h.AnalyzeEvents,
+		"/api/ai/events/analyze/stream": h.AnalyzeEventsStream,
+	} {
+		w := httptest.NewRecorder()
+		run(w, httptest.NewRequest(http.MethodPost, path, strings.NewReader(`{"limit":1}`)))
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"log_id":"rule"`) || strings.Contains(w.Body.String(), `"log_id":"busy"`) {
+			t.Errorf("%s: expected only the rule hit, got %d %s", path, w.Code, w.Body.String())
+		}
+	}
+
+	r := withAIApprovalClaims(httptest.NewRequest(http.MethodPost, "/api/ai/assistant", nil), "reader", "session", "admin")
+	reply, err := h.runAssistantAgent(r.Context(), aiAssistantPayload{Message: "hello", Limit: 1}, nil)
+	if err != nil || !reflect.DeepEqual(reply.LogIDs, []string{"rule"}) {
+		t.Fatalf("local assistant: expected only the rule hit, got %+v err=%v", reply, err)
 	}
 }
 

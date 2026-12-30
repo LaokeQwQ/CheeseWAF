@@ -38,6 +38,25 @@ func TestDecodeEventAcceptsLegacyAndV1(t *testing.T) {
 	if ev, err := DecodeEvent(wire(full)); err != nil || ev.Metadata.RuleFamily != "auth" {
 		t.Fatalf("full payload: %v", err)
 	}
+	// Keep the wire boundary aligned with the store's v1 schema, including
+	// the distinction between a full event and a reduced legacy payload.
+	refs := make([]string, 65)
+	for i := range refs {
+		refs[i] = "evidence:" + strconv.Itoa(i)
+	}
+	original := full["evidence_refs"]
+	for _, n := range []int{0, 1, 64, 65} {
+		full["evidence_refs"] = refs[:n]
+		got, err := DecodeEvent(wire(full))
+		if n == 0 || n == 65 {
+			if err != errInvalidEvent {
+				t.Fatalf("expected %d references to be rejected, got %v", n, err)
+			}
+		} else if err != nil || !slices.Equal(got.EvidenceRefs, refs[:n]) {
+			t.Fatalf("expected %d intact references, got %d: %v", n, len(got.EvidenceRefs), err)
+		}
+	}
+	full["evidence_refs"] = original
 	for field, value := range map[string]any{
 		"event_id": "id?secret", "source_instance_ref": "bad..id", "stream_ref": "", "site_ref": "site\nsecret", "tenant_ref": "tenant\x00ref",
 		"sequence": 0, "count": 0, "window_seconds": 86401, "api_version": "wrong", "observed_at": "invalid",

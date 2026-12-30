@@ -96,6 +96,18 @@ describe('Overview aggregation', () => {
     expect(result.events.map((item) => item.category)).toEqual(['rce', 'ssrf', 'lfi', 'bot', 'xss', 'sqli']);
   });
 
+  it('retains capacity errors in traffic, but only counts rule hits in the threat mix', () => {
+    const category = 'origin_capacity';
+    const result = aggregate([
+      request(end, { category, action: 'error', status_code: 503, latency: 2_000_000 }),
+      request(end - 1, { category, action: 'block', status_code: 403 }),
+      request(end - 2, { category, action: 'challenge' }),
+    ]);
+    expect(result).toMatchObject({ requests: 3, blocked: 1, threats: 2, latency: '2.0', mix: [{ category, count: 2 }] });
+    expect(result.points.reduce((total, point) => total + point.count, 0)).toBe(3);
+    expect(result.events.map(({ action }) => action)).toEqual(['block', 'challenge']);
+  });
+
   it('keeps a genuine quiet interval distinct from a capped interval', () => {
     const quiet = aggregate([]);
     expect(quiet).toMatchObject({ total: 0, sampled: false, blocked: 0, requests: 0, mix: [] });

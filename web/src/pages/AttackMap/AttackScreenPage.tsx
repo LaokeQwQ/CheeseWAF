@@ -11,7 +11,7 @@ import { useAppStore } from '../../stores';
 import { resolveTheme } from '../../themes';
 import type { LogEntry } from '../../types/api';
 import { displayCategory, displayCountry, displaySeverity } from '../../utils/display';
-import { aggregateRegions, buildCountryLevelMap, type AttackRegion, type ProtectedTarget, type ThreatLevel } from './attackMapData';
+import { aggregateRegions, buildCountryLevelMap, isAttackEntry, type AttackRegion, type ProtectedTarget, type ThreatLevel } from './attackMapData';
 import { loadGaodeWorldCollection } from './worldBoundaries';
 import '../../styles/attack-map.css';
 import { useAttackMapFeed } from './useAttackMapFeed';
@@ -395,11 +395,6 @@ function filterEntriesByTimeline(entries: LogEntry[], percent: number) {
     const time = Date.parse(entry.timestamp);
     return !Number.isFinite(time) || time <= cutoff;
   });
-}
-
-function isAttackEntry(entry: LogEntry) {
-  const action = String(entry.action ?? '').toLowerCase();
-  return Boolean(entry.category || action === 'block' || action === 'challenge' || entry.status_code === 403 || entry.status_code === 429);
 }
 
 function overallThreatLevel(regions: AttackRegion[]): ThreatLevel {

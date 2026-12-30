@@ -7,9 +7,8 @@
 <p align="center"><em>You hold the keys. AI keeps the cheese.</em></p>
 
 <p align="center">
-  Intelligent Web Application Firewall powered by <strong>ALAP</strong><br>
-  <strong>Self-hosted · Lightweight · High-concurrency</strong><br>
-  Sub-millisecond inline mitigation paired with autonomous out-of-band threat review
+  <strong>Self-hosted web application firewall</strong><br>
+  Local request inspection with optional background model review (ALAP)
 </p>
 
 <p align="center">
@@ -50,44 +49,32 @@
 
 ## Why CheeseWAF
 
-Modern Web security solutions usually force teams into painful tradeoffs:
-1. **Traditional Regex WAFs (e.g., ModSecurity / CRS)**: Maintaining thousands of regular expressions is tedious. Attackers bypass signatures using character case variations, malformed encodings, or SQL comments. False positives are frequent, forcing operators to constantly tune exception lists.
-2. **Synchronous LLM WAFs**: Routing every HTTP request to an LLM adds 500 ms to 2 s of latency to each response, burns API token budgets, and risks full outages whenever external endpoints experience latency spikes.
-3. **Heavy Container Stacks (e.g., SafeLine / 雷池)**: Requiring 5 to 10 Docker containers (Tengine, Postgres, Redis, management daemons) consuming 1 to 2 GB+ of RAM, which quickly overburdens budget cloud instances and small VPSs.
-4. **Commercial Cloud WAFs (e.g., Cloudflare / Cloud Provider WAFs)**: All traffic must route through third-party infrastructure, raising privacy, data residency, and compliance concerns. Bandwidth billing is unpredictable, and air-gapped operation is impossible.
-
-CheeseWAF takes a balanced approach: **an in-process AST semantic parser provides sub-millisecond inline blocking, while an out-of-band LLM auto-pilot (ALAP) reviews ambiguous samples in the background and synthesizes persistent custom rules without adding latency to live requests.**
+CheeseWAF checks requests against each site’s policy without waiting for a model. You can run it as a reverse proxy or keep your existing gateway and send inspection requests through `adapterd`.
 
 ### Comparison Overview
 
-| Dimension | Regex WAF (e.g., ModSecurity) | Synchronous LLM WAF | Heavy Container Stack | Commercial Cloud WAF | CheeseWAF |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **Detection Engine** | Regex pattern matching | Synchronous LLM per request | Regex + statistical analysis | Signature sets + threat feed | **AST syntax analysis + Async LLM Auto-Pilot (ALAP)** |
-| **Inline Latency Added** | 1–10 ms | **500–2000 ms** (high) | 2–15 ms | Dependent on CDN routing | **Typically sub-millisecond** (benchmark-dependent; no model wait) |
-| **API / Token Cost** | None | Extremely high (all traffic) | None | Bandwidth & tier billing | **Low** (reviews only ambiguous samples out-of-band) |
-| **Evasion & False Positives** | Easily bypassed by encodings | Prone to hallucinations | Complex rule maintenance | Vendor-dependent updates | **Parses syntax trees to reduce signature-style bypasses; benchmark FPR varies by corpus** |
-| **Footprint & Deployment** | Requires custom Nginx build | External API dependency | 5–10 containers, 1–2 GB+ RAM | Cloud-only | **One Go binary plus static Web assets (or one container), embedded SQLite, external stores optional** |
-| **Architectural Disruption** | Bound to web server | Modifies primary traffic path | Replaces primary gateway | DNS / reverse proxy takeover | **Runs as standalone reverse proxy or sidecar via `adapterd`** |
-| **Data Privacy & Compliance** | Local | Full traffic sent to external API | Local | Traffic traverses public cloud | **100% on-premises; optional private self-hosted LLM** |
-| **Air-gapped Environments** | Supported | Not supported (requires cloud API) | Partially supported | Not supported | **Fully supported with offline Ed25519 CRP verification** |
+| Deployment | Who forwards traffic? | What to check before rollout |
+| :--- | :--- | :--- |
+| [Standalone reverse proxy](#quick-start) | CheeseWAF forwards allowed requests to the origin. | Configure the site domain and upstream address. Set the per-site origin concurrency limit according to upstream capacity. |
+| [Gateway adapter](#gateways--adapters) | Your gateway asks `adapterd` for a decision and handles forwarding itself. | Verify which fields the gateway sends for inspection. The NGINX example below omits the request body. |
+
+Before enabling blocking, try [level 0](#paranoia-levels) to log semantic matches. Use representative requests from your site to check for false positives and measure latency. Other controls, such as rate limits, still follow their own settings.
 
 ---
 
 ## Core Mechanism
 
-CheeseWAF decouples request proxying from deep intelligence into two distinct layers:
+1. **Inspect the request.** The semantic engine examines decoded parameters in context. The site’s policy determines whether to log a match or block the request.
+2. **Review selected samples.** When you enable model review (ALAP), a background worker sends selected samples to the configured model endpoint. The verdict does not change the response to the original request.
+3. **Apply rules to future requests.** With `auto_agree` enabled for the site, eligible pending samples rated `high` or `critical` by the model can become site-specific block rules. This does not create global IP or fingerprint bans.
 
-1. **Inline Data Plane (Sub-Millisecond Blocking)**: An in-process Abstract Syntax Tree (AST) engine parses parameters and inspects syntax trees in sub-millisecond time, immediately blocking deterministic exploits like SQL injection, XSS, and command injection.
-2. **Asynchronous Review Plane (ALAP Engine)**: After normal responses return to clients, ALAP (AI Large-Language-Model Auto Pilot) routes ambiguous samples to a background queue for deep model evaluation without slowing down online traffic.
-3. **Dynamic Rule Synthesis**: When auto-adoption is enabled, high-confidence malicious findings (`high` or `critical`) automatically convert into site-specific custom block rules for future traffic. Global IP bans and client fingerprint blocks remain operator decisions.
-
-> **Storage Profile**: Uses embedded SQLite by default (`storage.profile: temporary`), requiring zero external database setup; access logs can stream asynchronously to external PostgreSQL. If `storage.profile: production` is explicitly set, an external production database must be configured; if missing, the service fails closed with `ErrProductionStorageUnavailable` at startup to prevent writing production state into temporary storage.
+> **Storage:** The default `storage.profile: temporary` uses embedded SQLite. For `storage.profile: production`, configure separate PostgreSQL DSNs for management and control, Redis, a cluster ID and native Raft. If a required dependency is unavailable, startup fails (`ErrProductionStorageUnavailable`) rather than falling back to SQLite.
 
 ---
 
 ## Architecture & Ecosystem
 
-CheeseWAF consists of three primary components:
+The following diagram shows the inspection path when you keep your existing gateway. A standalone reverse proxy does not need `adapterd`.
 
 ```text
 Client Request
@@ -102,9 +89,9 @@ Gateway Adapter (CheeseWAF-Adapters / adapterd)
       ├─ X-CheeseWAF-Adapter-Token
       ▼
 CheeseWAF Core Engine
-  ├─ Data Plane: Sub-millisecond AST parsing, rate limiting, Bot defense
+  ├─ Data Plane: AST analysis, rate limiting, bot challenges
   ├─ Management Plane: Web Console, REST API, CLI (waf-cli)
-  ├─ Asynchronous Queue: ALAP model review and rule feedback
+  ├─ Background Queue: Optional ALAP review and site rule updates
   ├─ Plugin Management: CRP v1 offline verification and local staging
   └─ Storage State: Embedded SQLite / optional PostgreSQL log sink
 ```
@@ -120,20 +107,20 @@ CheeseWAF Core Engine
 - **AST Semantic Analysis**: Uses syntax and request context to detect SQL injection, XSS and command execution.
 - **Exploit probe guard**: Checks targeted combinations of headers, paths and parameters. A CVE label describes a request pattern, not the state of the origin.
 - **Origin concurrency limit**: Caps in-flight origin work per site without relying on IP addresses, fingerprints or traffic history.
-- **ALAP Asynchronous Review**: Evaluates ambiguous samples out-of-band via model APIs without increasing live proxy latency.
+- **ALAP background review**: Review selected samples with a model and control automatic rule creation per site.
 - **0–5 Paranoia Levels**: Distinguishes between isolated exploit payloads and attacks embedded inside long text fields, with temporary escalation windows (`promote_seconds`).
 - **Access Control & Bot Defense**: Built-in IP allow/block lists, GeoIP blocking, client soft fingerprinting, slider CAPTCHAs, and sharded sliding-window rate limiting.
 - **Flexible Gateway Integration**: Operates as a standalone reverse proxy or sidecar integration for NGINX, Envoy, and Kubernetes Ingress via `adapterd`.
 - **Offline Security Plugins**: Supports CRP v1 offline packages with Ed25519 signature checks and rollback protection.
 - **Experimental EDR**: An optional local process correlates redacted events and proposes responses. It collects no host telemetry and never enforces a block.
 - **Tri-Interface Management**: Responsive Web UI, interactive terminal CLI (`waf-cli`), and REST API.
-- **Zero-Dependency Footprint**: Embedded SQLite engine operates out of the box with tens of megabytes of baseline memory.
+- **Storage options**: Use embedded SQLite for the default profile and optionally send access logs to PostgreSQL.
 
 ---
 
 ## Request Processing Pipeline
 
-Solid lines denote inline data forwarding; dashed lines represent post-response asynchronous ALAP auditing and rule updates:
+The diagram shows reverse proxy mode. Dashed arrows mark samples sent for background review and rules applied to later requests.
 
 ```mermaid
 flowchart TB
@@ -149,18 +136,18 @@ flowchart TB
   Sem --> Shape{Payload Shape & Level Check}
   Shape -->|Isolated Attack Level 2-5| Block
   Shape -->|Embedded Payload Level 5| Block
-  Shape -->|Embedded Payload Level 2-4| Pass[Pass to Origin & Async Enqueue]
+  Shape -->|Embedded Payload Level 2-4| Pass[Allow and enqueue for review]
   Shape -->|Needs origin| Slots{Site origin capacity}
   Pass --> Slots
   Slots -->|Available or unlimited| Origin[Forward to origin]
   Slots -->|Full| Busy[503 Retry later]
   Pass -.->|Async Enqueue| Queue[ALAP Review Queue]
-  Sem -.->|Level 5 Blocked Sample| Queue
-  Queue --> LLM[Invoke Configured Model]
+  Shape -.->|Level 5 blocked sample| Queue
+  Queue --> LLM[Model review if enabled]
   LLM --> Review{Review outcome}
-  Review -->|High / Critical| Rule[Auto-Generate Site Payload Rule]
-  Review -->|Low Risk / FP| Dismiss[Archive or Add to Allowlist]
-  Rule -.->|Hot Reload Site Custom Rule| Sem
+  Review -->|Eligible high or critical verdict with auto_agree| Rule[Create site block rule]
+  Review -->|Otherwise| Manual[Operator review]
+  Rule -.->|Later requests| Sem
 ```
 
 ### Site protection and origin concurrency
@@ -177,6 +164,8 @@ waf:
 - `attack_guard` defaults to `inherit` (follow the site WAF). `monitor` logs matches, and `off` disables just this guard. At paranoia level 0 the guard only logs. Semantic detectors, custom rules and route policies remain independent. Look for `protection.attackguard.*` in detection logs when reviewing matches.
 - The guard checks selected request shapes associated with Log4Shell, Spring4Shell, Struts, Apache/Citrix traversal, ProxyShell, PHP-CGI and PHPUnit, as well as sensitive deployment files and cloud metadata URLs. It inspects up to 64 KiB each of the path, query and decoded body, and 8 KiB total of header values (4 KiB per value). Above 64 header names, only prioritized fields and the reserved header are inspected. The guard treats the [Next.js middleware header](https://github.com/vercel/next.js/security/advisories/GHSA-f82v-jwr5-mffw) as internal-only. If legitimate internal calls cross the same ingress, start with `monitor`. Keep patching the origin.
 - `max_origin_inflight` is unlimited if omitted or `0`. Values from 1 to 65536 apply per proxy instance and site ID, shared across site aliases. Cache hits and local responses do not count. Retries share one slot; WebSockets hold it until disconnect. When full, the proxy returns `503` with `Retry-After: 1` and `Cache-Control: no-store` and logs `origin_capacity`. The limit applies even with the WAF off.
+- A full origin is an availability issue, not an attack. Look for `action=error` and `category=origin_capacity` in access logs. Monitoring and the `cheesewaf_origin_capacity_rejections_recent` gauge count these rejections in the most recent sample of up to 1,000 log entries across all sites. The gauge is omitted when there is no sample. It is not a cumulative counter.
+- Samples can overlap; do not apply `rate()` to this gauge. Scheduled collection uses `monitor.remote_write.interval` (minimum one minute). With exact log totals, the scheduler only reads the sample and includes this gauge in remote writes if alerts and a rule for this metric are enabled. Scrapes and the console sample independently.
 
 ### Experimental EDR 1.1.0
 
@@ -213,8 +202,8 @@ The analyzer inspects **individual decoded parameter values** (paths and paramet
 | :---: | :--- | :--- | :--- | :---: | :--- |
 | **0** | Record Only | Log only | Log only | No | Initial baseline profiling and traffic discovery |
 | **1** | Low Monitoring | Log only | Log only | No | Staging environments, rule dry-runs, and allowlist tuning |
-| **2** | Low-Medium | **Block immediately** | **Pass to origin**, async review | No | UGC platforms, forums, and editors requiring low false-positive rates |
-| **3** | Standard (Default) | **Block immediately** | **Pass to origin**, async review | No | Standard web apps and corporate portals; blocks confirmed exploits |
+| **2** | Low-Medium | **Block immediately** | **Pass to origin**, async review | No | Forums and editors where posts may contain code snippets |
+| **3** | Standard (Default) | **Block immediately** | **Pass to origin**, async review | No | General web applications and corporate sites |
 | **4** | Medium-High | **Block immediately** | **Pass to origin**, async review | **Supported** (elevates to Level 5) | Critical systems under probing; temporarily elevates via `promote_seconds` |
 | **5** | Strict Mitigation | **Block immediately** | **Block immediately**, async review | N/A (Highest level) | Financial APIs, payment backends, and active emergency mitigation |
 
@@ -232,7 +221,7 @@ The setup wizard tests system performance and recommends an operational tier, wh
 | :--- | :--- | :--- |
 | **Low (`low`)** | 1–2 CPU cores / 1–2 GB RAM | Lightweight cloud hosts or small VPSs; requests that exceed inspection budgets automatically fall back here |
 | **Smart (`smart`, default)** | 2–4 CPU cores / 4–8 GB RAM | Recommended for standard servers; dynamically tunes inspection depth based on request risk |
-| **Medium (`medium`)** | Explicit selection | Fixed inspection depth 2 with a 50 ms timeout per request |
+| **Medium (`medium`)** | Explicit selection | Semantic depth 2 with a 50 ms inspection budget |
 | **High (`high`)** | 4+ CPU cores / 8+ GB RAM | Core gateways; full deep semantic analysis |
 | **Custom (`custom`)** | Explicit selection | Manual configuration of inspection depth and timeout budgets |
 
@@ -240,7 +229,7 @@ The setup wizard tests system performance and recommends an operational tier, wh
 
 In addition to built-in features, CheeseWAF connects to external monitoring and storage services (testable during setup or configured later):
 - **PostgreSQL**: Centralized access logs and audit trails.
-- **VictoriaLogs**: High-performance structured log ingestion and querying.
+- **VictoriaLogs**: Access log storage and search.
 - **Grafana Loki**: Label-indexed log shipping and LogQL queries for existing Loki stacks.
 - **Prometheus**: Metrics scraping endpoint.
 
@@ -474,10 +463,10 @@ Log into the Web Console and navigate to **Sites** -> **New Site**:
 
 ### 3. Configure Model Endpoint (ALAP)
 
-Navigate to **AI Settings**:
-1. Enter an OpenAI-compatible endpoint URL (e.g., `https://api.example.com/v1`). Check the private network option if using a self-hosted local model.
-2. Enter your API Key and model name.
-3. Enable "Auto Adopt" under site settings if you want high-risk audit findings to automatically convert into site block rules.
+This step is optional. To enable model review, open **AI Analysis → Connection**:
+1. Choose an assistant model provider and enter its API URL. For an OpenAI-compatible endpoint, use a base URL such as `https://api.example.com/v1`. Enable private network access only for a trusted local gateway.
+2. Enter the API key and model name, test the connection, then enable AI and save. Review uses the assistant model unless you configure a separate reasoning model.
+3. To let the site create block rules automatically, turn on **Auto-agree high-confidence verdicts** in the site settings. Otherwise, review the findings manually.
 
 ---
 

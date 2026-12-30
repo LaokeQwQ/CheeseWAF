@@ -226,11 +226,13 @@ func victoriaLogsFilter(filter storage.LogFilter) string {
 		}
 		parts = append(parts, "("+strings.Join(matches, " OR ")+")")
 	}
+	const capacityRejection = `(action:="error" AND category:="origin_capacity")`
 	switch strings.ToLower(strings.TrimSpace(filter.Kind)) {
 	case "security":
-		parts = append(parts, `(category:!="" OR detector_id:!="" OR severity:!="" OR action:="block" OR action:="challenge" OR action:="log" OR action:="monitor" OR status_code:="403" OR status_code:="429")`)
+		parts = append(parts, `(category:!="" OR detector_id:!="" OR severity:!="" OR action:="block" OR action:="challenge" OR action:="log" OR action:="monitor" OR status_code:="403" OR status_code:="429")`, "NOT "+capacityRejection)
 	case "access":
-		parts = append(parts, `(category:="" AND detector_id:="" AND severity:="" AND (action:="" OR action:="pass" OR action:="cache_hit" OR action:="redirect") AND status_code:!="403" AND status_code:!="429")`)
+		const ordinaryAccess = `(category:="" AND detector_id:="" AND severity:="" AND (action:="" OR action:="pass" OR action:="cache_hit" OR action:="redirect") AND status_code:!="403" AND status_code:!="429")`
+		parts = append(parts, "("+ordinaryAccess+" OR "+capacityRejection+")")
 	case "", "all":
 	default:
 		parts = append(parts, `id:="__no_such_kind__"`)

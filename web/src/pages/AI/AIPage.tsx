@@ -36,6 +36,7 @@ const analysisRanges = [
   { value: '7d', labelKey: 'ai.range7d', seconds: 7 * 24 * 60 * 60 },
 ];
 const AI_EVENT_PAGE_SIZE = 8;
+const AI_ANALYSIS_BATCH_LIMIT = 20; // Match the event analysis API, not the self-learning window.
 const aiOpsRanges = ['1d', '7d', '30d', '90d'] as const;
 type AIOpsRange = typeof aiOpsRanges[number] | 'custom';
 const aiOpsRangeLabelKeys = {
@@ -241,7 +242,7 @@ export default function AIPage() {
   const aiEventsRefetchInterval = usePollingVisibility(5_000);
   const { data: logs, isLoading } = useQuery({
     queryKey: ['ai-events', analysisRange],
-    queryFn: () => fetchLogs(buildAnalysisWindowQuery(analysisRange, 80)),
+    queryFn: () => fetchLogs({ ...buildAnalysisWindowQuery(analysisRange, 80), kind: 'security' }),
     refetchInterval: aiEventsRefetchInterval,
     retry: false,
   });
@@ -415,7 +416,7 @@ export default function AIPage() {
   });
   const batchAnalysisMutation = useMutation({
     mutationFn: () => analyzeEventsStream(
-      { ...buildAnalysisWindowQuery(analysisRange, 200), language: i18n.language },
+      { ...buildAnalysisWindowQuery(analysisRange, AI_ANALYSIS_BATCH_LIMIT), language: i18n.language },
       undefined,
     ),
     onSuccess: (result) => {
@@ -732,7 +733,7 @@ export default function AIPage() {
                 </SelectContent>
               </Select>
               <Button onClick={() => batchAnalysisMutation.mutate()} loading={batchAnalysisMutation.isPending} disabled={events.length === 0}>
-                {t('ai.analyzeRecent')}
+                {t('ai.analyzeRecent', { limit: AI_ANALYSIS_BATCH_LIMIT })}
               </Button>
             </div>
           </div>
