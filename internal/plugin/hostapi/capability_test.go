@@ -26,30 +26,9 @@ func startCapabilitySession(t *testing.T, opts SessionOptions, accepted []Capabi
 		beforeStart()
 	}
 	reader := bufio.NewReader(plugin)
-	helloCh := make(chan HelloPayload, 1)
-	go func() {
-		hello := readTestFrame(t, reader)
-		var payload HelloPayload
-		if err := json.Unmarshal(hello.Payload, &payload); err != nil {
-			t.Errorf("hello payload: %v", err)
-			return
-		}
-		helloCh <- payload
-		writeTestFrame(t, plugin, Frame{
-			Type: FrameReady, SchemaVersion: ProtocolVersion,
-			Payload: mustJSON(t, ReadyPayload{
-				Challenge: payload.Challenge, PluginID: opts.Identity.PluginID, Version: opts.Identity.Version,
-				AcceptedCapabilities: accepted,
-			}),
-		})
-	}()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
-	defer cancel()
-	if err := session.Start(ctx); err != nil {
-		t.Fatalf("start: %v", err)
-	}
 	t.Cleanup(func() { _ = session.Close() })
-	return session, plugin, reader, <-helloCh
+	hello := startTestSession(t, session, reader, plugin, accepted)
+	return session, plugin, reader, hello
 }
 
 func TestSessionRejectsUnnegotiatedResults(t *testing.T) {

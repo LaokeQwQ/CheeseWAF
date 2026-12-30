@@ -38,6 +38,48 @@ func writeTestFrame(t *testing.T, writer io.Writer, frame Frame) {
 	}
 }
 
+// Run Start in the background so peer assertions stay on the test goroutine.
+// The handshake has its own deadline, independent of the operation under test.
+func startTestSession(t *testing.T, session *Session, reader *bufio.Reader, writer io.Writer, accepted []Capability) HelloPayload {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	done := make(chan struct{})
+	var startErr error
+	go func() {
+		defer close(done)
+		startErr = session.Start(ctx)
+		if startErr != nil {
+			_ = session.Close() // Release the peer even if Start failed before writing hello.
+		}
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	hello := readTestFrame(t, reader)
+	if hello.Type != FrameHello {
+		t.Fatalf("first frame = %s, want hello", hello.Type)
+	}
+	var payload HelloPayload
+	if err := json.Unmarshal(hello.Payload, &payload); err != nil {
+		t.Fatalf("hello payload: %v", err)
+	}
+	identity := testIdentity()
+	writeTestFrame(t, writer, Frame{
+		Type: FrameReady, SchemaVersion: ProtocolVersion,
+		Payload: mustJSON(t, ReadyPayload{
+			Challenge: payload.Challenge, PluginID: identity.PluginID, Version: identity.Version,
+			AcceptedCapabilities: accepted,
+		}),
+	})
+	<-done
+	if startErr != nil {
+		t.Fatalf("start: %v", startErr)
+	}
+	return payload
+}
+
 func TestSessionHandshakeEventAndHint(t *testing.T) {
 	hostInR, hostInW := io.Pipe()
 	hostOutR, hostOutW := io.Pipe()
@@ -193,28 +235,33 @@ func TestSessionEventAckTimeout(t *testing.T) {
 	defer hostOutR.Close()
 	defer hostOutW.Close()
 
+	caps := []Capability{CapabilityEventsSubscribe}
 	session, err := NewSession(hostInR, hostOutW, SessionOptions{
-		Identity: testIdentity(), Capabilities: []Capability{CapabilityEventsSubscribe},
-		Challenge: []byte("c"), AckTimeout: 50 * time.Millisecond,
+		Identity: testIdentity(), Capabilities: caps, Challenge: []byte("c"),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer session.Close()
+	reader := bufio.NewReader(hostOutR)
+	startTestSession(t, session, reader, hostInW, caps)
+	session.opts.AckTimeout = 50 * time.Millisecond
+
+	// Consume the event but never acknowledge it. A stalled write alone
+	// would return the same timeout without testing the acknowledgement.
+	received := make(chan struct{})
+	var event Frame
+	var readErr error
 	go func() {
-		reader := bufio.NewReader(hostOutR)
-		_ = readTestFrame(t, reader)
-		writeTestFrame(t, hostInW, Frame{
-			Type: FrameReady, SchemaVersion: ProtocolVersion,
-			Payload: mustJSON(t, ReadyPayload{Challenge: "Yw==", PluginID: "demo", Version: "1.0.0", AcceptedCapabilities: []Capability{CapabilityEventsSubscribe}}),
-		})
-		_ = readTestFrame(t, reader) // consume event, never ack
+		defer close(received)
+		event, readErr = decodeTestFrame(reader)
 	}()
-	if err := session.Start(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	err = session.SendEvent(context.Background(), json.RawMessage(`{"event_id":"e"}`))
-	if !errors.Is(err, ErrAckTimeout) {
-		t.Fatalf("send error = %v, want ErrAckTimeout", err)
+	requireBoundedSessionCall(t, session, func() error {
+		return session.SendEvent(context.Background(), json.RawMessage(`{"event_id":"e"}`))
+	}, ErrAckTimeout)
+	<-received
+	if readErr != nil || event.Type != FrameEvent {
+		t.Fatalf("read event: type = %s, err = %v", event.Type, readErr)
 	}
 }
 
