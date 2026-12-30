@@ -1,6 +1,6 @@
 import type { LogEntry, LogQuery, LogResponse } from '../../types/api';
 import { readTimeWindow, timeParams, type TimeWindow } from '../../utils/timeWindow';
-import { isThreatCategory, normalizeThreatCategory } from '../../utils/threats';
+import { isOriginCapacityRejection, isThreatCategory, normalizeThreatCategory } from '../../utils/threats';
 
 export const ranges = [
   [30, 'dashboard.last30m'],
@@ -115,6 +115,7 @@ export function summarize({ start, end, response }: LogWindow, live = false) {
       totalLatency += row.latency;
       latencyCount++;
     }
+    if (isOriginCapacityRejection(row)) continue;
     if (isEvent(row)) events.push(row);
     if (!isThreatCategory(row.category)) continue;
     const category = normalizeThreatCategory(row.category);

@@ -268,7 +268,7 @@ export default function SSLPage() {
                   <Switch checked={provider.enabled} onCheckedChange={(enabled) => updateProvider(index, { enabled })} disabled={!isSuccess} />
                   <Input
                     value={provider.id}
-                    placeholder="cloudflare"
+                    placeholder="dns-prod"
                     aria-label={t('system.acmeDNSProviders')}
                     onChange={(e) => updateProvider(index, { id: e.target.value })}
                     disabled={!isSuccess}
@@ -281,7 +281,7 @@ export default function SSLPage() {
                 <div className="site-detail-grid">
                   <label>
                     <span>{t('sites.name')}</span>
-                    <Input value={provider.name} placeholder="Cloudflare" onChange={(e) => updateProvider(index, { name: e.target.value })} disabled={!isSuccess} />
+                    <Input value={provider.name} placeholder={t('system.acmeDNSProviderNameExample')} onChange={(e) => updateProvider(index, { name: e.target.value })} disabled={!isSuccess} />
                   </label>
                   <label>
                     <span>{t('system.acmeDNSAPI')}</span>

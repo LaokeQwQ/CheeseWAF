@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cacheAccount, clearAccount } from '../../authProfile';
 
@@ -35,7 +36,7 @@ function renderPage() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
-      <MonitorPage />
+      <MemoryRouter><MonitorPage /></MemoryRouter>
     </QueryClientProvider>,
   );
   return client;
@@ -74,6 +75,36 @@ describe('MonitorPage', () => {
     expect(screen.getByText('High block rate')).toBeTruthy();
     expect(screen.getByText('blocked spike')).toBeTruthy();
     expect(screen.getByText('40 / 20')).toBeTruthy();
+  });
+
+  it('shows the recent capacity sample separately and links readers to matching logs', async () => {
+    cacheAccount({ scopes: ['read:monitor', 'read:logs'] });
+    apiMocks.fetchMonitorSummary.mockResolvedValue({
+      snapshot: { requests: 1210, blocked: 7, origin_capacity_rejections_recent: 17 },
+      alerts: [],
+    });
+    renderPage();
+    const link = await screen.findByRole('link', { name: 'monitor.relatedLogs' });
+    expect(link.getAttribute('href')).toBe('/logs?kind=all&action=error&category=origin_capacity');
+    expect(screen.getByText('17')).toBe(link.closest('dd'));
+    expect(screen.getByText('monitor.originCapacitySample')).toBeTruthy();
+    expect(screen.getByText('1210')).toBeTruthy();
+    expect(screen.getByText('7')).toBeTruthy();
+    expect(apiMocks.fetchMonitorSummary).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [{}, 'monitor.noSample', ['read:monitor', 'read:logs']],
+    [{ origin_capacity_rejections_recent: 0 }, '0', ['read:monitor', 'read:logs']],
+    [{ origin_capacity_rejections_recent: 12 }, '12', ['read:monitor']],
+  ] as const)('renders %o without a log link when unavailable, zero or unauthorized', async (sample, label, scopes) => {
+    cacheAccount({ scopes: [...scopes] });
+    apiMocks.fetchMonitorSummary.mockResolvedValue({ snapshot: { requests: 932, ...sample }, alerts: [] });
+    renderPage();
+    await screen.findByText('932');
+    const stat = screen.getByText('monitor.originCapacityRejections').closest('div');
+    expect(stat?.querySelector('dd')?.textContent).toBe(label);
+    expect(screen.queryByRole('link', { name: 'monitor.relatedLogs' })).toBeNull();
   });
 
   it('lists configured notifier providers without secrets', async () => {

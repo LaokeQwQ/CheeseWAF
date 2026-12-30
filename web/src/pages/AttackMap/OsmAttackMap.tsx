@@ -16,7 +16,7 @@ import { type ChinaComplianceFeatures, type GeoFeatureCollection } from './china
  * Offline attack map basemap.
  *
  * Requirements:
- * - Works with no network (no tile CDN, no OpenFreeMap/Mapbox online styles)
+ * - Works offline without remote tiles or styles
  * - District/county precision for China is enough (not full street OSM)
  *
  * Data (all local, served/bundled offline):
@@ -65,7 +65,7 @@ const CHINA_BOUNDS: [[number, number], [number, number]] = [
   [135.1, 53.6],
 ];
 
-/** Mapbox-inspired offline palette (no external glyphs/sprites required). */
+/** Offline map palette (no external glyphs/sprites required). */
 const palette = {
   water: '#d9e8f5',
   land: '#f4f7fb',
@@ -107,7 +107,7 @@ const HUANGYAN_NAME = '黄岩岛';
 function buildOfflineStyle(): StyleSpecification {
   return {
     version: 8,
-    name: 'cheesewaf-offline-mapbox-like',
+    name: 'cheesewaf-offline',
     // No remote glyphs/sprites → labels render only via DOM markers/popups.
     sources: {},
     layers: [
