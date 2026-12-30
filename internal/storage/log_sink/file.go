@@ -1408,6 +1408,11 @@ func compareLogFilterKey(entry storage.LogEntry, timestamp time.Time, id string)
 		}
 		return 0
 	}
+	// Without an ID the cursor covers the entire timestamp, including rows
+	// whose ID (or fallback trace ID) sorts after the empty string.
+	if id == "" {
+		return entry.Timestamp.Compare(timestamp)
+	}
 	return compareLogEntryKey(entry, timestamp, id)
 }
 
