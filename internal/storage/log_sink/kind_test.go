@@ -39,6 +39,7 @@ func TestOriginCapacityLogKindsBeforePaging(t *testing.T) {
 		}
 		rows = append(rows, [2]string{strconv.FormatInt(entry.Timestamp.UnixNano(), 10), lokiLine(t, *entry)})
 	}
+	boundary := entries[2].Timestamp
 	body := lokiRangeBody(t, rows)
 	server := httptest.NewServer(newLokiRecorder(func(lokiRequest) (int, string) { return http.StatusOK, body }))
 	defer server.Close()
@@ -55,15 +56,22 @@ func TestOriginCapacityLogKindsBeforePaging(t *testing.T) {
 		// A keyset bound exercises the same decoded-row path on unclassified Loki reads.
 		{storage.LogFilter{Kind: "all", Category: "origin_capacity", AfterTime: base.Add(-time.Second)}, "busy,challenge,block", 3},
 		{storage.LogFilter{AfterTime: base.Add(-time.Second)}, "busy,other,challenge,block,pass", 5},
+		// A time-only cursor excludes the entire boundary timestamp, not just an empty ID.
+		{storage.LogFilter{Kind: "access", AfterTime: entries[4].Timestamp}, "", 0},
+		{storage.LogFilter{Kind: "security", AfterTime: boundary, Limit: 1}, "other", 1},
+		{storage.LogFilter{BeforeTime: boundary}, "block,pass", 2},
+		{storage.LogFilter{WatermarkTime: boundary, Ascending: true}, "other,busy", 2},
+		{storage.LogFilter{WatermarkTime: boundary}, "block,pass", 2},
+		{storage.LogFilter{AfterTime: boundary, AfterID: "a", Ascending: true}, "challenge,other,busy", 3},
 	} {
 		for _, sink := range []storage.LogSink{file, loki} {
 			items, total, err := sink.Query(t.Context(), tc.filter)
 			if err != nil || total != tc.total || strings.Join(ids(items), ",") != tc.want {
-				t.Errorf("%T kind=%q offset=%d: ids=%v total=%d err=%v; want %s total=%d", sink, tc.filter.Kind, tc.filter.Offset, ids(items), total, err, tc.want, tc.total)
+				t.Errorf("%T filter=%+v: ids=%v total=%d err=%v; want %s total=%d", sink, tc.filter, ids(items), total, err, tc.want, tc.total)
 			}
 		}
 		if n, ok, err := file.Count(t.Context(), tc.filter); err != nil || !ok || n != tc.total {
-			t.Errorf("count kind=%q n=%d supported=%v err=%v; want %d", tc.filter.Kind, n, ok, err, tc.total)
+			t.Errorf("count filter=%+v n=%d supported=%v err=%v; want %d", tc.filter, n, ok, err, tc.total)
 		}
 	}
 	wantTotals := storage.LogTotals{Requests: 5, Blocked: 1, Challenges: 1}
