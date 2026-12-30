@@ -9,22 +9,22 @@ version="${ACTIONLINT_VERSION#v}"
 case "$(uname -s):$(uname -m)" in
   Linux:x86_64 | Linux:amd64)
     archive="actionlint_${version}_linux_amd64.tar.gz"
-    checksum="023070a287cd8cccd71515fedc843f1985bf96c436b7effaecce67290e7e0757"
+    checksum="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
     checksum_tool="sha256sum"
     ;;
   Linux:aarch64 | Linux:arm64)
     archive="actionlint_${version}_linux_arm64.tar.gz"
-    checksum="401942f9c24ed71e4fe71b76c7d638f66d8633575c4016efd2977ce7c28317d0"
+    checksum="325e971b6ba9bfa504672e29be93c24981eeb1c07576d730e9f7c8805afff0c6"
     checksum_tool="sha256sum"
     ;;
   Darwin:arm64)
     archive="actionlint_${version}_darwin_arm64.tar.gz"
-    checksum="2693315b9093aeacb4ebd91a993fea54fc215057bf0da2659056b4bc033873db"
+    checksum="aba9ced2dee8d27fecca3dc7feb1a7f9a52caefa1eb46f3271ea66b6e0e6953f"
     checksum_tool="shasum"
     ;;
   Darwin:x86_64)
     archive="actionlint_${version}_darwin_amd64.tar.gz"
-    checksum="28e5de5a05fc558474f638323d736d822fff183d2d492f0aecb2b73cc44584f5"
+    checksum="5b44c3bc2255115c9b69e30efc0fecdf498fdb63c5d58e17084fd5f16324c644"
     checksum_tool="shasum"
     ;;
   *)

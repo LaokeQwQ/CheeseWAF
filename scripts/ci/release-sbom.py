@@ -64,6 +64,22 @@ def properties(entry: dict) -> dict:
     return {p["name"]: p["value"] for p in entry["properties"]}
 
 
+def scan_relative_path(name: str, root: Path) -> str:
+    # Syft 1.58 uses a virtual / (e.g. /go.mod). Older outputs used the
+    # absolute host path. In either case accept only files in this scan.
+    path = Path(name)
+    if not path.is_absolute() or ".." in path.parts or "\\" in name:
+        raise ValueError("invalid SBOM file path")
+    if path.is_relative_to(root):
+        relative = path.relative_to(root)
+    else:
+        relative = path.relative_to("/")
+    target = root / relative
+    if target.resolve() != target or not target.is_file():
+        raise ValueError("SBOM file not in scan directory")
+    return relative.as_posix()
+
+
 def validate_source(components: list, root: Path) -> None:
     # A single unrelated workflow library must not satisfy the gate.
     files = {c["name"]: c for c in components if c["type"] == "file"}
@@ -115,15 +131,15 @@ def validate(path: Path, root: Path, name: str, tag: str, expected=None) -> dict
     components = bom.get("components")
     if not isinstance(components, list) or not components:
         raise ValueError(f"empty component inventory for {name}")
+    seen_files = set()
     for entry in components:
         if not isinstance(entry.get("name"), str) or not entry["name"].strip():
             raise ValueError("missing component name")
-        # Syft uses absolute file names but scan-root-relative library locations.
         if entry["type"] == "file":
-            rel = Path(entry["name"]).relative_to(root)
-            if ".." in rel.parts:
-                raise ValueError("file outside scan directory")
-            entry["name"] = rel.as_posix()
+            entry["name"] = scan_relative_path(entry["name"], root)
+            if entry["name"] in seen_files:
+                raise ValueError("duplicate SBOM file")
+            seen_files.add(entry["name"])
     if expected is not None:
         validate_server(components, expected)
     elif name == "cheesewaf":
@@ -164,6 +180,6 @@ def main() -> None:
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, KeyError, TypeError, AttributeError, OSError, tarfile.TarError,
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, RuntimeError, tarfile.TarError,
             subprocess.SubprocessError) as exc:
         raise SystemExit(f"SBOM generation failed: {exc}") from exc

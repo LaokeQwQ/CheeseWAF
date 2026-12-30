@@ -42,6 +42,12 @@ bom = {
     "components": components,
 }
 
+# Current Syft reports paths under a virtual /; exercise the older host path
+# format for beta as well. Both must normalize to the same archive names.
+def file_name(path):
+    return str(path) if tag.endswith("-beta") else "/" + path.relative_to(root).as_posix()
+
+
 if not product:
     assert name == "cheesewaf"
     components.clear()
@@ -50,19 +56,28 @@ if not product:
         sha = hashlib.sha256(manifest.read_bytes()).hexdigest()
         if mode == "source-bad-hash" and ecosystem == "go-module":
             sha = "0" * 64
-        components.append({"type": "file", "name": str(manifest),
+        components.append({"type": "file", "name": file_name(manifest),
                            "hashes": [{"alg": "SHA-256", "content": sha}]})
         if mode == "source-no-library" or (mode == "source-no-web" and ecosystem == "npm"):
             continue
         components.append({"type": "library", "name": "example.org/lib", "version": "v1.0.0",
                            "properties": [{"name": "syft:package:type", "value": ecosystem},
                                           {"name": "syft:location:0:path", "value": "/" + filename}]})
+    # Add a bad entry without removing either required manifest.
+    invalid_names = {
+        "source-unmapped": "/outside-workspace/go.mod",
+        "source-parent": "/subdir/../go.mod",
+        "source-relative": "go.mod",
+        "source-duplicate": str(root / "go.mod"),
+    }
+    if mode in invalid_names:
+        components.append({**components[0], "name": invalid_names[mode]})
 elif mode == "empty":
     del bom["components"]  # A successful scan may emit only metadata.
 elif mode == "empty-list":
     components.clear()
 elif not tag.startswith("Alpha-"):
-    # Match Syft's absolute file names and scan-root-relative library locations.
+    # Library locations are scan-root-relative in both cases.
     expected = {
         f"cheesewaf-{arch}-linux-{tag[1:]}/{program}": arch
         for arch in ("amd64", "arm64", "loong64")
@@ -77,7 +92,7 @@ elif not tag.startswith("Alpha-"):
         digest = hashlib.sha256(program.read_bytes()).hexdigest()
         if mode == "bad-hash" and arch == "loong64" and not gateway:
             digest = "0" * 64
-        components.append({"type": "file", "name": str(program),
+        components.append({"type": "file", "name": file_name(program),
                            "hashes": [{"alg": "SHA-256", "content": digest}]})
         if mode == "missing-sidecar" and arch == "arm64" and not gateway:
             continue
@@ -316,6 +331,8 @@ import sys
 import tarfile
 
 directory = Path(sys.argv[1])
+source = json.loads((directory / "cheesewaf.cdx.json").read_text())
+assert sorted(c["name"] for c in source["components"] if c["type"] == "file") == ["go.mod", "web/package-lock.json"]
 bom = json.loads((directory / "cheesewaf-artifacts.cdx.json").read_text())
 files = {c["name"]: c["hashes"][0]["content"] for c in bom["components"] if c["type"] == "file"}
 # File names must be stable archive paths, not temporary scan paths.
@@ -470,6 +487,10 @@ for mode in fail empty bad-hash bad-arch missing-sidecar; do
 done
 reject_server_sbom "$stable_ref" stable source-no-library
 reject_server_sbom "$stable_ref" stable source-bad-hash
+reject_server_sbom "$stable_ref" stable source-unmapped
+reject_server_sbom "$stable_ref" stable source-parent
+reject_server_sbom "$stable_ref" stable source-relative
+reject_server_sbom "$stable_ref" stable source-duplicate
 reject_server_sbom "$beta_ref" beta source-no-web
 reject_server_sbom "$stable_ref" stable archive-machine
 reject_server_sbom "$stable_ref" stable archive-directory
