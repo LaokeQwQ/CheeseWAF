@@ -36,7 +36,13 @@ docker_build+=(
   --tag "$image_tag"
 )
 
-if [[ "$use_buildx" -eq 1 ]]; then
+if [[ "$#" == 1 && "$1" == --smoke-only ]]; then
+  # Distribution jobs test the exact image made from signed release files.
+  docker image inspect "$image_tag" >/dev/null
+elif [[ "$#" != 0 ]]; then
+  echo "Usage: $0 [--smoke-only]" >&2
+  exit 2
+elif [[ "$use_buildx" -eq 1 ]]; then
   if ! docker buildx inspect cheesewaf >/dev/null 2>&1; then
     docker buildx create --name cheesewaf --driver docker-container --use >/dev/null
   else
