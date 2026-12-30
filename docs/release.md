@@ -18,11 +18,15 @@
 
 ## 发布正式版本
 
+在本地核验归档或生成发布依赖清单时，需要 Bash 和 Python 3.9 或以上版本。生成清单还需要仓库指定版本的 Syft。
+
 1. 确认 `dev` 的检查全部通过，并按项目分支规则逐级合入 `canary` 和 `master`。
 2. 确认标签版本与 `scripts/ci/product-version` 一致，再在 `master` 当前提交上创建并推送 `vMAJOR.MINOR.PATCH` 或 `vMAJOR.MINOR.PATCH-beta` 标签。Beta 后缀只允许精确的 `-beta`。工作流会在打包前重新核对版本和 `master` 提交。发布前还会解析 GitHub 上的标签对象；带注释的标签会先解析到最终提交。任一结果不一致，工作流都会停止。
-3. 标签工作流会生成服务器档位的 Linux 压缩包、`SHA256SUMS`、SBOM 和发布元数据；稳定发布不依赖桌面打包任务。
-4. `publish-release` 环境只接受 `v*` 标签，并要求明确批准。批准前核对归档内容、`SHA256SUMS`、Sigstore 签名和 SBOM。每个归档内的 `VERSION` 与 `release.json` 必须和发布清单使用相同的版本与提交。若另行构建桌面操作端包，再单独检查对应平台的签名状态。
-5. 发布后下载一个目标平台的压缩包，核对 `SHA256SUMS`，再执行启动冒烟测试。
+3. 标签工作流先生成 Linux 压缩包、安装脚本、初始 `SHA256SUMS` 和发布清单。核对三个归档的摘要及文件列表，确认 `VERSION`、`release.json` 和发布清单中的版本、提交一致。此时还没有 SBOM 或签名。
+4. 核对无误后，审批仅允许 `v*` 标签使用的 `publish-release` 环境。工作流生成源码和程序依赖清单，重新计算 `SHA256SUMS`，再对这三份文件逐个签名并验签。任一步失败都不会创建正式版。
+5. 发布后下载并核对签名、最终 `SHA256SUMS` 和目标平台压缩包，执行启动、升级和回滚验证。桌面操作端包不在这次交付范围内。
+
+从 0.4.8 开始，`cheesewaf.cdx.json` 必须包含源码依赖。`cheesewaf-artifacts.cdx.json` 来自三种架构归档里的网关与实验性 EDR 程序，不是对压缩包目录的空扫描。发布脚本只读取这六个程序，不运行它们；它会核对架构、SHA-256、主模块、标准库及网关的第三方依赖。程序清单不替代前端依赖清单，前端依赖见源码 SBOM。稳定版和 Beta 不接受空清单或降级；只有手动发布的 Alpha 可以在程序扫描失败时改附文件摘要清单 `artifacts.manifest.json`。
 
 Sigstore 验证会绑定当前标签对应的工作流身份，例如 `.github/workflows/ci.yml@refs/tags/v0.3.9` 或 `.github/workflows/ci.yml@refs/tags/v0.3.9-beta`。脚本不会接受同一仓库中其他版本标签的签名身份。
 
