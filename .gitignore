@@ -29,7 +29,7 @@ security-gate*.json
 zap-baseline*.html
 zap-baseline*.json
 
-# Local-only agent and planning metadata
+# Local-only planning and development metadata
 /AGENTS.md
 /tasks.md
 /skills-lock.json
@@ -158,7 +158,7 @@ vendor/
 .gocache/
 .gomodcache/
 
-# Editors and local agent state
+# Editors and local development state
 .idea/
 .vscode/
 .claude/
@@ -180,10 +180,6 @@ Desktop.ini
 ehthumbs.db
 
 
-# Local one-off notes
-ui_fixing.md
-gemini_found.md
-
 # Large corpus files (cleaned from external datasets, not committable)
 internal/engine/semantic/testdata/cybersec_benign_clean.jsonl
 internal/engine/semantic/testdata/cybersec_attack_clean.jsonl
@@ -204,12 +200,6 @@ internal/engine/semantic/testdata/openappsec_benign_clean.jsonl
 internal/engine/semantic/testdata/openappsec_attack_clean.jsonl
 internal/engine/semantic/testdata/modsec_attack_clean.jsonl
 .dsh_better_edit/
-
-# Never publish local agent, task, skill, or superpowers planning metadata.
-/AGENTS.md
-/tasks.md
-/skills-lock.json
-/docs/superpowers/
 
 # Local fuzz corpora and crash artifacts: never commit or publish these.
 **/testdata/fuzz/
