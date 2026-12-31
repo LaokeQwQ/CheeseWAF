@@ -241,6 +241,8 @@ CheeseWAF 针对主流运维基础设施提供部署支持。
 
 ### 1. Linux 部署（Systemd 生产运行）
 
+若要用 APT 或 DNF 安装项目构建的本地预览包，先看 [Linux 软件包与镜像](docs/release.md#linux-软件包与容器镜像)。预览包使用独立服务和数据目录，不会自动接管脚本安装的实例。
+
 适用于 Linux 物理机与云服务器，原生运行，极低资源开销。
 
 #### 推荐：一键安装
@@ -368,6 +370,8 @@ sudo -u cheesewaf cheesewaf setup token reset
 ---
 
 ### 2. Docker 部署（Docker Compose 容器化）
+
+无需本地构建时，参阅 [GHCR 镜像与独立 Compose 文件](docs/release.md#ghcr)。下面的步骤从源码构建。
 
 使用 Docker Compose 快速运行容器化服务。镜像默认使用非 root 用户（UID `10001`）与只读根文件系统运行。
 

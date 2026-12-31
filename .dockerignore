@@ -1,6 +1,7 @@
 **
 
 !.dockerignore
+!LICENSE
 !go.mod
 !go.sum
 !third_party/
