@@ -2,7 +2,6 @@ package extensions
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/audit"
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 )
 
 const (
@@ -191,10 +191,10 @@ func NewIngress(options IngressOptions) (*Ingress, error) {
 	}
 	keys := make(map[string]TrustKey, len(options.Keys))
 	for id, key := range options.Keys {
-		if id == "" || key.ID != id || len(key.PublicKey) != ed25519.PublicKeySize {
+		if id == "" || key.ID != id || !pqsign.ValidPublicKey(key.PublicKey) {
 			return nil, ErrIngressConfig
 		}
-		key.PublicKey = append(ed25519.PublicKey(nil), key.PublicKey...)
+		key.PublicKey = append([]byte(nil), key.PublicKey...)
 		keys[id] = key
 	}
 	seenCap := options.QueueCapacity * 8

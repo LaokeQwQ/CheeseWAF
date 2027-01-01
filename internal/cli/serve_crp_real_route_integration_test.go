@@ -3,8 +3,7 @@ package cli
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
@@ -29,6 +28,7 @@ import (
 	"github.com/LaokeQwQ/CheeseWAF/internal/crp"
 	"github.com/LaokeQwQ/CheeseWAF/internal/crp/activation"
 	"github.com/LaokeQwQ/CheeseWAF/internal/cwedp"
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 	"github.com/LaokeQwQ/CheeseWAF/internal/setup"
 	"github.com/LaokeQwQ/CheeseWAF/internal/storage"
 	"github.com/jackc/pgx/v5"
@@ -271,13 +271,13 @@ func seedRunServeCRPRuntime(t *testing.T, dataRoot string) (crp.RuntimeRecord, c
 	const rootID, sourceID, namespace = "runserve-root", "runserve-offline", "official/runserve"
 	keyIDs := []string{"runserve-key-a", "runserve-key-b", "runserve-key-c"}
 	trustKeys := make([]crp.TrustKey, 0, len(keyIDs))
-	privateKeys := make([]ed25519.PrivateKey, 0, len(keyIDs))
+	privateKeys := make([]*mldsa.PrivateKey, 0, len(keyIDs))
 	for _, keyID := range keyIDs {
-		publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+		publicKey, privateKey, err := pqsign.GenerateKey()
 		if err != nil {
 			t.Fatal(err)
 		}
-		trustKeys = append(trustKeys, crp.TrustKey{ID: keyID, PublicKey: publicKey, Class: crp.SignerOfficial})
+		trustKeys = append(trustKeys, crp.TrustKey{ID: keyID, Algorithm: pqsign.Algorithm, PublicKey: publicKey, Class: crp.SignerOfficial})
 		privateKeys = append(privateKeys, privateKey)
 	}
 	source := cwedp.Source{Kind: cwedp.SourceOffline, ID: sourceID}
@@ -285,7 +285,7 @@ func seedRunServeCRPRuntime(t *testing.T, dataRoot string) (crp.RuntimeRecord, c
 		"registry.json":    productionCWEDPConfigFile{Endpoints: []productionCWEDPEndpoint{{Source: source, URL: "file://" + filepath.ToSlash(filepath.Join(directory, "local.crp")), Root: rootID, IndependenceGroup: "runserve-offline"}}},
 		"sources.json":     []crp.SourceRootRegistration{{ID: rootID, NamespacePrefixes: []string{namespace}, Sources: []string{sourceID}}},
 		"trust-roots.json": []crp.TrustRoot{{ID: rootID, Class: crp.SignerOfficial, NamespacePrefixes: []string{namespace}, Keys: trustKeys}},
-		"intent-keys.json": productionCWEDPIntentKeysFile{Keys: []productionCWEDPIntentKey{{ID: "runserve-intent", PublicKey: base64.StdEncoding.EncodeToString(trustKeys[0].PublicKey)}}},
+		"intent-keys.json": productionCWEDPIntentKeysFile{Keys: []productionCWEDPIntentKey{{ID: "runserve-intent", Algorithm: pqsign.Algorithm, PublicKey: base64.StdEncoding.EncodeToString(trustKeys[0].PublicKey)}}},
 	}
 	for name, value := range files {
 		encoded, err := json.Marshal(value)

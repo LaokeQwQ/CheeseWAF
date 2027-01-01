@@ -3,6 +3,7 @@ package cli
 import (
 	"bytes"
 	"crypto/ecdsa"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/x509"
@@ -20,10 +21,12 @@ import (
 	"github.com/LaokeQwQ/CheeseWAF/internal/cluster/identity"
 	"github.com/LaokeQwQ/CheeseWAF/internal/config"
 	"github.com/LaokeQwQ/CheeseWAF/internal/netguard"
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 	"github.com/spf13/cobra"
 )
 
 type clusterCertRotateOptions struct {
+	MLDSA65            bool
 	ControllerURL      string
 	APIToken           string
 	APITokenFile       string
@@ -60,6 +63,7 @@ func newClusterCertRotateCommand() *cobra.Command {
 			return runClusterCertRotate(cmd, opts)
 		},
 	}
+	cmd.Flags().BoolVar(&opts.MLDSA65, "ml-dsa-65", false, "Upgrade the node key to ML-DSA-65 (existing ML-DSA-65 keys stay on this profile)")
 	cmd.Flags().StringVar(&opts.ControllerURL, "controller", "", "Controller admin URL, for example https://10.0.0.10:9443")
 	cmd.Flags().StringVar(&opts.APIToken, "api-token", "", "Management API token with write:cluster permission. Prefer --api-token-file or --api-token-env in production")
 	cmd.Flags().StringVar(&opts.APITokenFile, "api-token-file", "", "Read management API token from file")
@@ -87,13 +91,6 @@ func runClusterCertRotate(cmd *cobra.Command, opts clusterCertRotateOptions) err
 	if err != nil {
 		return err
 	}
-	localIdentity, err := generateClusterJoinLocalIdentity(clusterJoinOptions{
-		NodeID: strings.TrimSpace(cfg.Cluster.NodeID),
-		Role:   localClusterNodeRole(cfg),
-	})
-	if err != nil {
-		return err
-	}
 	currentKeyPEM, err := os.ReadFile(filepath.Clean(cfg.Cluster.Interconnect.KeyFile))
 	if err != nil {
 		return fmt.Errorf("read current cluster private key: %w", err)
@@ -109,6 +106,15 @@ func runClusterCertRotate(cmd *cobra.Command, opts clusterCertRotateOptions) err
 	currentCert, err := x509.ParseCertificate(certBlock.Bytes)
 	if err != nil || currentCert.SerialNumber == nil {
 		return fmt.Errorf("parse current cluster certificate: certificate serial is unavailable")
+	}
+	_, alreadyMLDSA := currentCert.PublicKey.(*mldsa.PublicKey)
+	localIdentity, err := generateClusterJoinLocalIdentity(clusterJoinOptions{
+		NodeID:  strings.TrimSpace(cfg.Cluster.NodeID),
+		MLDSA65: opts.MLDSA65 || alreadyMLDSA,
+		Role:    localClusterNodeRole(cfg),
+	})
+	if err != nil {
+		return err
 	}
 	currentSerial := currentCert.SerialNumber.String()
 	possessionProof, err := clusterCertificateRotationProof(cfg.Cluster.NodeID, currentSerial, localIdentity.CSRPEM, currentKeyPEM)
@@ -272,12 +278,21 @@ func requestClusterCertRotate(client *http.Client, controllerURL string, apiToke
 }
 
 func clusterCertificateRotationProof(nodeID, currentSerial string, csrPEM, keyPEM []byte) (string, error) {
-	key, err := parseClusterECPrivateKeyPEM(keyPEM)
+	key, err := parseClusterPrivateKeyPEM(keyPEM)
 	if err != nil {
 		return "", fmt.Errorf("load current cluster private key for rotation proof: %w", err)
 	}
-	digest := sha256.Sum256(identity.NodeRotationProofMessage(nodeID, currentSerial, csrPEM))
-	signature, err := ecdsa.SignASN1(rand.Reader, key, digest[:])
+	message := identity.NodeRotationProofMessage(nodeID, currentSerial, csrPEM)
+	var signature []byte
+	switch sk := key.(type) {
+	case *mldsa.PrivateKey:
+		signature, err = pqsign.Sign(sk, message)
+	case *ecdsa.PrivateKey:
+		digest := sha256.Sum256(message)
+		signature, err = ecdsa.SignASN1(rand.Reader, sk, digest[:])
+	default:
+		return "", fmt.Errorf("unsupported cluster signing key")
+	}
 	if err != nil {
 		return "", fmt.Errorf("sign cluster certificate rotation proof: %w", err)
 	}

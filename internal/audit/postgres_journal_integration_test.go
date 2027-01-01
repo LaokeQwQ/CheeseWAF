@@ -1,9 +1,10 @@
 package audit
 
 import (
+	"bytes"
 	"context"
-	"crypto/ed25519"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -14,6 +15,8 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
+
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 )
 
 type postgresJournalFixture struct {
@@ -86,15 +89,15 @@ func (f *postgresJournalFixture) openDB(t *testing.T) *sql.DB {
 	return db
 }
 
-func postgresAuditSigner() Ed25519Signer {
-	seed := make([]byte, ed25519.SeedSize)
+func postgresAuditSigner() MLDSA65Signer {
+	seed := make([]byte, pqsign.SeedSize)
 	for i := range seed {
 		seed[i] = 0x42
 	}
-	return Ed25519Signer{ID: "audit-test-key", PrivateKey: ed25519.NewKeyFromSeed(seed)}
+	return MLDSA65Signer{ID: "audit-test-key", PrivateKey: testCheckpointPrivateKey(seed)}
 }
 
-func postgresAuditCommit(t *testing.T, signer Ed25519Signer, stream string, sequence uint64, previous, eventID, reason string, withOutbox bool) Commit {
+func postgresAuditCommit(t *testing.T, signer MLDSA65Signer, stream string, sequence uint64, previous, eventID, reason string, withOutbox bool) Commit {
 	t.Helper()
 	event := Event{
 		EventID: eventID, StreamID: stream, TenantID: "tenant:test", Actor: "admin:test",
@@ -106,7 +109,7 @@ func postgresAuditCommit(t *testing.T, signer Ed25519Signer, stream string, sequ
 	record.Hash = hashRecord(record)
 	commit := Commit{Record: record}
 	if signer.PrivateKey != nil {
-		checkpoint := Checkpoint{StreamID: stream, Sequence: sequence, Hash: record.Hash, KeyID: signer.KeyID(), At: event.At}
+		checkpoint := Checkpoint{Algorithm: pqsign.Algorithm, StreamID: stream, Sequence: sequence, Hash: record.Hash, KeyID: signer.KeyID(), At: event.At}
 		signature, err := signer.Sign(checkpointMessage(checkpoint))
 		if err != nil {
 			t.Fatal(err)
@@ -140,15 +143,15 @@ func TestPostgresJournalRoundTripOutboxAndImmutability(t *testing.T) {
 	if err := journal.Append(ctx, first); err != nil {
 		t.Fatalf("idempotent replay: %v", err)
 	}
-	conflictingReplay := postgresAuditCommit(t, Ed25519Signer{}, stream, 1, "", "event-one", "different", false)
+	conflictingReplay := postgresAuditCommit(t, MLDSA65Signer{}, stream, 1, "", "event-one", "different", false)
 	if err := journal.Append(ctx, conflictingReplay); !errors.Is(err, ErrReplayConflict) {
 		t.Fatalf("conflicting replay error=%v, want ErrReplayConflict", err)
 	}
-	gap := postgresAuditCommit(t, Ed25519Signer{}, stream, 4, second.Record.Hash, "event-four", "gap", false)
+	gap := postgresAuditCommit(t, MLDSA65Signer{}, stream, 4, second.Record.Hash, "event-four", "gap", false)
 	if err := journal.Append(ctx, gap); !errors.Is(err, ErrSequenceConflict) {
 		t.Fatalf("sequence gap error=%v, want ErrSequenceConflict", err)
 	}
-	duplicateEvent := postgresAuditCommit(t, Ed25519Signer{}, stream, 3, second.Record.Hash, "event-two", "duplicate", false)
+	duplicateEvent := postgresAuditCommit(t, MLDSA65Signer{}, stream, 3, second.Record.Hash, "event-two", "duplicate", false)
 	if err := journal.Append(ctx, duplicateEvent); !errors.Is(err, ErrReplayConflict) {
 		t.Fatalf("duplicate event error=%v, want ErrReplayConflict", err)
 	}
@@ -165,7 +168,7 @@ func TestPostgresJournalRoundTripOutboxAndImmutability(t *testing.T) {
 	if err != nil || checkpoint == nil {
 		t.Fatalf("Checkpoint=%+v err=%v", checkpoint, err)
 	}
-	publicKeys := map[string]ed25519.PublicKey{signer.KeyID(): signer.PrivateKey.Public().(ed25519.PublicKey)}
+	publicKeys := map[string][]byte{signer.KeyID(): signer.PrivateKey.PublicKey().Bytes()}
 	if err := VerifyCheckpoint(stream, first.Record, *checkpoint, publicKeys); err != nil {
 		t.Fatalf("persisted checkpoint signature did not verify: %v", err)
 	}
@@ -242,11 +245,11 @@ func TestPostgresJournalAppendAtomicityAndIndependentWriters(t *testing.T) {
 	defer cancel()
 	signer := postgresAuditSigner()
 	stream := "audit-stream-atomic"
-	first := postgresAuditCommit(t, Ed25519Signer{}, stream, 1, "", "atomic-one", "first", true)
+	first := postgresAuditCommit(t, MLDSA65Signer{}, stream, 1, "", "atomic-one", "first", true)
 	if err := journal.Append(ctx, first); err != nil {
 		t.Fatalf("Append first: %v", err)
 	}
-	conflictingOutbox := postgresAuditCommit(t, Ed25519Signer{}, stream, 2, first.Record.Hash, "atomic-two", "second", true)
+	conflictingOutbox := postgresAuditCommit(t, MLDSA65Signer{}, stream, 2, first.Record.Hash, "atomic-two", "second", true)
 	conflictingOutbox.Outbox[0].DeliveryID = first.Outbox[0].DeliveryID
 	if err := journal.Append(ctx, conflictingOutbox); !errors.Is(err, ErrOutboxConflict) {
 		t.Fatalf("outbox collision error=%v, want ErrOutboxConflict", err)
@@ -255,7 +258,7 @@ func TestPostgresJournalAppendAtomicityAndIndependentWriters(t *testing.T) {
 	if err != nil || last.Sequence != 1 {
 		t.Fatalf("failed append advanced chain: Last=%+v err=%v", last, err)
 	}
-	if err := journal.Append(ctx, postgresAuditCommit(t, Ed25519Signer{}, stream, 2, first.Record.Hash, "atomic-two", "second", true)); err != nil {
+	if err := journal.Append(ctx, postgresAuditCommit(t, MLDSA65Signer{}, stream, 2, first.Record.Hash, "atomic-two", "second", true)); err != nil {
 		t.Fatalf("valid append after rollback: %v", err)
 	}
 
@@ -345,7 +348,7 @@ func TestPostgresJournalAppendAtomicityAndIndependentWriters(t *testing.T) {
 	<-verifyReady
 	previous := last.Hash
 	for sequence := uint64(2); sequence <= 41; sequence++ {
-		commit := postgresAuditCommit(t, Ed25519Signer{}, concurrentStream, sequence, previous, fmt.Sprintf("writer-%d", sequence), "stress", false)
+		commit := postgresAuditCommit(t, MLDSA65Signer{}, concurrentStream, sequence, previous, fmt.Sprintf("writer-%d", sequence), "stress", false)
 		appendActive.Store(true)
 		if err := left.Append(ctx, commit); err != nil {
 			appendActive.Store(false)
@@ -369,5 +372,65 @@ func TestPostgresJournalAppendAtomicityAndIndependentWriters(t *testing.T) {
 	last, err = right.Last(ctx, concurrentStream)
 	if err != nil || last.Sequence != 41 {
 		t.Fatalf("last after concurrent append=%+v err=%v", last, err)
+	}
+}
+
+func TestPostgresCheckpointHistoryMigration(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	fixture, db, journal := newPostgresJournalFixture(t)
+	// Simulate the previous production version's persisted v1 record,
+	// without enabling writes in the old format on the upgraded journal.
+	seed := bytes.Repeat([]byte{15}, 32)
+	old := historicalCommit(t, seed, 1, "")
+	raw, err := json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO cheesewaf_audit_streams(stream_id,head_sequence,head_hash) VALUES ($1,1,$2)", "control", old.Record.Hash); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "INSERT INTO cheesewaf_audit_records(stream_id,sequence,event_id,record_hash,commit_json) VALUES ($1,1,$2,$3,$4)", "control", old.Record.Event.EventID, old.Record.Hash, raw); err != nil {
+		t.Fatal(err)
+	}
+	sk := postgresAuditSigner()
+	seal, err := SealCheckpointHistory(ctx, journal, "control", seed, sk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := RuntimeOptions{Journal: journal, StreamID: "control", Signer: sk, Migration: seal, RequireKnownKeys: true}
+	rt, err := NewRuntime(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.Append(ctx, testEvent("after-upgrade", EventClassCritical)); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := NewPostgresJournal(fixture.openDB(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts.Journal = reopened
+	restarted, err := NewRuntime(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restarted.Close()
+	if err := restarted.Verify(ctx); err != nil {
+		t.Fatal(err)
+	}
+	cp, err := reopened.Checkpoint(ctx, "control", 2)
+	if err != nil || cp == nil || cp.Algorithm != pqsign.Algorithm || len(cp.Signature) != pqsign.SignatureSize {
+		t.Fatalf("new checkpoint: %v", err)
+	}
+	var after []byte
+	if err := db.QueryRowContext(ctx, "SELECT commit_json FROM cheesewaf_audit_records WHERE stream_id=$1 AND sequence=1", "control").Scan(&after); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(raw, after) {
+		t.Fatal("historical record was modified")
 	}
 }

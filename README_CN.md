@@ -98,7 +98,7 @@ CheeseWAF 核心服务
 
 - **核心引擎（CheeseWAF）**：处理反向代理流量，执行 AST 语法分析、限流防刷、Web 管理与后台异步审计。
 - **网关适配器（[CheeseWAF-Adapters](https://github.com/LaokeQwQ/CheeseWAF-Adapters)）**：独立的 `adapterd` 守护进程。通过 `auth_request` 或 `ext_authz` 接入现有 NGINX / Envoy / K8s Ingress，无需替换已有网关。
-- **安全资源包（[CheeseSec_Plugin](https://github.com/LaokeQwQ/CheeseSec_Plugin)）**：遵循 CRP v1 规范的安全规则包。采用 Ed25519 多重数字签名与版本防回退机制，支持完全离线验签。
+- **安全资源包（[CheeseSec_Plugin](https://github.com/LaokeQwQ/CheeseSec_Plugin)）**：遵循 CRP v1 规范的安全规则包。采用 ML-DSA-65 多重数字签名与版本防回退机制，支持完全离线验签。
 
 ---
 
@@ -111,7 +111,7 @@ CheeseWAF 核心服务
 - **0～5 级防护等级**：区分整段恶意载荷与长文本夹杂特征，支持时间窗口临时升档（`promote_seconds`）。
 - **访问控制与防刷**：内置 IP 黑白名单、地理位置封禁、客户端软指纹、滑动验证码与滑动窗口限流。
 - **灵活网关接入**：既能独立做反向代理，也能通过 `adapterd` 接入现有 NGINX、Envoy 和 Kubernetes Ingress。
-- **离线安全插件**：支持 CRP v1 离线资源包，采用 Ed25519 签名验证与防回退保护。
+- **离线安全插件**：支持 CRP v1 离线资源包，采用 ML-DSA-65 签名验证与防回退保护。
 - **实验性 EDR**：可选的本地进程只关联脱敏事件并提出处置建议，不采集主机遥测，不自动封禁。
 - **多端管理入口**：提供 Web 控制台、终端交互式工具（`waf-cli`）与 REST API。
 - **存储选项**：默认使用内置 SQLite，也可将访问日志投递到 PostgreSQL。
@@ -525,10 +525,12 @@ location = /cheesewaf-check {
 
 CheeseWAF 支持通过 [CheeseSec_Plugin](https://github.com/LaokeQwQ/CheeseSec_Plugin) 加载外部安全规则。规则包遵循 CRP v1（CheeseWAF Resources Package）规范，采用标准 ZIP 打包格式并附带数字签名。
 
+> **升级前**，请先分发新公钥、重签插件包，并将审计日志和对应密钥一起备份。新版不再接受旧签名的插件包。参见[签名迁移指南](docs/architecture/crp-contract.md#signature-migration)。
+
 ### CRP v1 规范要点
 
 - **制品结构**：一个合法的 `.crp` 资源包严格包含 `manifest.json`、`signatures/manifest.json` 以及 `artifact/<file>` 三项内容。
-- **数字签名**：采用 Ed25519 签名算法，并支持阈值签名规则（如官方发布需满足 2-of-3 签名阈值）。
+- **数字签名**：采用 ML-DSA-65 签名算法，并支持阈值签名规则（如官方发布需满足 2-of-3 签名阈值）。
 - **完整性约束**：清单中包含 SHA-256 唯一身份哈希与传输摘要，并声明发布序号（`release_sequence`），杜绝版本回退与重放攻击。
 
 ### 命令行工具操作
@@ -659,7 +661,7 @@ waf-cli --config ./data/config/cheesewaf.yaml rules export --site default --form
 
 | 模块 | 技术选型 |
 | :--- | :--- |
-| **核心转发** | Go 1.26、`chi` 路由、quic-go（支持 HTTP/3） |
+| **核心转发** | Go 1.27、`chi` 路由、quic-go（支持 HTTP/3） |
 | **检测引擎** | 进程内 AST 语法分析器、客户端软指纹、分片滑动窗口限流 |
 | **异步审查** | 内存与持久化任务队列、标准协议转换适配器 |
 | **数据存储** | 内置 SQLite 管理存储（免外部服务依赖）；支持外部 PostgreSQL 异步日志输出 |
@@ -678,7 +680,7 @@ waf-cli --config ./data/config/cheesewaf.yaml rules export --site default --form
 
 ### 构建环境要求
 
-- Go `1.26` 或更高版本
+- Go `1.27.5` 或更高版本
 - Node.js `24.x` 及 npm
 
 ### 编译步骤

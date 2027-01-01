@@ -2,8 +2,7 @@ package activation
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/crp"
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 )
 
 var testTransportIdentity = TransportIdentity{
@@ -220,10 +220,14 @@ func activationPackage(t *testing.T, now time.Time, version string, sequence uin
 	manifest.Version = version
 	manifest.ReleaseSequence = sequence
 	trustKeys := make([]crp.TrustKey, 3)
-	privateKeys := make([]ed25519.PrivateKey, 3)
+	privateKeys := make([]*mldsa.PrivateKey, 3)
 	for i := range privateKeys {
-		_, privateKeys[i], _ = ed25519.GenerateKey(rand.Reader)
-		trustKeys[i] = crp.TrustKey{ID: fmt.Sprintf("key-%d", i), PublicKey: privateKeys[i].Public().(ed25519.PublicKey), Class: crp.SignerOfficial}
+		var keyErr error
+		_, privateKeys[i], keyErr = pqsign.GenerateKey()
+		if keyErr != nil {
+			t.Fatal(keyErr)
+		}
+		trustKeys[i] = crp.TrustKey{ID: fmt.Sprintf("key-%d", i), Algorithm: pqsign.Algorithm, PublicKey: privateKeys[i].PublicKey().Bytes(), Class: crp.SignerOfficial}
 	}
 	signatures := make([]crp.Signature, 0, 2)
 	for i := 0; i < 2; i++ {

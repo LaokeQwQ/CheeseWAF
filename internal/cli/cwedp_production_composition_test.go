@@ -2,8 +2,6 @@ package cli
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -16,6 +14,7 @@ import (
 	"github.com/LaokeQwQ/CheeseWAF/internal/cwedp"
 	"github.com/LaokeQwQ/CheeseWAF/internal/cwedp/consumer"
 	"github.com/LaokeQwQ/CheeseWAF/internal/cwedp/postgres"
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 )
 
 func TestDefaultProductionFactoryWiresCWEDPCompositionOpeners(t *testing.T) {
@@ -42,12 +41,12 @@ func TestOpenProductionCWEDPAdmissionRejectsMissingRuntimeOwnedFiles(t *testing.
 }
 
 func TestProductionCWEDPIntentVerifierAuthenticatesCanonicalIntent(t *testing.T) {
-	publicKey, privateKey, err := ed25519.GenerateKey(rand.Reader)
+	publicKey, privateKey, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "intent-keys.json")
-	document, err := json.Marshal(productionCWEDPIntentKeysFile{Keys: []productionCWEDPIntentKey{{ID: "control-a", PublicKey: base64.StdEncoding.EncodeToString(publicKey)}}})
+	document, err := json.Marshal(productionCWEDPIntentKeysFile{Keys: []productionCWEDPIntentKey{{ID: "control-a", Algorithm: pqsign.Algorithm, PublicKey: base64.StdEncoding.EncodeToString(publicKey)}}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,7 +67,11 @@ func TestProductionCWEDPIntentVerifierAuthenticatesCanonicalIntent(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	intent.Signature = "control-a:" + base64.StdEncoding.EncodeToString(ed25519.Sign(privateKey, payload))
+	signature, err := pqsign.Sign(privateKey, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent.Signature = "control-a:" + base64.StdEncoding.EncodeToString(signature)
 	if err := verifier.Verify(intent); err != nil {
 		t.Fatalf("valid intent signature rejected: %v", err)
 	}
@@ -152,5 +155,32 @@ func TestProductionCWEDPExecutorCloseCancelsAndWaitsForDownload(t *testing.T) {
 	}
 	if _, err := executor.DownloadCWEDP(t.Context(), consumer.Request{}); !errors.Is(err, ErrProductionCWEDPUnavailable) {
 		t.Fatalf("download after Close error=%v, want production CWEDP unavailable", err)
+	}
+}
+
+func TestCWEDPIntentKeyRegistrationRequiresMLDSA65(t *testing.T) {
+	pub, _, err := pqsign.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded := base64.StdEncoding.EncodeToString(pub)
+	path := filepath.Join(t.TempDir(), "intent-keys.json")
+	for _, entry := range []productionCWEDPIntentKey{
+		{ID: "control", PublicKey: encoded},
+		{ID: "control", Algorithm: "ed25519", PublicKey: encoded},
+		{ID: "control", Algorithm: pqsign.Algorithm, PublicKey: base64.StdEncoding.EncodeToString(make([]byte, 32))},
+		{ID: "control", Algorithm: pqsign.Algorithm, PublicKey: encoded + "\r\n"},
+		{ID: "control:a", Algorithm: pqsign.Algorithm, PublicKey: encoded},
+	} {
+		raw, err := json.Marshal(productionCWEDPIntentKeysFile{Keys: []productionCWEDPIntentKey{entry}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, raw, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := openProductionCWEDPIntentVerifier(path); !errors.Is(err, ErrProductionCWEDPConfig) {
+			t.Fatalf("expected rejected key registration, got %v", err)
+		}
 	}
 }

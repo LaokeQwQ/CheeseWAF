@@ -3,8 +3,7 @@ package cli
 import (
 	"archive/zip"
 	"bytes"
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"encoding/json"
 	"errors"
 	"os"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/crp"
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 )
 
 func TestCRPStageRequiresExplicitInputs(t *testing.T) {
@@ -113,11 +113,15 @@ func writeCRPStageFixture(t *testing.T, class crp.SignerClass) crpStageFixture {
 	if class == crp.SignerOfficial {
 		keyCount = 3
 	}
-	keys := make([]ed25519.PrivateKey, keyCount)
+	keys := make([]*mldsa.PrivateKey, keyCount)
 	trustKeys := make([]crp.TrustKey, keyCount)
 	for i := range keys {
-		_, keys[i], _ = ed25519.GenerateKey(rand.Reader)
-		trustKeys[i] = crp.TrustKey{ID: "stage-key-" + string(rune('a'+i)), PublicKey: keys[i].Public().(ed25519.PublicKey), Class: class}
+		var keyErr error
+		_, keys[i], keyErr = pqsign.GenerateKey()
+		if keyErr != nil {
+			t.Fatal(keyErr)
+		}
+		trustKeys[i] = crp.TrustKey{ID: "stage-key-" + string(rune('a'+i)), Algorithm: pqsign.Algorithm, PublicKey: keys[i].PublicKey().Bytes(), Class: class}
 	}
 	namespace := "official/demo"
 	if class == crp.SignerCommunity {

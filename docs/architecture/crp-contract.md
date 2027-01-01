@@ -31,11 +31,11 @@ CRP 必须携带同一 artifact 的 MD5、SHA-1、SHA-256：MD5/SHA-1 仅用于�
 
 ## 签名信任 contract
 
-`internal/crp/signatures.go` 提供无网络副作用的 Ed25519 验签层：
+`internal/crp/signatures.go` 使用 Go 标准库离线验证 ML-DSA-65 签名。签名和公钥都必须带有 `"algorithm": "ml-dsa-65"`。旧包不能靠改算法名继续使用，参见[签名迁移指南](#signature-migration)。
 
 - 官方根默认普通操作 2-of-3，严重操作 3-of-5；高风险策略在根完成轮换补齐五把 key 前保持不可用。
 - 企业根独立于官方根，可在平台最低值之上自定义阈值；普通发布至少 2-of-3，严重操作至少 3-of-5。社区、个人、测试、开发根默认单签但需要管理员确认，不直接授予高权限。
-- 未知 key、吊销 key、过期 key、错误算法、错误签名和未满足阈值均拒绝。
+- 签名人不得重复。签名时和验签时公钥都必须有效。即使有效签名已经达到阈值，只要还有未知、已吊销、已过期的签名人，或有任何算法或签名错误，整组签名都不通过。
 - 不可信根/签名返回 `needs_confirmation`；必须显式传入 `AllowConfirmation` 才能继续，调用方应在 UI/CLI 完成密码和三次确认等更高层门禁。
 - `Rotate` 和 `Revoke` 返回新的不可变 `TrustStore`，旧快照不变；吊销从指定时间起生效。
 - 每个签名覆盖带域分离前缀的确定性 JSON，其中同时包含 manifest、KeyID、算法和 SignedAt；篡改任一字段都会使签名失效。官方和企业密钥默认最长 3 年，社区/个人/测试/开发分别为 1 年、1 年、30 天和 7 天。`ContentIdentity` 可用于透明日志索引。
@@ -92,3 +92,44 @@ regular entry。它在打开 entry 前按 ZIP 声明的未压缩大小检查文�
 读取时再次使用有界 reader 防止声明不实；缺少必需文件、多个 artifact、manifest 的 artifact
 大小与实际字节数不一致、签名 JSON 有未知字段或尾随数据时均拒绝。函数不写文件、不联网、
 不执行 artifact，也不激活插件；签名阈值、来源绑定、摘要和版本防降级仍由 `Import` 完成。
+
+## Signature migration
+
+**先准备新密钥与新包，再升级验签方。** 本次切换影响 CRP 包、扩展输出、CWEDP 下载意图和审计检查点。新签名只接受 ML-DSA-65，不会回退到 Ed25519。升级不会自动替发布方签名、替换生产信任根或改写原来的包。
+
+> **Before upgrading:** provision fresh ML-DSA-65 keys per role, distribute authenticated public keys and re-sign packages with new release sequences. Stop every writer to the same audit stream. Back up the journal and matching keys together. Start one upgraded writer first, verify the migration and back up the new key file before starting the others. Never roll back only the binary after new writes.
+
+### 哪些字节需要签名
+
+使用 Go 1.27.5 标准库的 [crypto/mldsa](https://pkg.go.dev/crypto/mldsa) 实现 [FIPS 204](https://csrc.nist.gov/pubs/fips/204/final) 中的纯 ML-DSA-65。上下文为空，不在协议外额外预哈希。JSON 中的算法名为 `ml-dsa-65`。原始公钥为 1,952 字节，签名为 3,309 字节；使用标准 Base64（保留必要的填充、不换行）后分别为 2,604 和 4,412 个字符。
+
+| 场景 | 签名输入与配置 |
+| --- | --- |
+| CRP v1 | `cheesewaf-crp-signature-v1`、一个 LF，再接含 `manifest`、`key_id`、`algorithm`、`signed_at` 的紧凑 JSON，字段顺序及转义以 `internal/crp/signatures.go` 为准。归档里每条签名仅含 `key_id`、`algorithm`、`value`、`signed_at`，时间统一为 UTC。 |
+| 扩展输出 | 使用 `extensions.SigningBytes`。将域名、规范化载荷的 SHA-256 小写十六进制摘要、密钥 ID 和 UTC 整秒时间以 LF 连接，末尾不加 LF。不要把通知描述符的域名用于输出签章。 |
+| CWEDP | `cwedp/intent-keys.json` 中的 `keys` 数组每项包含 `id`、`algorithm` 和 `public_key`，密钥 ID 不得含冒号。意图签名沿用 `密钥ID:签名的标准Base64`，不改意图序列化规则。 |
+| 审计 | 新检查点使用 `cheesewaf.audit.checkpoint.v2`。旧检查点仅限已封存的历史区间，不能再追加。 |
+
+### 发布方和安装方
+
+1. 按用途生成独立的 ML-DSA-65 密钥，分配新 ID。不要复用旧种子、把旧公钥补零、改算法标签或信任示例密钥。私钥不进入仓库、镜像、CRP 包、CI 日志或公钥配置。
+2. 通过受信渠道分发并独立核对新公钥。CLI 接受根对象数组或 `{"trust_roots":[...]}`。每个根包含 `id`、`class`、`namespace_prefixes` 和 `keys`，每把密钥包含 `id`、`algorithm`、`public_key`，生产环境还应设置 `not_before`、`not_after`。插件仓的扁平公钥清单不是 CLI 根对象；应按来源根和信任等级分组，保留有效期、吊销状态及已批准的命名空间，不能直接复制文件。
+3. 发布新版本并递增 `release_sequence`。普通官方包至少需要三把独立注册公钥中的两把签名，高风险包至少需要五把中的三把。企业根必须独立，不能降低最低门槛。不要覆盖原版本的附件。签名带随机性，同一包重新签名后，应重新计算签名集和归档摘要。
+4. 先在隔离环境使用新程序、受信公钥和已登记的来源离线验签。用可信时钟，不为过期包回拨时间。确认签名状态、包身份与来源正确后，再走正常的暂存、审批、健康检查和激活流程。提前准备使用新密钥签发的回退版本，不要依赖重放旧签名包。
+
+```sh
+cheesewaf crp verify --package ./release.crp \
+  --trust-roots ./trust-roots.json --sources ./sources.json \
+  --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+```
+
+### 审计日志切换与回退
+
+1. 停止同一 `management` 流的全部写入，备份数据库、数据目录、原程序及配置。旧版的 `audit/checkpoint-ed25519.key` 必须与有旧检查点的日志匹配。将备份加密保存，先在副本上演练。
+2. 先启动一个新写入端。它校验原哈希链和旧检查点，用新密钥签署包含流名、截止序号、链头和旧公钥的迁移记录，并以独占方式生成 `audit/checkpoint-ml-dsa-65.key`。这个文件包含 **PKCS#8 私钥** 和迁移记录，不是可公开的证明。Linux 权限为 `0600`。程序不改写或删除旧文件。
+3. 备份新文件，验证重启后能恢复历史并写入新的关键事件。共享同一日志和签名身份的其他写入端必须通过受控的密钥分发使用同一份新文件，不能各自初始化。不要让新旧版本同时写入。迁移完成后，正常重启不再读取旧私钥；旧签名本身不会因此获得追溯性的抗量子保证。
+4. 校验失败就停写，查明日志、密钥及备份是否匹配。不要删除密钥让程序重建，不要跳过校验。需要回退时，先保全切换后数据和审计记录，对照变更清单处理增量，再成套恢复切换前的程序、数据库、密钥与配置。不能仅降级二进制。
+
+### 集群边界
+
+集群加入和证书轮换可使用 `cluster join --ml-dsa-65`、`cluster cert rotate --ml-dsa-65`，需先确认两端支持 TLS 1.3 与 ML-DSA。已有 ML-DSA-65 节点轮换时保留该算法。旧 Ed25519 节点应通过受控流程重新登记。现有 ECDSA/RSA 兼容路径、颁发机构、SSH 主机密钥以及发布平台的外部签名机制不随此项更新整体切换；本次变更不代表整条通信链已抗量子。

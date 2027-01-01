@@ -4,9 +4,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"crypto/md5" // #nosec G501 -- CWEDP compatibility digest test fixture.
-	"crypto/rand"
+	"crypto/mldsa"
 	"crypto/sha1" // #nosec G505 -- CWEDP compatibility digest test fixture.
 	"crypto/sha256"
 	"encoding/hex"
@@ -21,6 +20,7 @@ import (
 	"github.com/LaokeQwQ/CheeseWAF/internal/cwedp"
 	"github.com/LaokeQwQ/CheeseWAF/internal/cwedp/transport"
 	"github.com/LaokeQwQ/CheeseWAF/internal/netlease"
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 )
 
 type durableMemoryStore struct{ *cwedp.MemoryResumeStore }
@@ -102,9 +102,9 @@ func testIdentity() netlease.AdministratorIdentity {
 func signedArchiveFixture(t *testing.T, now time.Time) ([]byte, crp.ImportOptions) {
 	t.Helper()
 	artifact := []byte("verified plugin payload")
-	private := make([]ed25519.PrivateKey, 3)
+	private := make([]*mldsa.PrivateKey, 3)
 	for index := range private {
-		_, key, err := ed25519.GenerateKey(rand.Reader)
+		_, key, err := pqsign.GenerateKey()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -141,7 +141,7 @@ func signedArchiveFixture(t *testing.T, now time.Time) ([]byte, crp.ImportOption
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	trust, err := crp.NewTrustStore([]crp.TrustRoot{{ID: "root", Class: crp.SignerOfficial, NamespacePrefixes: []string{"official/"}, Keys: []crp.TrustKey{{ID: "a", PublicKey: private[0].Public().(ed25519.PublicKey), Class: crp.SignerOfficial}, {ID: "b", PublicKey: private[1].Public().(ed25519.PublicKey), Class: crp.SignerOfficial}, {ID: "c", PublicKey: private[2].Public().(ed25519.PublicKey), Class: crp.SignerOfficial}}}})
+	trust, err := crp.NewTrustStore([]crp.TrustRoot{{ID: "root", Class: crp.SignerOfficial, NamespacePrefixes: []string{"official/"}, Keys: []crp.TrustKey{{ID: "a", Algorithm: pqsign.Algorithm, PublicKey: private[0].PublicKey().Bytes(), Class: crp.SignerOfficial}, {ID: "b", Algorithm: pqsign.Algorithm, PublicKey: private[1].PublicKey().Bytes(), Class: crp.SignerOfficial}, {ID: "c", Algorithm: pqsign.Algorithm, PublicKey: private[2].PublicKey().Bytes(), Class: crp.SignerOfficial}}}})
 	if err != nil {
 		t.Fatal(err)
 	}

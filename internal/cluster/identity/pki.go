@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"crypto"
 	"crypto/ecdsa"
-	"crypto/ed25519"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -112,7 +112,7 @@ func mustEncodeNodePublicKey(publicKey any) string {
 	return base64.RawStdEncoding.EncodeToString(der)
 }
 
-func verifyNodeRotationProof(node *NodeRegistration, csrPEM, proof []byte) error {
+func verifyNodeRotationProof(node *NodeRegistration, csrPEM, proof []byte, replacement crypto.PublicKey) error {
 	if node == nil || strings.TrimSpace(node.CertificatePublicKey) == "" {
 		return fmt.Errorf("node certificate public key is unavailable; re-enrollment is required")
 	}
@@ -146,8 +146,11 @@ func verifyNodeRotationProof(node *NodeRegistration, csrPEM, proof []byte) error
 		if err := rsa.VerifyPKCS1v15(key, crypto.SHA256, digest[:], signature); err != nil {
 			return fmt.Errorf("node private-key possession proof was rejected")
 		}
-	case ed25519.PublicKey:
-		if !ed25519.Verify(key, message, signature) {
+	case *mldsa.PublicKey:
+		if _, ok := replacement.(*mldsa.PublicKey); !ok {
+			return fmt.Errorf("ML-DSA-65 node rotation requires an ML-DSA-65 replacement")
+		}
+		if key.Parameters() != mldsa.MLDSA65() || mldsa.Verify(key, message, signature, nil) != nil {
 			return fmt.Errorf("node private-key possession proof was rejected")
 		}
 	default:
@@ -486,7 +489,7 @@ func (s *MemoryIdentityService) RotateNodeCertificateWithCSRAndProof(nodeID stri
 	if _, revoked := s.revoked[nodeID]; revoked {
 		return NodeCertificateRotation{}, fmt.Errorf("node %q is revoked", nodeID)
 	}
-	if err := verifyNodeRotationProof(node, csrPEM, proof); err != nil {
+	if err := verifyNodeRotationProof(node, csrPEM, proof, csr.PublicKey); err != nil {
 		return NodeCertificateRotation{}, err
 	}
 	identity := NodeIdentity{
@@ -626,6 +629,9 @@ func (s *MemoryIdentityService) issueNodeCertificateBundleForPublicKeyLocked(ide
 		NotAfter:    now.Add(365 * 24 * time.Hour),
 		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
+	}
+	if _, ok := publicKey.(*mldsa.PublicKey); ok {
+		cert.KeyUsage = x509.KeyUsageDigitalSignature
 	}
 	host, _, err := net.SplitHostPort(identity.AdvertiseAddr)
 	if err == nil {
@@ -992,9 +998,9 @@ func validateNodeCertificatePublicKey(publicKey any) error {
 			return fmt.Errorf("RSA public key must be at least 2048 bits")
 		}
 		return nil
-	case ed25519.PublicKey:
-		if len(key) != ed25519.PublicKeySize {
-			return fmt.Errorf("Ed25519 public key is invalid")
+	case *mldsa.PublicKey:
+		if key == nil || key.Parameters() != mldsa.MLDSA65() {
+			return fmt.Errorf("ML-DSA node public keys must use ML-DSA-65")
 		}
 		return nil
 	default:

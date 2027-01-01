@@ -47,7 +47,7 @@ A notification sidecar manifest is a signed JSON document:
     "crp_binding": "descriptor-only"
   },
   "integrity": {
-    "algorithm": "ed25519",
+    "algorithm": "ml-dsa-65",
     "issuer": "cheesewaf-host",
     "purpose": "notification-sidecar-descriptor",
     "domain": "cheesewaf-notification-sidecar-v1alpha1",
@@ -68,7 +68,7 @@ Validation rules:
   allowlist, never an inline URL list;
 - `publication.installable` must be `false` until the host advertises the
   v1alpha1 capability; a descriptor can never self-enable;
-- `integrity` is verified over canonical JSON with the signature field removed;
+- `payload_sha256` is the lowercase SHA-256 hex digest of the canonical JSON object without `integrity`. Sign `domain\npayload_sha256\nkey_id\nsigned_at` (field values, LF separators, UTC whole seconds, no trailing LF) with pure ML-DSA-65, empty context. Encode the 3,309-byte signature with standard Base64. Use the descriptor domain shown above, not the extension output domain;
 - the host rejects unknown fields, duplicate capabilities, and oversized
   descriptors.
 

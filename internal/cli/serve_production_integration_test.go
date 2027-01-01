@@ -2,8 +2,6 @@ package cli
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -25,6 +23,7 @@ import (
 	"github.com/LaokeQwQ/CheeseWAF/internal/crp"
 	"github.com/LaokeQwQ/CheeseWAF/internal/cwedp"
 	"github.com/LaokeQwQ/CheeseWAF/internal/netlease"
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 	"github.com/LaokeQwQ/CheeseWAF/internal/setup"
 	"github.com/LaokeQwQ/CheeseWAF/internal/storage"
 	"github.com/jackc/pgx/v5"
@@ -365,7 +364,7 @@ func seedLauncherCWEDPAdmission(t *testing.T, dataDir string) {
 	if err := os.MkdirAll(directory, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	publicKey, _, err := ed25519.GenerateKey(rand.Reader)
+	publicKey, _, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -382,10 +381,10 @@ func seedLauncherCWEDPAdmission(t *testing.T, dataDir string) {
 		}},
 		"trust-roots.json": []crp.TrustRoot{{
 			ID: root, Class: crp.SignerCommunity, NamespacePrefixes: []string{namespace},
-			Keys: []crp.TrustKey{{ID: "launcher-key", PublicKey: publicKey}},
+			Keys: []crp.TrustKey{{ID: "launcher-key", Algorithm: pqsign.Algorithm, PublicKey: publicKey}},
 		}},
 		"intent-keys.json": productionCWEDPIntentKeysFile{Keys: []productionCWEDPIntentKey{{
-			ID: "launcher-intent", PublicKey: base64.StdEncoding.EncodeToString(publicKey),
+			ID: "launcher-intent", Algorithm: pqsign.Algorithm, PublicKey: base64.StdEncoding.EncodeToString(publicKey),
 		}}},
 	}
 	for name, value := range files {

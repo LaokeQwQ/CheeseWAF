@@ -1,16 +1,16 @@
 package extensions
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 )
 
 func TestSignMarshalParseAndVerifyRiskHint(t *testing.T) {
-	_, private, err := ed25519.GenerateKey(rand.Reader)
+	_, private, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -29,7 +29,7 @@ func TestSignMarshalParseAndVerifyRiskHint(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if err := Verify(parsed, map[string]TrustKey{attested.Integrity.KeyID: {ID: attested.Integrity.KeyID, PublicKey: private.Public().(ed25519.PublicKey)}}, VerifyOptions{
+	if err := Verify(parsed, map[string]TrustKey{attested.Integrity.KeyID: {ID: attested.Integrity.KeyID, PublicKey: private.PublicKey().Bytes()}}, VerifyOptions{
 		Now: now.Add(2 * time.Second), MaxTTL: 10 * time.Minute, PolicyEpoch: 17, SiteRef: "site:demo",
 		SubjectHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 	}); err != nil {
@@ -41,7 +41,7 @@ func TestSignMarshalParseAndVerifyRiskHint(t *testing.T) {
 }
 
 func TestVerifyRejectsTamperingAndReturnsAuditCode(t *testing.T) {
-	_, private, err := ed25519.GenerateKey(rand.Reader)
+	_, private, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -52,14 +52,14 @@ func TestVerifyRejectsTamperingAndReturnsAuditCode(t *testing.T) {
 		t.Fatal(err)
 	}
 	attested.Payload = []byte(`{"api_version":"cheesewaf/risk-hint/v1","policy_epoch":2}`)
-	err = Verify(attested, map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.Public().(ed25519.PublicKey)}}, VerifyOptions{Now: now, PolicyEpoch: 1})
+	err = Verify(attested, map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.PublicKey().Bytes()}}, VerifyOptions{Now: now, PolicyEpoch: 1})
 	if !errors.Is(err, ErrPayloadDigest) || AuditCode(err) != string(RejectPayloadDigest) {
 		t.Fatalf("err = %v, code=%s, want digest rejection", err, AuditCode(err))
 	}
 }
 
 func TestVerifyRejectsKeyLifecycleTTLPolicyAndScope(t *testing.T) {
-	_, private, err := ed25519.GenerateKey(rand.Reader)
+	_, private, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func TestVerifyRejectsKeyLifecycleTTLPolicyAndScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	key := TrustKey{ID: "host-v1", PublicKey: private.Public().(ed25519.PublicKey), NotBefore: now.Add(time.Minute)}
+	key := TrustKey{ID: "host-v1", PublicKey: private.PublicKey().Bytes(), NotBefore: now.Add(time.Minute)}
 	err = Verify(attested, map[string]TrustKey{"host-v1": key}, VerifyOptions{Now: now, PolicyEpoch: 9, SiteRef: "site:a"})
 	if !errors.Is(err, ErrKeyOutsideValidity) {
 		t.Fatalf("key window err = %v", err)
@@ -97,7 +97,7 @@ func TestVerifyRejectsKeyLifecycleTTLPolicyAndScope(t *testing.T) {
 }
 
 func TestSignerRejectsNonCanonicalAndOverlongTTL(t *testing.T) {
-	_, private, err := ed25519.GenerateKey(rand.Reader)
+	_, private, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,7 +129,7 @@ func ptrTime(value time.Time) *time.Time { return &value }
 // Sign canonicalizes without HTML escaping. Parse must rebuild the payload the
 // same way, or any value containing <, >, or & fails verification.
 func TestParsePreservesCanonicalBytesForHTMLEscapedContent(t *testing.T) {
-	_, private, err := ed25519.GenerateKey(rand.Reader)
+	_, private, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,10 +148,41 @@ func TestParsePreservesCanonicalBytesForHTMLEscapedContent(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse: %v", err)
 	}
-	if err := Verify(parsed, map[string]TrustKey{attested.Integrity.KeyID: {ID: attested.Integrity.KeyID, PublicKey: private.Public().(ed25519.PublicKey)}}, VerifyOptions{
+	if err := Verify(parsed, map[string]TrustKey{attested.Integrity.KeyID: {ID: attested.Integrity.KeyID, PublicKey: private.PublicKey().Bytes()}}, VerifyOptions{
 		Now: now.Add(2 * time.Second), MaxTTL: 10 * time.Minute, PolicyEpoch: 17, SiteRef: "site:demo",
 		SubjectHash: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
 	}); err != nil {
 		t.Fatalf("verify: %v", err)
+	}
+}
+
+func TestHostRequiresMLDSA65WithoutFallback(t *testing.T) {
+	pub, sk, err := pqsign.GenerateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 10, 4, 12, 0, 0, 0, time.UTC)
+	signer := Signer{KeyID: "host", PrivateKey: sk}
+	out, err := signer.Sign([]byte(`{"policy_epoch":1}`), at)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := map[string]TrustKey{"host": {ID: "host", PublicKey: pub}}
+	if err := Verify(out, keys, VerifyOptions{Now: at}); err != nil {
+		t.Fatal(err)
+	}
+	changed := out
+	changed.Integrity.Algorithm = "ed25519"
+	if err := Verify(changed, keys, VerifyOptions{Now: at}); !errors.Is(err, ErrInvalidAttestation) {
+		t.Fatalf("legacy algorithm: %v", err)
+	}
+	changed = out
+	changed.Integrity.Value = out.Integrity.Value[:88]
+	if err := Verify(changed, keys, VerifyOptions{Now: at}); !errors.Is(err, ErrSignatureInvalid) {
+		t.Fatalf("short signature: %v", err)
+	}
+	keys["host"] = TrustKey{ID: "host", PublicKey: make([]byte, 32)}
+	if err := Verify(out, keys, VerifyOptions{Now: at}); !errors.Is(err, ErrUnknownKey) {
+		t.Fatalf("short public key: %v", err)
 	}
 }

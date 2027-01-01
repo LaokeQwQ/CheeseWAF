@@ -98,7 +98,7 @@ CheeseWAF Core Engine
 
 - **Core Engine (CheeseWAF)**: Handles reverse proxying, AST inspection, rate limiting, administrative operations, and background ALAP auditing.
 - **Gateway Adapters ([CheeseWAF-Adapters](https://github.com/LaokeQwQ/CheeseWAF-Adapters))**: A standalone `adapterd` daemon. Deploys via `auth_request` or `ext_authz` alongside existing NGINX, Envoy, or Kubernetes Ingress setups without replacing gateways.
-- **Security Resource Packages ([CheeseSec_Plugin](https://github.com/LaokeQwQ/CheeseSec_Plugin))**: Implements the CRP v1 specification. Packages use Ed25519 multi-signatures and monotonic version sequences to support fully offline verification.
+- **Security Resource Packages ([CheeseSec_Plugin](https://github.com/LaokeQwQ/CheeseSec_Plugin))**: Implements the CRP v1 specification. Packages use ML-DSA-65 multi-signatures and monotonic version sequences to support fully offline verification.
 
 ---
 
@@ -111,7 +111,7 @@ CheeseWAF Core Engine
 - **0–5 Paranoia Levels**: Distinguishes between isolated exploit payloads and attacks embedded inside long text fields, with temporary escalation windows (`promote_seconds`).
 - **Access Control & Bot Defense**: Built-in IP allow/block lists, GeoIP blocking, client soft fingerprinting, slider CAPTCHAs, and sharded sliding-window rate limiting.
 - **Flexible Gateway Integration**: Operates as a standalone reverse proxy or sidecar integration for NGINX, Envoy, and Kubernetes Ingress via `adapterd`.
-- **Offline Security Plugins**: Supports CRP v1 offline packages with Ed25519 signature checks and rollback protection.
+- **Offline Security Plugins**: Supports CRP v1 offline packages with ML-DSA-65 signature checks and rollback protection.
 - **Experimental EDR**: An optional local process correlates redacted events and proposes responses. It collects no host telemetry and never enforces a block.
 - **Tri-Interface Management**: Responsive Web UI, interactive terminal CLI (`waf-cli`), and REST API.
 - **Storage options**: Use embedded SQLite for the default profile and optionally send access logs to PostgreSQL.
@@ -525,12 +525,14 @@ location = /cheesewaf-check {
 
 ## Security Plugins & Resource Packages
 
-CheeseWAF loads external security rules via [CheeseSec_Plugin](https://github.com/LaokeQwQ/CheeseSec_Plugin). Packages follow the CRP v1 (CheeseWAF Resources Package) specification using standard ZIP archives with Ed25519 digital signatures.
+CheeseWAF loads external security rules via [CheeseSec_Plugin](https://github.com/LaokeQwQ/CheeseSec_Plugin). Packages follow the CRP v1 (CheeseWAF Resources Package) specification using standard ZIP archives with ML-DSA-65 digital signatures.
+
+> **Upgrade:** provision new public keys and re-sign packages before switching. Legacy signatures are not accepted for admission. Back up the audit journal and its matching key before the first start. See the [signature migration guide](docs/architecture/crp-contract.md#signature-migration).
 
 ### CRP v1 Specification
 
 - **Package Structure**: A valid `.crp` archive contains `manifest.json`, `signatures/manifest.json`, and `artifact/<file>`.
-- **Digital Signatures**: Uses Ed25519 signatures and supports threshold policies (such as 2-of-3 signatures for official releases).
+- **Digital Signatures**: Uses ML-DSA-65 signatures and supports threshold policies (such as 2-of-3 signatures for official releases).
 - **Integrity Validation**: Manifests declare a unique SHA-256 payload hash and a monotonic `release_sequence` to prevent version rollbacks and replay attacks.
 
 ### CLI Operations
@@ -661,7 +663,7 @@ After a CLI import or a direct edit to the main configuration file, restart the 
 
 | Module | Technologies |
 | :--- | :--- |
-| **Networking** | Go 1.26, `chi` router, quic-go (HTTP/3 support) |
+| **Networking** | Go 1.27, `chi` router, quic-go (HTTP/3 support) |
 | **Inspection Engine** | In-process AST semantic parser, client soft fingerprinting, sharded sliding-window rate limiting |
 | **Asynchronous Review** | Memory and persistent queues, standard-compatible protocol adapters |
 | **Storage** | Embedded SQLite state storage; optional asynchronous PostgreSQL log sink |
@@ -680,7 +682,7 @@ Production frontend assets must be built using `bash scripts/ci/build-web.sh`. T
 
 ### Prerequisites
 
-- Go `1.26` or higher
+- Go `1.27.5` or higher
 - Node.js `24.x` and npm
 
 ### Build Commands

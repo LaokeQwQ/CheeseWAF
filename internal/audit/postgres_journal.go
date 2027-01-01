@@ -259,7 +259,7 @@ func (j *PostgresJournal) Records(ctx context.Context, stream string, after uint
 		}
 		var commit Commit
 		if decodeStrict(raw, &commit) != nil || uint64(sequence) != commit.Record.Sequence ||
-			commit.Record.Event.StreamID != stream || validateCommit(commit) != nil {
+			commit.Record.Event.StreamID != stream || validateStoredCommit(commit) != nil {
 			return nil, ErrCorruptChain
 		}
 		result = append(result, cloneRecord(commit.Record))
@@ -290,7 +290,7 @@ func (j *PostgresJournal) RecordByEventID(ctx context.Context, stream, eventID s
 	}
 	var commit Commit
 	if decodeStrict(raw, &commit) != nil || uint64(sequence) != commit.Record.Sequence ||
-		commit.Record.Event.StreamID != stream || validateCommit(commit) != nil {
+		commit.Record.Event.StreamID != stream || validateStoredCommit(commit) != nil {
 		return Record{}, false, ErrCorruptChain
 	}
 	return cloneRecord(commit.Record), true, nil
@@ -321,7 +321,7 @@ func (j *PostgresJournal) CheckpointPage(ctx context.Context, stream string, aft
 		}
 		var commit Commit
 		if decodeStrict(raw, &commit) != nil || uint64(sequence) != commit.Record.Sequence ||
-			commit.Record.Event.StreamID != stream || validateCommit(commit) != nil {
+			commit.Record.Event.StreamID != stream || validateStoredCommit(commit) != nil {
 			return nil, ErrCorruptChain
 		}
 		entry := CheckpointRecord{Record: cloneRecord(commit.Record)}
@@ -356,7 +356,7 @@ func (j *PostgresJournal) Last(ctx context.Context, stream string) (Record, erro
 	}
 	var commit Commit
 	if decodeStrict(raw, &commit) != nil || uint64(sequence) != commit.Record.Sequence ||
-		commit.Record.Event.StreamID != stream || validateCommit(commit) != nil {
+		commit.Record.Event.StreamID != stream || validateStoredCommit(commit) != nil {
 		return Record{}, ErrCorruptChain
 	}
 	return cloneRecord(commit.Record), nil
@@ -386,7 +386,7 @@ func (j *PostgresJournal) Checkpoint(ctx context.Context, stream string, sequenc
 	var commit Commit
 	if decodeStrict(raw, &commit) != nil || storedSequence <= 0 || uint64(storedSequence) != sequence ||
 		commit.Record.Sequence != sequence || commit.Record.Event.StreamID != stream ||
-		commit.Record.Event.EventID != eventID || commit.Record.Hash != recordHash || validateCommit(commit) != nil {
+		commit.Record.Event.EventID != eventID || commit.Record.Hash != recordHash || validateStoredCommit(commit) != nil {
 		return nil, ErrCorruptChain
 	}
 	if commit.Checkpoint == nil {
@@ -534,7 +534,7 @@ func (j *PostgresJournal) Verify(ctx context.Context, stream string) error {
 			}
 			var commit Commit
 			if decodeStrict(raw, &commit) != nil || uint64(sequence) != after+1 || uint64(sequence) != commit.Record.Sequence ||
-				commit.Record.Event.StreamID != stream || commit.Record.PreviousHash != previousHash || validateCommit(commit) != nil {
+				commit.Record.Event.StreamID != stream || commit.Record.PreviousHash != previousHash || validateStoredCommit(commit) != nil {
 				rows.Close()
 				return ErrCorruptChain
 			}
