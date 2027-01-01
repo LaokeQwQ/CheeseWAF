@@ -1,6 +1,7 @@
 package captcha
 
 import (
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -80,11 +81,20 @@ func populateVisualScratch(opts BehaviorOptions, tok *behaviorToken, p *Behavior
 	p.Prompt = fmt.Sprintf("请完整刮出 %d 个%s后点击校验", targetCount, shape.name)
 	p.Width, p.Height = scratchWidth, scratchHeight
 	p.Track = trackPresentation(tok)
-	p.Image, err = imageengine.PNGDataURI(canvas, engine.Limits)
+	// The transport cap applies after base64, including its data URI prefix.
+	// Keep the full-color canvas when it fits. On overflow, quantize only the
+	// same background; never regenerate targets or flatten the mask's alpha.
+	const maxPNG = ((64 << 10) - len("data:image/png;base64,")) / 4 * 3
+	limits := engine.Limits
+	limits.MaxEncodedBytes = min(limits.MaxEncodedBytes, maxPNG)
+	p.Image, err = imageengine.PNGDataURI(canvas, limits)
+	if errors.Is(err, imageengine.ErrResourceLimit) {
+		p.Image, err = imageengine.PNGDataURI(quantizeSelectionImage(canvas), limits)
+	}
 	if err != nil {
 		return err
 	}
-	p.Piece, err = imageengine.PNGDataURI(mask, engine.Limits)
+	p.Piece, err = imageengine.PNGDataURI(mask, limits)
 	return err
 }
 
