@@ -123,6 +123,10 @@ cheesewaf crp verify --package ./release.crp \
   --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 ```
 
+高风险操作在 `crp verify` 和 `crp stage` 时都要加上 `--high-risk`。核对 `signature_algorithm`、`valid_signatures` 和 `required_signatures`。例如，只有三把公钥的官方根即使三把都签名，也不能通过 3-of-5 的门槛。
+
+**已有插件运行目录的站点：** 程序启动时会复核 `current`、`staged` 和 `previous` 三个槽位。任一槽仍有旧签名，原目录都可能无法打开。切换前请备份原目录和审批记录，逐个核对插件身份及已接受的最高发布序号。在隔离环境用独立的 `--runtime-dir` 演练重新暂存，确保每个包的序号都高于原记录。新目录不会自动继承历史序号或授权；由控制面核对并审批后再切换。不要清空旧目录、手改状态文件或把未激活的暂存当成迁移成功。
+
 ### 审计日志切换与回退
 
 1. 停止同一 `management` 流的全部写入，备份数据库、数据目录、原程序及配置。旧版的 `audit/checkpoint-ed25519.key` 必须与有旧检查点的日志匹配。将备份加密保存，先在副本上演练。

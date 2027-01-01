@@ -539,13 +539,15 @@ CheeseWAF loads external security rules via [CheeseSec_Plugin](https://github.co
 
 The CheeseWAF CLI provides offline verification and staging commands:
 
+For high-risk operations, add `--high-risk` to **both** commands. Compare the reported algorithm, valid signature count and required threshold before staging.
+
 ```bash
 # 1. Verify signatures and trust roots offline
 cheesewaf crp verify \
   --package ./rules-pack.crp \
   --trust-roots ./trust-roots.json \
   --sources ./sources.json \
-  --now 2026-09-06T12:00:00Z
+  --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 # 2. Stage verified package into the protected runtime directory
 cheesewaf crp stage \
@@ -553,7 +555,7 @@ cheesewaf crp stage \
   --trust-roots ./trust-roots.json \
   --sources ./sources.json \
   --runtime-dir /var/lib/cheesewaf/crp-runtime \
-  --now 2026-09-08T12:00:00Z
+  --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 ```
 
 Packages that fail signature checks or originate from unregistered sources are rejected by the security engine.

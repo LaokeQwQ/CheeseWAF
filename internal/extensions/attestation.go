@@ -13,9 +13,9 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
-	"fmt"
-	"io"
 	"strings"
 	"time"
 
@@ -397,17 +397,15 @@ func PayloadDigest(raw []byte) (string, error) {
 }
 
 func canonicalJSON(raw []byte) ([]byte, error) {
-	if len(raw) == 0 || len(raw) > 1<<20 {
+	// The map used for canonicalization would otherwise silently merge
+	// duplicate names before the integrity object can be inspected.
+	if len(raw) == 0 || len(raw) > 1<<20 || !jsontext.Value(raw).IsValid() {
 		return nil, ErrInvalidPayload
 	}
 	var value any
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	if err := decoder.Decode(&value); err != nil {
-		return nil, ErrInvalidPayload
-	}
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
 		return nil, ErrInvalidPayload
 	}
 	var out bytes.Buffer
@@ -450,14 +448,5 @@ func validID(value string) bool {
 }
 
 func decodeStrict(raw []byte, out any) error {
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(out); err != nil {
-		return err
-	}
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		return fmt.Errorf("trailing JSON")
-	}
-	return nil
+	return jsonv2.Unmarshal(raw, out, jsonv2.RejectUnknownMembers(true))
 }

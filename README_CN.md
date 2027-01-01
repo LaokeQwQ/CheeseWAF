@@ -537,13 +537,15 @@ CheeseWAF 支持通过 [CheeseSec_Plugin](https://github.com/LaokeQwQ/CheeseSec_
 
 CheeseWAF CLI 提供针对 CRP 资源包的完整离线验证与受控暂存能力：
 
+高风险操作要在验签和暂存两步都加上 `--high-risk`。暂存前核对验签结果中的算法、有效签名数和所需阈值。
+
 ```bash
 # 1. 离线验证 CRP 资源包签名与来源有效性
 cheesewaf crp verify \
   --package ./rules-pack.crp \
   --trust-roots ./trust-roots.json \
   --sources ./sources.json \
-  --now 2026-09-06T12:00:00Z
+  --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
 # 2. 验证通过后写入本地受保护的暂存目录（仅保存，不直接激活执行）
 cheesewaf crp stage \
@@ -551,7 +553,7 @@ cheesewaf crp stage \
   --trust-roots ./trust-roots.json \
   --sources ./sources.json \
   --runtime-dir /var/lib/cheesewaf/crp-runtime \
-  --now 2026-09-08T12:00:00Z
+  --now "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 ```
 
 未通过签名校验或来源未注册的资源包将被核心安全引擎直接拒绝。

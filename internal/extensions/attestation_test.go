@@ -186,3 +186,19 @@ func TestHostRequiresMLDSA65WithoutFallback(t *testing.T) {
 		t.Fatalf("short public key: %v", err)
 	}
 }
+
+func TestAttestationRejectsDuplicateFieldsBeforeCanonicalization(t *testing.T) {
+	for _, raw := range []string{
+		`{"claim":"first","claim":"second"}`,
+		`{"nested":{"one":1,"on\u0065":2}}`,
+		`{"integrity":{"algorithm":"legacy","algorithm":"ml-dsa-65"}}`,
+	} {
+		if _, err := canonicalJSON([]byte(raw)); err == nil {
+			t.Fatalf("accepted duplicate in %s", raw)
+		}
+	}
+	var info Integrity
+	if err := decodeStrict([]byte(`{"Algorithm":"ml-dsa-65"}`), &info); err == nil {
+		t.Fatal("accepted aliased algorithm field")
+	}
+}
