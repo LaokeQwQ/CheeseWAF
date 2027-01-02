@@ -13,7 +13,7 @@ func FuzzParseArchiveSignatures(f *testing.F) {
 		[]byte(`null`),
 		[]byte(`{}`),
 		[]byte(`[{}]`),
-		[]byte(`[{"key_id":"k","algorithm":"ed25519","value":"","signed_at":"2026-10-23T12:00:00Z"}]`),
+		[]byte(`[{"key_id":"k","algorithm":"ml-dsa-65","value":"","signed_at":"2026-10-23T12:00:00Z"}]`),
 		[]byte(`[{"key_id":"k","key_id":"k2"}]`),
 		[]byte(`[] trailing`),
 	} {

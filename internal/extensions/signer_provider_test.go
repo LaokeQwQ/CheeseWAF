@@ -1,23 +1,25 @@
 package extensions
 
 import (
+	"bytes"
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 )
 
 func TestMemorySignerProviderRotatesWithoutPrivateKeySnapshot(t *testing.T) {
 	now := time.Date(2026, 10, 4, 12, 0, 0, 0, time.UTC)
-	pub1, private1, err := ed25519.GenerateKey(rand.Reader)
+	pub1, private1, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, private2, err := ed25519.GenerateKey(rand.Reader)
+	_, private2, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -37,10 +39,10 @@ func TestMemorySignerProviderRotatesWithoutPrivateKeySnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(encoded), "private") || strings.Contains(string(encoded), "seed") {
+	if strings.Contains(strings.ToLower(string(encoded)), `"private`) || strings.Contains(strings.ToLower(string(encoded)), `"seed`) || strings.Contains(string(encoded), base64.StdEncoding.EncodeToString(private1.Bytes())) || strings.Contains(string(encoded), base64.StdEncoding.EncodeToString(private2.Bytes())) {
 		t.Fatalf("private material leaked in snapshot: %s", encoded)
 	}
-	if !ed25519.PublicKey(snapshot.Keys["host-v1"].PublicKey).Equal(pub1) {
+	if !bytes.Equal(snapshot.Keys["host-v1"].PublicKey, pub1) {
 		t.Fatal("snapshot public key mismatch")
 	}
 	out, err := p.Sign(context.Background(), []byte(`{"api_version":"cheesewaf/risk-hint/v1","policy_epoch":1}`), now)
@@ -70,7 +72,7 @@ func TestMemorySignerProviderRotatesWithoutPrivateKeySnapshot(t *testing.T) {
 
 func TestMemorySignerProviderRevocationAndValidityBoundaries(t *testing.T) {
 	now := time.Date(2026, 10, 4, 12, 0, 0, 0, time.UTC)
-	_, private, err := ed25519.GenerateKey(rand.Reader)
+	_, private, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -112,7 +114,7 @@ func TestMemorySignerProviderContextCancellationAndConfigBoundaries(t *testing.T
 	if _, err := NewMemorySignerProvider(MemorySignerProviderOptions{}); !errors.Is(err, ErrSignerKeyNotUsable) {
 		t.Fatalf("empty config err=%v", err)
 	}
-	_, private, err := ed25519.GenerateKey(rand.Reader)
+	_, private, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}

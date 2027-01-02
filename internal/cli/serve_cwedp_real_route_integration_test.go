@@ -4,9 +4,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"context"
-	"crypto/ed25519"
 	"crypto/md5" // #nosec G501 -- CWEDP compatibility digest.
-	"crypto/rand"
+	"crypto/mldsa"
 	"crypto/sha1" // #nosec G505 -- CWEDP compatibility digest.
 	"crypto/sha256"
 	"crypto/tls"
@@ -36,6 +35,7 @@ import (
 	"github.com/LaokeQwQ/CheeseWAF/internal/cwedp"
 	"github.com/LaokeQwQ/CheeseWAF/internal/cwedp/transport"
 	"github.com/LaokeQwQ/CheeseWAF/internal/netlease"
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 	"github.com/LaokeQwQ/CheeseWAF/internal/setup"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/stdlib"
@@ -310,13 +310,13 @@ func startRunServeCWEDPMTLSPeer(t *testing.T, port int, archive []byte, caPath, 
 	return &runServeCWEDPPeer{server: server, listener: listener, Port: port, pin: transport.CertificateFingerprint(leaf)}
 }
 
-func seedRunServeCWEDPOnlineAdmission(t *testing.T, root string) ([]byte, cwedp.Source, string, ed25519.PrivateKey) {
+func seedRunServeCWEDPOnlineAdmission(t *testing.T, root string) ([]byte, cwedp.Source, string, *mldsa.PrivateKey) {
 	t.Helper()
-	publicKeys := make([]ed25519.PublicKey, 3)
-	privateKeys := make([]ed25519.PrivateKey, 3)
+	publicKeys := make([][]byte, 3)
+	privateKeys := make([]*mldsa.PrivateKey, 3)
 	var err error
 	for index := range privateKeys {
-		publicKeys[index], privateKeys[index], err = ed25519.GenerateKey(rand.Reader)
+		publicKeys[index], privateKeys[index], err = pqsign.GenerateKey()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -355,7 +355,7 @@ func seedRunServeCWEDPOnlineAdmission(t *testing.T, root string) ([]byte, cwedp.
 	if err := writer.Close(); err != nil {
 		t.Fatal(err)
 	}
-	intentPublic, intentPrivate, err := ed25519.GenerateKey(rand.Reader)
+	intentPublic, intentPrivate, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,8 +365,8 @@ func seedRunServeCWEDPOnlineAdmission(t *testing.T, root string) ([]byte, cwedp.
 	}
 	files := map[string]any{
 		"sources.json":     []crp.SourceRootRegistration{{ID: trustRoot, NamespacePrefixes: []string{namespace}, Sources: []string{source.ID}}},
-		"trust-roots.json": []crp.TrustRoot{{ID: trustRoot, Class: crp.SignerOfficial, NamespacePrefixes: []string{namespace}, Keys: []crp.TrustKey{{ID: "cwedp-route-key-1", PublicKey: publicKeys[0], Class: crp.SignerOfficial}, {ID: "cwedp-route-key-2", PublicKey: publicKeys[1], Class: crp.SignerOfficial}, {ID: "cwedp-route-key-3", PublicKey: publicKeys[2], Class: crp.SignerOfficial}}}},
-		"intent-keys.json": productionCWEDPIntentKeysFile{Keys: []productionCWEDPIntentKey{{ID: "cwedp-route-intent", PublicKey: base64.StdEncoding.EncodeToString(intentPublic)}}},
+		"trust-roots.json": []crp.TrustRoot{{ID: trustRoot, Class: crp.SignerOfficial, NamespacePrefixes: []string{namespace}, Keys: []crp.TrustKey{{ID: "cwedp-route-key-1", Algorithm: pqsign.Algorithm, PublicKey: publicKeys[0], Class: crp.SignerOfficial}, {ID: "cwedp-route-key-2", Algorithm: pqsign.Algorithm, PublicKey: publicKeys[1], Class: crp.SignerOfficial}, {ID: "cwedp-route-key-3", Algorithm: pqsign.Algorithm, PublicKey: publicKeys[2], Class: crp.SignerOfficial}}}},
+		"intent-keys.json": productionCWEDPIntentKeysFile{Keys: []productionCWEDPIntentKey{{ID: "cwedp-route-intent", Algorithm: pqsign.Algorithm, PublicKey: base64.StdEncoding.EncodeToString(intentPublic)}}},
 	}
 	for name, value := range files {
 		raw, err := json.Marshal(value)
@@ -392,7 +392,7 @@ func configureRunServeCWEDPOnlineRegistry(t *testing.T, root, publicHost string,
 	}
 }
 
-func signRunServeCWEDPIntent(t *testing.T, archive []byte, source cwedp.Source, key ed25519.PrivateKey) cwedp.DistributionIntent {
+func signRunServeCWEDPIntent(t *testing.T, archive []byte, source cwedp.Source, key *mldsa.PrivateKey) cwedp.DistributionIntent {
 	t.Helper()
 	md5sum := md5.Sum(archive)
 	sha1sum := sha1.Sum(archive)
@@ -402,7 +402,11 @@ func signRunServeCWEDPIntent(t *testing.T, archive []byte, source cwedp.Source, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	intent.Signature = "cwedp-route-intent:" + base64.StdEncoding.EncodeToString(ed25519.Sign(key, payload))
+	signature, err := pqsign.Sign(key, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent.Signature = "cwedp-route-intent:" + base64.StdEncoding.EncodeToString(signature)
 	return intent
 }
 

@@ -1,24 +1,30 @@
 package audit
 
 import (
+	"bytes"
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 )
 
 type RuntimeOptions struct {
-	Journal         Journal
-	Spool           EncryptedSpool
-	Signer          Signer
-	Verifiers       map[string]ed25519.PublicKey
-	Outboxes        []OutboxAdapter
-	StreamID        string
-	QueueCapacity   int
-	CheckpointEvery uint64
-	Now             func() time.Time
+	Migration *CheckpointMigration
+	// RequireKnownKeys rejects unknown peer signers during startup. Full
+	// Verify always requires every verification key.
+	RequireKnownKeys bool
+	Journal          Journal
+	Spool            EncryptedSpool
+	Signer           Signer
+	Verifiers        map[string][]byte
+	Outboxes         []OutboxAdapter
+	StreamID         string
+	QueueCapacity    int
+	CheckpointEvery  uint64
+	Now              func() time.Time
 }
 
 // EventAppender is the narrow metadata-only boundary exposed to callers that
@@ -38,10 +44,11 @@ type appendResult struct {
 	err    error
 }
 type Runtime struct {
+	migration       *CheckpointMigration
 	journal         Journal
 	spool           EncryptedSpool
 	signer          Signer
-	verifiers       map[string]ed25519.PublicKey
+	verifiers       map[string][]byte
 	outboxes        []OutboxAdapter
 	stream          string
 	checkpointEvery uint64
@@ -82,9 +89,18 @@ func NewRuntime(o RuntimeOptions) (*Runtime, error) {
 		return nil, ErrSignerUnavailable
 	}
 	r := &Runtime{journal: o.Journal, spool: o.Spool, signer: o.Signer, verifiers: cloneVerifierKeys(o.Verifiers), outboxes: append([]OutboxAdapter(nil), o.Outboxes...), stream: o.StreamID, checkpointEvery: o.CheckpointEvery, now: o.Now, queue: make(chan queuedEvent, o.QueueCapacity), idle: closedChan(), events: make(map[string]Record), spooling: !o.Journal.Durable() && o.Spool != nil}
-	if s, ok := o.Signer.(Ed25519Signer); ok && len(r.verifiers) == 0 && len(s.PrivateKey) == ed25519.PrivateKeySize {
-		r.verifiers = map[string]ed25519.PublicKey{s.ID: append(ed25519.PublicKey(nil), s.PrivateKey.Public().(ed25519.PublicKey)...)}
+	if s, ok := o.Signer.(interface{ PublicKeyBytes() []byte }); ok {
+		pub := s.PublicKeyBytes()
+		if !pqsign.ValidPublicKey(pub) {
+			return nil, ErrSignerUnavailable
+		}
+		id := o.Signer.KeyID()
+		if other, exists := r.verifiers[id]; exists && !bytes.Equal(pub, other) {
+			return nil, ErrCheckpointInvalid
+		}
+		r.verifiers[id] = pub
 	}
+	r.migration = o.Migration.clone()
 	last, err := o.Journal.Last(context.Background(), o.StreamID)
 	if err != nil {
 		return nil, err
@@ -106,46 +122,18 @@ func NewRuntime(o RuntimeOptions) (*Runtime, error) {
 	if err := o.Journal.Verify(context.Background(), o.StreamID); err != nil {
 		return nil, err
 	}
-	// Verify every checkpoint in pages; only the recent rows stay resident.
-	// The head is pinned first so a writer on another node cannot keep the
-	// loop chasing new events forever.
-	target := last.Sequence
-	if reader, ok := o.Journal.(CheckpointReader); ok {
-		for cursor := uint64(0); cursor < target; {
-			batch, err := reader.CheckpointPage(context.Background(), o.StreamID, cursor, checkpointPageSize)
-			if err != nil {
-				return nil, err
-			}
-			if len(batch) == 0 {
-				break
-			}
-			for _, entry := range batch {
-				if entry.Record.Sequence > target {
-					break
-				}
-				cursor = entry.Record.Sequence
-				cp := entry.Checkpoint
-				if cp == nil {
-					continue
-				}
-				if _, known := r.verifiers[cp.KeyID]; !known {
-					continue
-				}
-				if VerifyCheckpoint(o.StreamID, entry.Record, *cp, r.verifiers) != nil {
-					return nil, ErrCheckpointInvalid
-				}
-			}
-		}
+	if err := r.verifyCheckpoints(context.Background(), last.Sequence, o.RequireKnownKeys); err != nil {
+		return nil, err
 	}
 	r.worker.Add(1)
 	go r.run()
 	return r, nil
 }
 func closedChan() chan struct{} { ch := make(chan struct{}); close(ch); return ch }
-func cloneVerifierKeys(in map[string]ed25519.PublicKey) map[string]ed25519.PublicKey {
-	out := make(map[string]ed25519.PublicKey, len(in))
+func cloneVerifierKeys(in map[string][]byte) map[string][]byte {
+	out := make(map[string][]byte, len(in))
 	for id, key := range in {
-		out[id] = append(ed25519.PublicKey(nil), key...)
+		out[id] = append([]byte(nil), key...)
 	}
 	return out
 }
@@ -322,7 +310,7 @@ const runtimeEventCache = 4096
 
 // checkpointPageSize bounds how many records are read per page while verifying
 // historic checkpoints.
-const checkpointPageSize = 2000
+const checkpointPageSize = 256
 
 // pruneEventCacheLocked drops events that fell out of the recent window.
 func (r *Runtime) pruneEventCacheLocked() {
@@ -346,7 +334,7 @@ func (r *Runtime) makeCheckpoint(event Event, rec Record) (*Checkpoint, error) {
 	if r.signer == nil || !(event.Class == EventClassCritical || r.checkpointEvery > 0 && rec.Sequence%r.checkpointEvery == 0) {
 		return nil, nil
 	}
-	cp := Checkpoint{StreamID: r.stream, Sequence: rec.Sequence, Hash: rec.Hash, KeyID: r.signer.KeyID(), At: r.now().UTC()}
+	cp := Checkpoint{Algorithm: pqsign.Algorithm, StreamID: r.stream, Sequence: rec.Sequence, Hash: rec.Hash, KeyID: r.signer.KeyID(), At: r.now().UTC()}
 	sig, err := r.signer.Sign(checkpointMessage(cp))
 	if err != nil {
 		return nil, err
@@ -494,24 +482,13 @@ func (r *Runtime) Verify(ctx context.Context) error {
 	if err := r.journal.Verify(ctx, r.stream); err != nil {
 		return err
 	}
-	rows, err := r.journal.Records(ctx, r.stream, 0, 0)
+	last, err := r.journal.Last(ctx, r.stream)
 	if err != nil {
 		return err
 	}
-	for _, row := range rows {
-		cp, err := r.journal.Checkpoint(ctx, r.stream, row.Sequence)
-		if err != nil {
-			return err
-		}
-		if cp == nil {
-			continue
-		}
-		if len(r.verifiers) == 0 || VerifyCheckpoint(r.stream, row, *cp, r.verifiers) != nil {
-			return ErrCheckpointInvalid
-		}
-	}
-	return nil
+	return r.verifyCheckpoints(ctx, last.Sequence, true)
 }
+
 func (r *Runtime) Close() error {
 	if r == nil {
 		return nil

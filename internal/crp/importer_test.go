@@ -1,21 +1,22 @@
 package crp
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"encoding/json"
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 )
 
 func TestImportOfflineEnforcesAllBoundaries(t *testing.T) {
 	artifact := []byte("offline-artifact")
 	now := time.Date(2026, 9, 6, 12, 0, 0, 0, time.UTC)
-	private := make([]ed25519.PrivateKey, 3)
+	private := make([]*mldsa.PrivateKey, 3)
 	var err error
 	for i := range private {
-		_, private[i], err = ed25519.GenerateKey(rand.Reader)
+		_, private[i], err = pqsign.GenerateKey()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -40,7 +41,7 @@ func TestImportOfflineEnforcesAllBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	trust, err := NewTrustStore([]TrustRoot{{ID: "vendor-root-v1", Class: SignerOfficial, NamespacePrefixes: []string{"official/"}, Keys: []TrustKey{{ID: "official-a", PublicKey: private[0].Public().(ed25519.PublicKey), Class: SignerOfficial}, {ID: "official-b", PublicKey: private[1].Public().(ed25519.PublicKey), Class: SignerOfficial}, {ID: "official-c", PublicKey: private[2].Public().(ed25519.PublicKey), Class: SignerOfficial}}}})
+	trust, err := NewTrustStore([]TrustRoot{{ID: "vendor-root-v1", Class: SignerOfficial, NamespacePrefixes: []string{"official/"}, Keys: []TrustKey{{ID: "official-a", Algorithm: pqsign.Algorithm, PublicKey: private[0].PublicKey().Bytes(), Class: SignerOfficial}, {ID: "official-b", Algorithm: pqsign.Algorithm, PublicKey: private[1].PublicKey().Bytes(), Class: SignerOfficial}, {ID: "official-c", Algorithm: pqsign.Algorithm, PublicKey: private[2].PublicKey().Bytes(), Class: SignerOfficial}}}})
 	if err != nil {
 		t.Fatal(err)
 	}
