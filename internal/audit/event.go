@@ -5,7 +5,7 @@ package audit
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +14,8 @@ import (
 	"io"
 	"strings"
 	"time"
+
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 )
 
 type EventClass string
@@ -86,6 +88,7 @@ type Commit struct {
 }
 
 type Checkpoint struct {
+	Algorithm string    `json:"algorithm,omitempty"`
 	StreamID  string    `json:"stream_id"`
 	Sequence  uint64    `json:"sequence"`
 	Hash      string    `json:"hash"`
@@ -213,14 +216,19 @@ func validateRecord(r Record) error {
 }
 
 func checkpointMessage(cp Checkpoint) []byte {
+	return checkpointPayload("cheesewaf.audit.checkpoint.v2", cp)
+}
+
+func checkpointPayload(domain string, cp Checkpoint) []byte {
 	b, _ := json.Marshal(struct {
-		Domain   string    `json:"domain"`
-		StreamID string    `json:"stream_id"`
-		Sequence uint64    `json:"sequence"`
-		Hash     string    `json:"hash"`
-		KeyID    string    `json:"key_id"`
-		At       time.Time `json:"at"`
-	}{"cheesewaf.audit.checkpoint.v1", cp.StreamID, cp.Sequence, cp.Hash, cp.KeyID, cp.At.UTC().Round(0)})
+		Algorithm string    `json:"algorithm,omitempty"`
+		Domain    string    `json:"domain"`
+		StreamID  string    `json:"stream_id"`
+		Sequence  uint64    `json:"sequence"`
+		Hash      string    `json:"hash"`
+		KeyID     string    `json:"key_id"`
+		At        time.Time `json:"at"`
+	}{cp.Algorithm, domain, cp.StreamID, cp.Sequence, cp.Hash, cp.KeyID, cp.At.UTC().Round(0)})
 	return b
 }
 
@@ -228,38 +236,58 @@ type Signer interface {
 	KeyID() string
 	Sign([]byte) ([]byte, error)
 }
-type Ed25519Signer struct {
+type MLDSA65Signer struct {
 	ID         string
-	PrivateKey ed25519.PrivateKey
+	PrivateKey *mldsa.PrivateKey
 }
 
-func (s Ed25519Signer) KeyID() string { return s.ID }
-func (s Ed25519Signer) Sign(message []byte) ([]byte, error) {
-	if !validID(s.ID, false) || len(s.PrivateKey) != ed25519.PrivateKeySize {
+func (s MLDSA65Signer) KeyID() string { return s.ID }
+func (s MLDSA65Signer) Sign(message []byte) ([]byte, error) {
+	if !validID(s.ID, false) || s.ID == legacyCheckpointKeyID || !pqsign.ValidPrivateKey(s.PrivateKey) {
 		return nil, ErrSignerUnavailable
 	}
-	return ed25519.Sign(s.PrivateKey, message), nil
+	return pqsign.Sign(s.PrivateKey, message)
+}
+
+func (s MLDSA65Signer) PublicKeyBytes() []byte {
+	if !pqsign.ValidPrivateKey(s.PrivateKey) {
+		return nil
+	}
+	return s.PrivateKey.PublicKey().Bytes()
+}
+
+func currentCheckpoint(cp Checkpoint) bool {
+	return cp.Algorithm == pqsign.Algorithm && cp.KeyID != legacyCheckpointKeyID && len(cp.Signature) == pqsign.SignatureSize
 }
 
 func checkpointShape(r Record, cp Checkpoint) error {
-	if cp.StreamID != r.Event.StreamID || cp.Sequence != r.Sequence || cp.Hash != r.Hash || !validID(cp.KeyID, false) || len(cp.Signature) != ed25519.SignatureSize || cp.At.IsZero() {
+	if cp.StreamID != r.Event.StreamID || cp.Sequence != r.Sequence || cp.Hash != r.Hash || !validID(cp.KeyID, false) || (!currentCheckpoint(cp) && !legacyCheckpoint(cp)) || cp.At.IsZero() {
 		return ErrCheckpointInvalid
 	}
 	return nil
 }
 
-func VerifyCheckpoint(stream string, r Record, cp Checkpoint, keys map[string]ed25519.PublicKey) error {
+func VerifyCheckpoint(stream string, r Record, cp Checkpoint, keys map[string][]byte) error {
 	if validateRecord(r) != nil || r.Event.StreamID != stream || checkpointShape(r, cp) != nil {
 		return ErrCheckpointInvalid
 	}
 	key := keys[cp.KeyID]
-	if len(key) != ed25519.PublicKeySize || !ed25519.Verify(key, checkpointMessage(cp), cp.Signature) {
+	if !currentCheckpoint(cp) || !pqsign.Verify(key, checkpointMessage(cp), cp.Signature) {
 		return ErrCheckpointInvalid
 	}
 	return nil
 }
 
+// Only persisted history may carry a v1 checkpoint. All writes, including
+// spool replay, go through this stricter gate.
 func validateCommit(c Commit) error {
+	if c.Checkpoint != nil && !currentCheckpoint(*c.Checkpoint) {
+		return ErrCheckpointInvalid
+	}
+	return validateStoredCommit(c)
+}
+
+func validateStoredCommit(c Commit) error {
 	if err := validateRecord(c.Record); err != nil {
 		return err
 	}

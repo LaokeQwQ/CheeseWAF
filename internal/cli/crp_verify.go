@@ -1,8 +1,8 @@
 package cli
 
 import (
-	"bytes"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -14,13 +14,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var (
-	crpVerifyPackage    string
-	crpVerifyTrustRoots string
-	crpVerifySources    string
-	crpVerifyNow        string
-)
-
 const (
 	crpVerifyMaxArchiveBytes = int64(1 << 30)
 	crpVerifyMaxJSONBytes    = int64(1 << 20)
@@ -28,22 +21,27 @@ const (
 
 func newCRPCommand() *cobra.Command {
 	cmd := &cobra.Command{Use: "crp", Short: "Inspect and verify CRP packages"}
-	verify := &cobra.Command{Use: "verify", Short: "Verify a local CRP package without installing or activating it", Args: cobra.NoArgs, RunE: runCRPVerify}
-	verify.Flags().StringVar(&crpVerifyPackage, "package", "", "Path to a local .crp ZIP archive")
-	verify.Flags().StringVar(&crpVerifyTrustRoots, "trust-roots", "", "JSON file containing explicit trust roots")
-	verify.Flags().StringVar(&crpVerifySources, "sources", "", "JSON file containing explicit source registrations")
-	verify.Flags().StringVar(&crpVerifyNow, "now", "", "RFC3339 verification time")
+	var packageFile, rootsFile, sourcesFile, nowFlag string
+	var highRisk bool
+	verify := &cobra.Command{Use: "verify", Short: "Verify a local CRP package without installing or activating it", Args: cobra.NoArgs, RunE: func(cmd *cobra.Command, _ []string) error {
+		return runCRPVerify(cmd, packageFile, rootsFile, sourcesFile, nowFlag, highRisk)
+	}}
+	verify.Flags().StringVar(&packageFile, "package", "", "Path to a local .crp ZIP archive")
+	verify.Flags().StringVar(&rootsFile, "trust-roots", "", "JSON file containing explicit trust roots")
+	verify.Flags().StringVar(&sourcesFile, "sources", "", "JSON file containing explicit source registrations")
+	verify.Flags().StringVar(&nowFlag, "now", "", "RFC3339 verification time")
+	verify.Flags().BoolVar(&highRisk, "high-risk", false, "Apply the same high-risk signature threshold as crp stage")
 	cmd.AddCommand(verify)
 	cmd.AddCommand(newCRPActivateCommand())
 	cmd.AddCommand(newCRPRollbackCommand())
 	return cmd
 }
 
-func runCRPVerify(cmd *cobra.Command, _ []string) error {
-	packagePath := strings.TrimSpace(crpVerifyPackage)
-	trustPath := strings.TrimSpace(crpVerifyTrustRoots)
-	sourcesPath := strings.TrimSpace(crpVerifySources)
-	nowText := strings.TrimSpace(crpVerifyNow)
+func runCRPVerify(cmd *cobra.Command, packageFile, rootsFile, sourcesFile, nowFlag string, highRisk bool) error {
+	packagePath := strings.TrimSpace(packageFile)
+	trustPath := strings.TrimSpace(rootsFile)
+	sourcesPath := strings.TrimSpace(sourcesFile)
+	nowText := strings.TrimSpace(nowFlag)
 	if packagePath == "" {
 		return errors.New("--package is required")
 	}
@@ -84,13 +82,15 @@ func runCRPVerify(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
-	result, err := crp.Import(pkg, crp.ImportOptions{MaxManifestBytes: crpVerifyMaxJSONBytes, MaxArtifactBytes: crpVerifyMaxArchiveBytes, SourceRegistry: registry, TrustStore: trust, Now: now})
+	result, err := crp.Import(pkg, crp.ImportOptions{MaxManifestBytes: crpVerifyMaxJSONBytes, MaxArtifactBytes: crpVerifyMaxArchiveBytes, SourceRegistry: registry, TrustStore: trust, Now: now, HighRisk: highRisk})
 	if err != nil {
 		return err
 	}
 	out := cmd.OutOrStdout()
 	_, _ = fmt.Fprintf(out, "manifest_identity: %s\n", result.ContentIdentity)
 	_, _ = fmt.Fprintf(out, "signature_status: %s\n", result.SignatureReport.Status)
+	_, _ = fmt.Fprintf(out, "signature_algorithm: %s\n", crp.SignatureAlgorithmMLDSA65)
+	_, _ = fmt.Fprintf(out, "valid_signatures: %d\nrequired_signatures: %d\n", result.SignatureReport.ValidSignatures, result.SignatureReport.Required)
 	_, _ = fmt.Fprintf(out, "artifact_size: %d\n", result.ArtifactSize)
 	return nil
 }
@@ -133,19 +133,9 @@ func readBoundedFile(name string, maxBytes int64) ([]byte, error) {
 }
 
 func decodeStrict(data []byte, dst any) error {
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
-		return err
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		if err == nil {
-			return errors.New("trailing JSON data")
-		}
-		return err
-	}
-	return nil
+	// Keep the existing integer nanosecond representation of max_validity
+	// while rejecting duplicate, case-aliased and unknown fields.
+	return jsonv2.Unmarshal(data, dst, jsonv2.RejectUnknownMembers(true), json.FormatDurationAsNano(true))
 }
 
 func loadTrustRoots(path string) ([]crp.TrustRoot, error) {

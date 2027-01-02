@@ -9,10 +9,9 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
-	"io"
 	"regexp"
 	"strconv"
 	"strings"
@@ -198,17 +197,8 @@ var (
 // cannot silently weaken a security gate.
 func ParseManifest(data []byte) (Manifest, error) {
 	var m Manifest
-	dec := json.NewDecoder(strings.NewReader(string(data)))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&m); err != nil {
+	if err := jsonv2.Unmarshal(data, &m, jsonv2.RejectUnknownMembers(true)); err != nil {
 		return Manifest{}, fmt.Errorf("%w: %v", ErrInvalidManifest, err)
-	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		if err == nil {
-			return Manifest{}, fmt.Errorf("%w: trailing JSON data", ErrInvalidManifest)
-		}
-		return Manifest{}, fmt.Errorf("%w: invalid trailing JSON: %v", ErrInvalidManifest, err)
 	}
 	if err := m.Validate(); err != nil {
 		return Manifest{}, err

@@ -5,7 +5,7 @@ package crp
 // is responsible for loading a TrustStore snapshot and persisting rotations.
 
 import (
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -14,10 +14,12 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 )
 
 const (
-	SignatureAlgorithmEd25519             = "ed25519"
+	SignatureAlgorithmMLDSA65             = pqsign.Algorithm
 	SignerOfficial            SignerClass = "official"
 	SignerEnterprise          SignerClass = "enterprise"
 	SignerCommunity           SignerClass = "community"
@@ -47,25 +49,26 @@ var (
 type SignerClass string
 type VerificationStatus string
 
-// Signature is an Ed25519 signature over SigningBytes(manifest). Value is
+// Signature covers the manifest, key ID, algorithm, and timestamp. Value is
 // standard base64 so the JSON representation remains portable across CLIs.
 type Signature struct {
 	KeyID     string    `json:"key_id"`
 	Algorithm string    `json:"algorithm"`
 	Value     string    `json:"value"`
-	SignedAt  time.Time `json:"signed_at,omitempty"`
+	SignedAt  time.Time `json:"signed_at"`
 }
 
 // TrustKey is a public key registration. NotAfter is inclusive; a zero value
-// means no local expiry, though each non-official class is still bounded by
-// the root's MaxValidity policy when SignedAt is supplied.
+// means no local expiry, though the root's MaxValidity policy still applies.
+// A signing key must be valid at both signing and verification time.
 type TrustKey struct {
-	ID        string      `json:"id"`
-	PublicKey []byte      `json:"public_key"`
-	Class     SignerClass `json:"class"`
-	NotBefore time.Time   `json:"not_before,omitempty"`
-	NotAfter  time.Time   `json:"not_after,omitempty"`
-	RevokedAt *time.Time  `json:"revoked_at,omitempty"`
+	ID        string           `json:"id"`
+	Algorithm string           `json:"algorithm"`
+	PublicKey pqsign.PublicKey `json:"public_key"`
+	Class     SignerClass      `json:"class"`
+	NotBefore time.Time        `json:"not_before,omitempty"`
+	NotAfter  time.Time        `json:"not_after,omitempty"`
+	RevokedAt *time.Time       `json:"revoked_at,omitempty"`
 }
 
 type SignaturePolicy struct {
@@ -118,32 +121,36 @@ func SigningBytes(m Manifest) ([]byte, error) {
 	return append([]byte("cheesewaf-crp-manifest-v1\n"), b...), nil
 }
 
-func SignManifest(m Manifest, privateKey ed25519.PrivateKey, signedAt time.Time) (Signature, error) {
-	if len(privateKey) != ed25519.PrivateKeySize {
-		return Signature{}, fmt.Errorf("%w: private key must be %d bytes", ErrSignature, ed25519.PrivateKeySize)
+func SignManifest(m Manifest, privateKey *mldsa.PrivateKey, signedAt time.Time) (Signature, error) {
+	if !pqsign.ValidPrivateKey(privateKey) {
+		return Signature{}, fmt.Errorf("%w: ML-DSA-65 private key required", ErrSignature)
 	}
-	publicKey := privateKey.Public().(ed25519.PublicKey)
+	publicKey := privateKey.PublicKey().Bytes()
 	return SignManifestWithKeyID(m, KeyIDForPublicKey(publicKey), privateKey, signedAt)
 }
 
 // KeyIDForPublicKey returns the stable content identifier used by the
 // convenience signer. Deployments may use an approved human-readable key ID
 // through SignManifestWithKeyID.
-func KeyIDForPublicKey(publicKey ed25519.PublicKey) string {
+func KeyIDForPublicKey(publicKey []byte) string {
 	sum := sha256.Sum256(publicKey)
 	return hex.EncodeToString(sum[:])
 }
 
-func SignManifestWithKeyID(m Manifest, keyID string, privateKey ed25519.PrivateKey, signedAt time.Time) (Signature, error) {
-	if len(privateKey) != ed25519.PrivateKeySize || strings.TrimSpace(keyID) == "" || signedAt.IsZero() {
+func SignManifestWithKeyID(m Manifest, keyID string, privateKey *mldsa.PrivateKey, signedAt time.Time) (Signature, error) {
+	if !pqsign.ValidPrivateKey(privateKey) || strings.TrimSpace(keyID) == "" || signedAt.IsZero() {
 		return Signature{}, fmt.Errorf("%w: key ID, private key, and signed time are required", ErrSignature)
 	}
-	sig := Signature{KeyID: strings.TrimSpace(keyID), Algorithm: SignatureAlgorithmEd25519, SignedAt: signedAt.UTC()}
+	sig := Signature{KeyID: strings.TrimSpace(keyID), Algorithm: SignatureAlgorithmMLDSA65, SignedAt: signedAt.UTC()}
 	b, err := signatureSigningBytes(m, sig)
 	if err != nil {
 		return Signature{}, err
 	}
-	sig.Value = base64.StdEncoding.EncodeToString(ed25519.Sign(privateKey, b))
+	raw, err := pqsign.Sign(privateKey, b)
+	if err != nil {
+		return Signature{}, fmt.Errorf("%w: sign manifest: %w", ErrSignature, err)
+	}
+	sig.Value = base64.StdEncoding.EncodeToString(raw)
 	return sig, nil
 }
 
@@ -167,6 +174,8 @@ func signatureSigningBytes(m Manifest, sig Signature) ([]byte, error) {
 func NewTrustStore(roots []TrustRoot) (TrustStore, error) {
 	out := make(map[string]TrustRoot, len(roots))
 	for _, root := range roots {
+		root.Keys = cloneTrustKeys(root.Keys)
+		root.NamespacePrefixes = append([]string(nil), root.NamespacePrefixes...)
 		root.ID = strings.TrimSpace(root.ID)
 		if root.ID == "" || len(root.NamespacePrefixes) == 0 || len(root.Keys) == 0 {
 			return TrustStore{}, fmt.Errorf("%w: id, namespace prefixes, and keys are required", ErrTrustRoot)
@@ -207,14 +216,14 @@ func NewTrustStore(roots []TrustRoot) (TrustStore, error) {
 		for i := range root.Keys {
 			key := &root.Keys[i]
 			key.ID = strings.TrimSpace(key.ID)
-			if key.ID == "" || len(key.PublicKey) != ed25519.PublicKeySize {
-				return TrustStore{}, fmt.Errorf("%w: key %q must contain a %d-byte Ed25519 public key", ErrTrustRoot, key.ID, ed25519.PublicKeySize)
+			if key.ID == "" || key.Algorithm != SignatureAlgorithmMLDSA65 || !pqsign.ValidPublicKey(key.PublicKey) {
+				return TrustStore{}, fmt.Errorf("%w: key %q must contain a %d-byte ML-DSA-65 public key and matching algorithm", ErrTrustRoot, key.ID, pqsign.PublicKeySize)
 			}
 			if _, exists := seen[key.ID]; exists {
 				return TrustStore{}, fmt.Errorf("%w: duplicate key %q", ErrTrustRoot, key.ID)
 			}
 			seen[key.ID] = struct{}{}
-			publicID := hex.EncodeToString(key.PublicKey)
+			publicID := KeyIDForPublicKey(key.PublicKey)
 			if _, exists := seenPublic[publicID]; exists {
 				return TrustStore{}, fmt.Errorf("%w: duplicate public key for %q", ErrTrustRoot, key.ID)
 			}
@@ -230,10 +239,7 @@ func NewTrustStore(roots []TrustRoot) (TrustStore, error) {
 			if err := validateSignerClass(key.Class); err != nil {
 				return TrustStore{}, err
 			}
-			key.PublicKey = append([]byte(nil), key.PublicKey...)
 		}
-		root.NamespacePrefixes = append([]string(nil), root.NamespacePrefixes...)
-		root.Keys = cloneTrustKeys(root.Keys)
 		out[root.ID] = root
 	}
 	return TrustStore{roots: out}, nil
@@ -367,6 +373,9 @@ func (s TrustStore) VerifyManifest(m Manifest, signatures []Signature, opts Veri
 		policy = root.HighRiskPolicy
 	}
 	report.Required = policy.Threshold
+	if len(root.Keys) < policy.Total {
+		return report, fmt.Errorf("%w: registered=%d required=%d", ErrThresholdNotMet, len(root.Keys), policy.Total)
+	}
 	if opts.Now.IsZero() {
 		opts.Now = time.Now().UTC()
 	}
@@ -380,11 +389,18 @@ func (s TrustStore) VerifyManifest(m Manifest, signatures []Signature, opts Veri
 	hasRevoked := false
 	hasExpired := false
 	hasBadSignature := false
+	needsConfirmation := false
 	for _, sig := range signatures {
 		report.SeenKeyIDs = append(report.SeenKeyIDs, sig.KeyID)
+		if sig.Algorithm != SignatureAlgorithmMLDSA65 {
+			report.InvalidKeyIDs = append(report.InvalidKeyIDs, sig.KeyID)
+			report.Reasons = append(report.Reasons, "unsupported signature algorithm")
+			return report, fmt.Errorf("%w: ML-DSA-65 signatures required", ErrSignature)
+		}
 		if _, duplicate := seen[sig.KeyID]; duplicate {
+			report.InvalidKeyIDs = append(report.InvalidKeyIDs, sig.KeyID)
 			report.Reasons = append(report.Reasons, "duplicate signer "+sig.KeyID)
-			continue
+			return report, fmt.Errorf("%w: duplicate signer %q", ErrSignature, sig.KeyID)
 		}
 		seen[sig.KeyID] = struct{}{}
 		key, exists := keys[sig.KeyID]
@@ -392,12 +408,6 @@ func (s TrustStore) VerifyManifest(m Manifest, signatures []Signature, opts Veri
 			hasUnknown = true
 			report.InvalidKeyIDs = append(report.InvalidKeyIDs, sig.KeyID)
 			report.Reasons = append(report.Reasons, "unknown signer "+sig.KeyID)
-			continue
-		}
-		if sig.Algorithm != SignatureAlgorithmEd25519 {
-			hasBadSignature = true
-			report.InvalidKeyIDs = append(report.InvalidKeyIDs, sig.KeyID)
-			report.Reasons = append(report.Reasons, "unsupported algorithm "+sig.Algorithm)
 			continue
 		}
 		if key.RevokedAt != nil && !now.Before(key.RevokedAt.UTC()) {
@@ -413,20 +423,21 @@ func (s TrustStore) VerifyManifest(m Manifest, signatures []Signature, opts Veri
 			continue
 		}
 		at := sig.SignedAt.UTC()
-		if !key.NotBefore.IsZero() && at.Before(key.NotBefore.UTC()) || !key.NotAfter.IsZero() && at.After(key.NotAfter.UTC()) {
+		if !key.NotBefore.IsZero() && at.Before(key.NotBefore.UTC()) || !key.NotAfter.IsZero() && now.After(key.NotAfter.UTC()) {
 			hasExpired = true
 			report.InvalidKeyIDs = append(report.InvalidKeyIDs, sig.KeyID)
 			report.Reasons = append(report.Reasons, "expired signer "+sig.KeyID)
 			continue
 		}
 		if root.MaxValidity > 0 && now.Sub(at) > root.MaxValidity {
+			hasExpired = true
 			report.InvalidKeyIDs = append(report.InvalidKeyIDs, sig.KeyID)
 			report.Reasons = append(report.Reasons, "signature exceeds root validity")
 			continue
 		}
 		signedBytes, signedErr := signatureSigningBytes(m, sig)
-		raw, decErr := base64.StdEncoding.DecodeString(sig.Value)
-		if signedErr != nil || decErr != nil || len(raw) != ed25519.SignatureSize || !ed25519.Verify(ed25519.PublicKey(key.PublicKey), signedBytes, raw) {
+		raw, decErr := pqsign.DecodeSignature(sig.Value)
+		if signedErr != nil || decErr != nil || !pqsign.Verify(key.PublicKey, signedBytes, raw) {
 			hasBadSignature = true
 			report.InvalidKeyIDs = append(report.InvalidKeyIDs, sig.KeyID)
 			report.Reasons = append(report.Reasons, "bad signature "+sig.KeyID)
@@ -434,31 +445,33 @@ func (s TrustStore) VerifyManifest(m Manifest, signatures []Signature, opts Veri
 		}
 		report.ValidSignatures++
 		if requiresConfirmation(key.Class) || requiresConfirmation(root.Class) {
-			report.Status = VerificationNeedsConfirmation
+			needsConfirmation = true
 		}
+	}
+	// A quorum does not excuse an invalid extra entry. The offline publisher
+	// and the runtime must agree on the entire signature set.
+	var causes []error
+	if hasUnknown {
+		causes = append(causes, ErrUnknownSigner)
+	}
+	if hasRevoked {
+		causes = append(causes, ErrRevokedSigner)
+	}
+	if hasExpired {
+		causes = append(causes, ErrExpiredSigner)
+	}
+	if hasBadSignature {
+		causes = append(causes, ErrSignature)
 	}
 	if report.ValidSignatures < policy.Threshold {
-		if hasUnknown && report.ValidSignatures == 0 {
-			return report, ErrUnknownSigner
-		}
-		var causes []error
-		if hasRevoked && report.ValidSignatures == 0 {
-			causes = append(causes, ErrRevokedSigner)
-		}
-		if hasExpired && report.ValidSignatures == 0 {
-			causes = append(causes, ErrExpiredSigner)
-		}
-		if hasBadSignature {
-			causes = append(causes, ErrSignature)
-		}
-		thresholdErr := fmt.Errorf("%w: valid=%d required=%d", ErrThresholdNotMet, report.ValidSignatures, policy.Threshold)
-		if len(causes) > 0 {
-			causes = append(causes, thresholdErr)
-			return report, errors.Join(causes...)
-		}
-		return report, thresholdErr
+		causes = append(causes, fmt.Errorf("%w: valid=%d required=%d", ErrThresholdNotMet, report.ValidSignatures, policy.Threshold))
 	}
-	if report.Status == VerificationNeedsConfirmation {
+	if len(causes) != 0 {
+		report.Status = VerificationRejected
+		return report, errors.Join(causes...)
+	}
+	if needsConfirmation {
+		report.Status = VerificationNeedsConfirmation
 		if !opts.AllowConfirmation {
 			return report, ErrConfirmationRequired
 		}

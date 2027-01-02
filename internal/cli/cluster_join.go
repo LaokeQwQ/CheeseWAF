@@ -2,8 +2,10 @@ package cli
 
 import (
 	"bytes"
+	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
@@ -22,10 +24,12 @@ import (
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/config"
 	"github.com/LaokeQwQ/CheeseWAF/internal/netguard"
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 	"github.com/spf13/cobra"
 )
 
 type clusterJoinOptions struct {
+	MLDSA65            bool
 	ControllerURL      string
 	Token              string
 	TokenFile          string
@@ -126,6 +130,7 @@ func newClusterJoinCommand() *cobra.Command {
 	cmd.Flags().StringVar(&opts.Token, "token", "", "One-time join token. Prefer --token-file or --token-env in production")
 	cmd.Flags().StringVar(&opts.TokenFile, "token-file", "", "Read one-time join token from file")
 	cmd.Flags().StringVar(&opts.TokenEnv, "token-env", "", "Read one-time join token from environment variable")
+	cmd.Flags().BoolVar(&opts.MLDSA65, "ml-dsa-65", false, "Generate an ML-DSA-65 node key (requires TLS 1.3 peers with ML-DSA support)")
 	cmd.Flags().StringVar(&opts.NodeID, "node-id", "", "Node identifier")
 	cmd.Flags().StringVar(&opts.Role, "role", "waf", "Node role: waf or monitor")
 	cmd.Flags().StringVar(&opts.AdvertiseAddr, "advertise-addr", "", "Node interconnect advertise address, for example 10.0.0.11:9444")
@@ -227,11 +232,24 @@ func generateClusterJoinLocalIdentity(opts clusterJoinOptions) (clusterJoinLocal
 	if role == "" {
 		role = "waf"
 	}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	var key crypto.Signer
+	var err error
+	if opts.MLDSA65 {
+		key, err = mldsa.GenerateKey(mldsa.MLDSA65())
+	} else {
+		key, err = ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	}
 	if err != nil {
 		return clusterJoinLocalIdentity{}, fmt.Errorf("generate node private key: %w", err)
 	}
-	keyDER, err := x509.MarshalECPrivateKey(key)
+	var keyDER []byte
+	label := "PRIVATE KEY"
+	if ec, ok := key.(*ecdsa.PrivateKey); ok {
+		label = "EC PRIVATE KEY"
+		keyDER, err = x509.MarshalECPrivateKey(ec)
+	} else {
+		keyDER, err = x509.MarshalPKCS8PrivateKey(key)
+	}
 	if err != nil {
 		return clusterJoinLocalIdentity{}, fmt.Errorf("marshal node private key: %w", err)
 	}
@@ -246,7 +264,7 @@ func generateClusterJoinLocalIdentity(opts clusterJoinOptions) (clusterJoinLocal
 		return clusterJoinLocalIdentity{}, fmt.Errorf("create node csr: %w", err)
 	}
 	return clusterJoinLocalIdentity{
-		KeyPEM: pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}),
+		KeyPEM: pem.EncodeToMemory(&pem.Block{Type: label, Bytes: keyDER}),
 		CSRPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csrDER}),
 	}, nil
 }
@@ -394,6 +412,12 @@ func loadClusterJoinPendingIdentity(opts clusterJoinOptions) (clusterJoinLocalId
 	if state.ApprovalID != strings.TrimSpace(opts.ApprovalID) || len(state.KeyPEM) == 0 || len(state.CSRPEM) == 0 {
 		return clusterJoinLocalIdentity{}, fmt.Errorf("approval_id %s does not match the saved pending join identity", opts.ApprovalID)
 	}
+	if opts.MLDSA65 {
+		key, err := parseClusterPrivateKeyPEM(state.KeyPEM)
+		if _, ok := key.(*mldsa.PrivateKey); err != nil || !ok {
+			return clusterJoinLocalIdentity{}, fmt.Errorf("pending identity does not use ML-DSA-65")
+		}
+	}
 	return clusterJoinLocalIdentity{KeyPEM: state.KeyPEM, CSRPEM: state.CSRPEM}, nil
 }
 
@@ -460,13 +484,12 @@ func validateClusterCertificateMaterial(caPEM string, certPEM string, keyPEM []b
 	if err != nil {
 		return err
 	}
-	key, err := parseClusterECPrivateKeyPEM(keyPEM)
+	key, err := parseClusterPrivateKeyPEM(keyPEM)
 	if err != nil {
 		return err
 	}
-	certKey, ok := cert.PublicKey.(*ecdsa.PublicKey)
-	if !ok || certKey.X == nil || certKey.Y == nil ||
-		certKey.X.Cmp(key.PublicKey.X) != 0 || certKey.Y.Cmp(key.PublicKey.Y) != 0 {
+	certKey, ok := cert.PublicKey.(interface{ Equal(crypto.PublicKey) bool })
+	if !ok || !certKey.Equal(key.Public()) {
 		return fmt.Errorf("node certificate public key does not match the local private key")
 	}
 	roots := x509.NewCertPool()
@@ -497,19 +520,26 @@ func parseClusterCertificatePEM(label string, raw string) (*x509.Certificate, er
 	return cert, nil
 }
 
-func parseClusterECPrivateKeyPEM(raw []byte) (*ecdsa.PrivateKey, error) {
+func parseClusterPrivateKeyPEM(raw []byte) (crypto.Signer, error) {
 	block, rest := pem.Decode(bytes.TrimSpace(raw))
-	if block == nil || block.Type != "EC PRIVATE KEY" {
-		return nil, fmt.Errorf("local node private key must be a PEM encoded EC PRIVATE KEY")
+	if block == nil || len(bytes.TrimSpace(rest)) != 0 {
+		return nil, fmt.Errorf("local node private key must contain exactly one PEM key")
 	}
-	if strings.TrimSpace(string(rest)) != "" {
-		return nil, fmt.Errorf("local node private key must contain exactly one PEM encoded EC PRIVATE KEY")
+	switch block.Type {
+	case "EC PRIVATE KEY":
+		key, err := x509.ParseECPrivateKey(block.Bytes)
+		if err != nil {
+			return nil, fmt.Errorf("parse local node private key: %w", err)
+		}
+		return key, nil
+	case "PRIVATE KEY":
+		parsed, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+		key, ok := parsed.(*mldsa.PrivateKey)
+		if err == nil && ok && pqsign.ValidPrivateKey(key) {
+			return key, nil
+		}
 	}
-	key, err := x509.ParseECPrivateKey(block.Bytes)
-	if err != nil {
-		return nil, fmt.Errorf("parse local node private key: %w", err)
-	}
-	return key, nil
+	return nil, fmt.Errorf("local node private key must be EC or PKCS#8 ML-DSA-65")
 }
 
 type clusterJoinPaths struct {

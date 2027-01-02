@@ -1,8 +1,7 @@
 package crp
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -12,16 +11,22 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 )
 
 func runtimePackage(t *testing.T, pluginID, version string, sequence uint64, artifact []byte) (Package, ImportResult) {
 	t.Helper()
 	now := time.Date(2026, 9, 7, 12, 0, 0, 0, time.UTC)
-	keys := make([]ed25519.PrivateKey, 3)
+	keys := make([]*mldsa.PrivateKey, 3)
 	trustKeys := make([]TrustKey, 3)
 	for i := range keys {
-		_, keys[i], _ = ed25519.GenerateKey(rand.Reader)
-		trustKeys[i] = TrustKey{ID: "runtime-" + string(rune('a'+i)), PublicKey: keys[i].Public().(ed25519.PublicKey), Class: SignerOfficial}
+		var keyErr error
+		_, keys[i], keyErr = pqsign.GenerateKey()
+		if keyErr != nil {
+			t.Fatal(keyErr)
+		}
+		trustKeys[i] = TrustKey{ID: "runtime-" + string(rune('a'+i)), Algorithm: pqsign.Algorithm, PublicKey: keys[i].PublicKey().Bytes(), Class: SignerOfficial}
 	}
 	m := testManifest(artifact)
 	m.PluginID = pluginID
@@ -743,7 +748,7 @@ func confirmationRuntimePackage(t *testing.T, pluginID, version string, sequence
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, private, err := ed25519.GenerateKey(rand.Reader)
+	_, private, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -755,7 +760,7 @@ func confirmationRuntimePackage(t *testing.T, pluginID, version string, sequence
 	if err != nil {
 		t.Fatal(err)
 	}
-	trust, err := NewTrustStore([]TrustRoot{{ID: "community-root", Class: SignerCommunity, NamespacePrefixes: []string{"community/alice/"}, Keys: []TrustKey{{ID: "alice", PublicKey: private.Public().(ed25519.PublicKey), Class: SignerCommunity}}}})
+	trust, err := NewTrustStore([]TrustRoot{{ID: "community-root", Class: SignerCommunity, NamespacePrefixes: []string{"community/alice/"}, Keys: []TrustKey{{ID: "alice", Algorithm: pqsign.Algorithm, PublicKey: private.PublicKey().Bytes(), Class: SignerCommunity}}}})
 	if err != nil {
 		t.Fatal(err)
 	}

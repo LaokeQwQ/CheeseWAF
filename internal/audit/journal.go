@@ -302,7 +302,7 @@ func (j *MemoryJournal) Verify(ctx context.Context, stream string) error {
 func verifyCommits(commits []Commit) error {
 	var previous string
 	for i, c := range commits {
-		if c.Record.Sequence != uint64(i+1) || c.Record.PreviousHash != previous || validateCommit(c) != nil {
+		if c.Record.Sequence != uint64(i+1) || c.Record.PreviousHash != previous || validateStoredCommit(c) != nil {
 			return ErrCorruptChain
 		}
 		previous = c.Record.Hash

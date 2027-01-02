@@ -2,10 +2,12 @@ package extensions
 
 import (
 	"context"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"errors"
 	"sync"
 	"time"
+
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 )
 
 var (
@@ -42,7 +44,7 @@ type TrustSnapshot struct {
 // an explicit integration task for a host keystore/HSM/KMS adapter.
 type MemorySignerKey struct {
 	ID         string
-	PrivateKey ed25519.PrivateKey
+	PrivateKey *mldsa.PrivateKey
 	NotBefore  time.Time
 	NotAfter   time.Time
 }
@@ -61,7 +63,7 @@ type MemorySignerProvider struct {
 }
 
 type memorySignerKey struct {
-	private   ed25519.PrivateKey
+	seed      []byte
 	trust     TrustKey
 	revokedAt *time.Time
 }
@@ -107,20 +109,20 @@ func NewMemorySignerProvider(options MemorySignerProviderOptions) (*MemorySigner
 }
 
 func (p *MemorySignerProvider) addKeyLocked(input MemorySignerKey) error {
-	if p == nil || !validID(input.ID) || len(input.PrivateKey) != ed25519.PrivateKeySize || (!input.NotAfter.IsZero() && !input.NotBefore.IsZero() && !input.NotAfter.After(input.NotBefore)) {
+	if p == nil || !validID(input.ID) || !pqsign.ValidPrivateKey(input.PrivateKey) || (!input.NotAfter.IsZero() && !input.NotBefore.IsZero() && !input.NotAfter.After(input.NotBefore)) {
 		return ErrSignerKeyNotUsable
 	}
 	if _, exists := p.keys[input.ID]; exists {
 		return ErrSignerKeyExists
 	}
-	private := append(ed25519.PrivateKey(nil), input.PrivateKey...)
-	public := append(ed25519.PublicKey(nil), private.Public().(ed25519.PublicKey)...)
-	p.keys[input.ID] = memorySignerKey{private: private, trust: TrustKey{ID: input.ID, PublicKey: public, NotBefore: input.NotBefore.UTC(), NotAfter: input.NotAfter.UTC()}}
+	seed := input.PrivateKey.Bytes()
+	public := input.PrivateKey.PublicKey().Bytes()
+	p.keys[input.ID] = memorySignerKey{seed: seed, trust: TrustKey{ID: input.ID, PublicKey: public, NotBefore: input.NotBefore.UTC(), NotAfter: input.NotAfter.UTC()}}
 	return nil
 }
 
 // Sign signs an unsigned extension payload with the current active key. The
-// private key is copied only for the duration of the call and is zeroed after.
+// provider-owned seed copy is cleared when the call returns.
 func (p *MemorySignerProvider) Sign(ctx context.Context, payload []byte, signedAt time.Time) (AttestedOutput, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -144,12 +146,16 @@ func (p *MemorySignerProvider) Sign(ctx context.Context, payload []byte, signedA
 		return AttestedOutput{}, ErrSignerNoActiveKey
 	}
 	keyID := entry.trust.ID
-	private := append(ed25519.PrivateKey(nil), entry.private...)
+	seed := append([]byte(nil), entry.seed...)
 	trust := entry.trust
 	p.mu.RUnlock()
-	defer zeroPrivate(private)
+	defer clear(seed)
 	if err := validateSignerKeyAt(trust, entry.revokedAt, signedAt.UTC().Round(0), now); err != nil {
 		return AttestedOutput{}, err
+	}
+	private, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seed)
+	if err != nil {
+		return AttestedOutput{}, ErrSignerKeyNotUsable
 	}
 	return (Signer{KeyID: keyID, PrivateKey: private, Now: func() time.Time { return now }, MaxTTL: p.maxTTL, ClockSkew: p.clockSkew}).Sign(payload, signedAt)
 }
@@ -171,7 +177,7 @@ func (p *MemorySignerProvider) TrustSnapshot(ctx context.Context) (TrustSnapshot
 	out := TrustSnapshot{Generation: p.generation, ActiveKeyID: p.active, Keys: make(map[string]TrustKey, len(p.keys))}
 	for id, entry := range p.keys {
 		trust := entry.trust
-		trust.PublicKey = append(ed25519.PublicKey(nil), entry.trust.PublicKey...)
+		trust.PublicKey = append([]byte(nil), entry.trust.PublicKey...)
 		if entry.revokedAt != nil {
 			at := entry.revokedAt.UTC()
 			trust.RevokedAt = &at
@@ -239,7 +245,7 @@ func (p *MemorySignerProvider) Revoke(ctx context.Context, keyID string, revoked
 	return nil
 }
 
-// Close zeroes process-resident private keys. It does not claim to erase
+// Close clears the seeds held by the provider. It cannot erase expanded keys or
 // copies held by an OS allocator or an external keystore.
 func (p *MemorySignerProvider) Close() error {
 	if p == nil {
@@ -284,15 +290,9 @@ func (p *MemorySignerProvider) currentTime() time.Time {
 
 func (p *MemorySignerProvider) closeLocked() {
 	for id, entry := range p.keys {
-		zeroPrivate(entry.private)
+		clear(entry.seed)
 		delete(p.keys, id)
 	}
 	p.active = ""
 	p.closed = true
-}
-
-func zeroPrivate(key ed25519.PrivateKey) {
-	for i := range key {
-		key[i] = 0
-	}
 }
