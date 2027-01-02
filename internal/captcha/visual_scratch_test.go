@@ -278,3 +278,26 @@ func scratchTargetTrack(targets [][]int) []BehaviorTrackPoint {
 	}
 	return track
 }
+
+// A dense background can fit the binary PNG budget but still exceed the
+// transport limit once encoded as a data URI. Keep the original repro seed.
+func TestScratchDataURIBudgetWithDenseScene(t *testing.T) {
+	for _, intensity := range []int{1, 5} {
+		opts := seededVisualOptions(1397)
+		opts.Intensity = intensity
+		var token behaviorToken
+		var p BehaviorPresentation
+		if err := populateVisualScratch(opts, &token, &p); err != nil {
+			t.Fatal(err)
+		}
+		for name, uri := range map[string]string{"image": p.Image, "mask": p.Piece} {
+			if len(uri) > 64<<10 {
+				t.Fatalf("intensity %d %s: %d bytes", intensity, name, len(uri))
+			}
+			if got := decodePNGDataURI(t, uri).Bounds(); got != image.Rect(0, 0, scratchWidth, scratchHeight) {
+				t.Fatalf("%s bounds: %v", name, got)
+			}
+		}
+		t.Logf("intensity %d: canvas=%d mask=%d", intensity, len(p.Image), len(p.Piece))
+	}
+}

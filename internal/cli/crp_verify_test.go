@@ -3,13 +3,12 @@ package cli
 import (
 	"archive/zip"
 	"bytes"
-	"crypto/ed25519"
 	"crypto/md5"
-	"crypto/rand"
 	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +16,7 @@ import (
 	"time"
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/crp"
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 )
 
 func TestCRPVerifyRequiresExplicitInputs(t *testing.T) {
@@ -31,7 +31,7 @@ func TestCRPVerifyRequiresExplicitInputs(t *testing.T) {
 func TestCRPVerifyPrintsSafeSummary(t *testing.T) {
 	now := time.Date(2026, 9, 6, 12, 0, 0, 0, time.UTC)
 	artifact := []byte("artifact")
-	_, private, err := ed25519.GenerateKey(rand.Reader)
+	_, private, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,7 +44,7 @@ func TestCRPVerifyPrintsSafeSummary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, private2, err := ed25519.GenerateKey(rand.Reader)
+	_, private2, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,11 +60,11 @@ func TestCRPVerifyPrintsSafeSummary(t *testing.T) {
 	if err := os.WriteFile(pkgPath, archive, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	_, private3, err := ed25519.GenerateKey(rand.Reader)
+	_, private3, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	roots, _ := json.Marshal([]crp.TrustRoot{{ID: "root-v1", Class: crp.SignerOfficial, NamespacePrefixes: []string{"official/"}, Keys: []crp.TrustKey{{ID: "k1", PublicKey: private.Public().(ed25519.PublicKey), Class: crp.SignerOfficial}, {ID: "k2", PublicKey: private2.Public().(ed25519.PublicKey), Class: crp.SignerOfficial}, {ID: "k3", PublicKey: private3.Public().(ed25519.PublicKey), Class: crp.SignerOfficial}}, Policy: crp.SignaturePolicy{Threshold: 2, Total: 3}, HighRiskPolicy: crp.SignaturePolicy{Threshold: 3, Total: 5}}})
+	roots, _ := json.Marshal([]crp.TrustRoot{{ID: "root-v1", Class: crp.SignerOfficial, NamespacePrefixes: []string{"official/"}, Keys: []crp.TrustKey{{ID: "k1", Algorithm: pqsign.Algorithm, PublicKey: private.PublicKey().Bytes(), Class: crp.SignerOfficial}, {ID: "k2", Algorithm: pqsign.Algorithm, PublicKey: private2.PublicKey().Bytes(), Class: crp.SignerOfficial}, {ID: "k3", Algorithm: pqsign.Algorithm, PublicKey: private3.PublicKey().Bytes(), Class: crp.SignerOfficial}}, Policy: crp.SignaturePolicy{Threshold: 2, Total: 3}, HighRiskPolicy: crp.SignaturePolicy{Threshold: 3, Total: 5}}})
 	sources, _ := json.Marshal([]crp.SourceRootRegistration{{ID: "root-v1", NamespacePrefixes: []string{"official/"}, Sources: []string{"offline"}}})
 	rootsPath := filepath.Join(dir, "roots.json")
 	sourcesPath := filepath.Join(dir, "sources.json")
@@ -74,18 +74,45 @@ func TestCRPVerifyPrintsSafeSummary(t *testing.T) {
 	var out bytes.Buffer
 	cmd.SetOut(&out)
 	cmd.SetErr(&out)
-	cmd.SetArgs([]string{"crp", "verify", "--package", pkgPath, "--trust-roots", rootsPath, "--sources", sourcesPath, "--now", now.Format(time.RFC3339)})
+	args := []string{"crp", "verify", "--package", pkgPath, "--trust-roots", rootsPath, "--sources", sourcesPath, "--now", now.Format(time.RFC3339)}
+	cmd.SetArgs(args)
 	if err := cmd.Execute(); err != nil {
 		t.Fatalf("verify failed: %v", err)
 	}
 	got := out.String()
-	for _, want := range []string{"manifest_identity:", "signature_status: trusted", "artifact_size: 8"} {
+	for _, want := range []string{"manifest_identity:", "signature_status: trusted", "signature_algorithm: ml-dsa-65", "valid_signatures: 2", "required_signatures: 2", "artifact_size: 8"} {
 		if !strings.Contains(got, want) {
 			t.Fatalf("output %q missing %q", got, want)
 		}
 	}
 	if strings.Contains(got, "k1") || strings.Contains(got, "offline") {
 		t.Fatalf("output leaked trust/source details: %q", got)
+	}
+	out.Reset()
+	high := newRootCommand()
+	high.SetOut(&out)
+	high.SetErr(&out)
+	high.SetArgs(append(args, "--high-risk"))
+	if err := high.Execute(); !errors.Is(err, crp.ErrThresholdNotMet) || strings.Contains(out.String(), "signature_status: trusted") {
+		t.Fatalf("high-risk verification with only 2-of-3: %v", err)
+	}
+}
+
+func TestCRPTrustRejectsAmbiguousJSON(t *testing.T) {
+	for _, raw := range []string{
+		`{"algorithm":"legacy","algorithm":"ml-dsa-65"}`,
+		`{"algorith\u006d":"legacy","algorithm":"ml-dsa-65"}`,
+		`{"Algorithm":"ml-dsa-65"}`,
+		`{"algorithm":"ml-dsa-65"}{}`,
+	} {
+		var key crp.TrustKey
+		if err := decodeStrict([]byte(raw), &key); err == nil {
+			t.Errorf("accepted ambiguous key: %s", raw)
+		}
+	}
+	var root crp.TrustRoot
+	if err := decodeStrict([]byte(`{"max_validity":1000000000}`), &root); err != nil || root.MaxValidity != time.Second {
+		t.Fatalf("duration changed: %v %v", root.MaxValidity, err)
 	}
 }
 

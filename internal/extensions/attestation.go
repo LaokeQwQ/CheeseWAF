@@ -8,20 +8,22 @@ package extensions
 
 import (
 	"bytes"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/json/jsontext"
+	jsonv2 "encoding/json/v2"
 	"errors"
-	"fmt"
-	"io"
 	"strings"
 	"time"
+
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 )
 
 const (
-	AlgorithmEd25519 = "ed25519"
+	AlgorithmMLDSA65 = pqsign.Algorithm
 	IssuerHost       = "cheesewaf-host"
 	Purpose          = "extension-output-attestation"
 	Domain           = "cheesewaf-extension-output-attestation-v1"
@@ -164,7 +166,7 @@ func Parse(raw []byte) (AttestedOutput, error) {
 // this package.
 type Signer struct {
 	KeyID      string
-	PrivateKey ed25519.PrivateKey
+	PrivateKey *mldsa.PrivateKey
 	Now        func() time.Time
 	MaxTTL     time.Duration
 	ClockSkew  time.Duration
@@ -177,7 +179,7 @@ func (s Signer) Sign(payload []byte, signedAt time.Time) (AttestedOutput, error)
 	if err != nil {
 		return AttestedOutput{}, reject(RejectInvalidPayload, ErrInvalidPayload)
 	}
-	if !validID(s.KeyID) || len(s.PrivateKey) != ed25519.PrivateKeySize || signedAt.IsZero() || signedAt.Nanosecond() != 0 {
+	if !validID(s.KeyID) || !pqsign.ValidPrivateKey(s.PrivateKey) || signedAt.IsZero() || signedAt.Nanosecond() != 0 {
 		return AttestedOutput{}, reject(RejectInvalidAttestation, ErrInvalidAttestation)
 	}
 	signedAt = signedAt.UTC().Round(0)
@@ -196,9 +198,13 @@ func (s Signer) Sign(payload []byte, signedAt time.Time) (AttestedOutput, error)
 		return AttestedOutput{}, err
 	}
 	digest := digestJSON(canonical)
-	value := base64.StdEncoding.EncodeToString(ed25519.Sign(s.PrivateKey, SigningBytes(digest, s.KeyID, signedAt)))
+	signature, err := pqsign.Sign(s.PrivateKey, SigningBytes(digest, s.KeyID, signedAt))
+	if err != nil {
+		return AttestedOutput{}, reject(RejectInvalidAttestation, ErrInvalidAttestation)
+	}
+	value := base64.StdEncoding.EncodeToString(signature)
 	return AttestedOutput{Payload: canonical, Integrity: Integrity{
-		Algorithm: AlgorithmEd25519, Issuer: IssuerHost, Purpose: Purpose, Domain: Domain,
+		Algorithm: AlgorithmMLDSA65, Issuer: IssuerHost, Purpose: Purpose, Domain: Domain,
 		KeyID: s.KeyID, SignedAt: signedAt, PayloadSHA256: digest, Value: value,
 	}}, nil
 }
@@ -206,7 +212,7 @@ func (s Signer) Sign(payload []byte, signedAt time.Time) (AttestedOutput, error)
 // TrustKey is a public key snapshot supplied by the control plane verifier.
 type TrustKey struct {
 	ID        string
-	PublicKey ed25519.PublicKey
+	PublicKey []byte
 	NotBefore time.Time
 	NotAfter  time.Time
 	RevokedAt *time.Time
@@ -233,7 +239,7 @@ func Verify(output AttestedOutput, keys map[string]TrustKey, options VerifyOptio
 		return reject(RejectInvalidPayload, ErrInvalidPayload)
 	}
 	integrity := output.Integrity
-	if integrity.Algorithm != AlgorithmEd25519 || integrity.Issuer != IssuerHost || integrity.Purpose != Purpose || integrity.Domain != Domain || !validID(integrity.KeyID) || integrity.SignedAt.IsZero() || integrity.SignedAt.Nanosecond() != 0 || len(integrity.Value) == 0 {
+	if integrity.Algorithm != AlgorithmMLDSA65 || integrity.Issuer != IssuerHost || integrity.Purpose != Purpose || integrity.Domain != Domain || !validID(integrity.KeyID) || integrity.SignedAt.IsZero() || integrity.SignedAt.Nanosecond() != 0 || len(integrity.Value) == 0 {
 		return reject(RejectInvalidAttestation, ErrInvalidAttestation)
 	}
 	if digestJSON(canonical) != integrity.PayloadSHA256 {
@@ -243,7 +249,7 @@ func Verify(output AttestedOutput, keys map[string]TrustKey, options VerifyOptio
 	if !ok || key.ID != integrity.KeyID {
 		return reject(RejectUnknownKey, ErrUnknownKey)
 	}
-	if len(key.PublicKey) != ed25519.PublicKeySize {
+	if len(key.PublicKey) != pqsign.PublicKeySize {
 		return reject(RejectUnknownKey, ErrUnknownKey)
 	}
 	now := options.Now.UTC().Round(0)
@@ -264,8 +270,8 @@ func Verify(output AttestedOutput, keys map[string]TrustKey, options VerifyOptio
 	if signedAt.After(now.Add(skew)) {
 		return reject(RejectIssuedAtFuture, ErrIssuedAtFuture)
 	}
-	signature, err := base64.StdEncoding.DecodeString(integrity.Value)
-	if err != nil || len(signature) != ed25519.SignatureSize || !ed25519.Verify(key.PublicKey, SigningBytes(integrity.PayloadSHA256, integrity.KeyID, signedAt), signature) {
+	signature, err := pqsign.DecodeSignature(integrity.Value)
+	if err != nil || !pqsign.Verify(key.PublicKey, SigningBytes(integrity.PayloadSHA256, integrity.KeyID, signedAt), signature) {
 		return reject(RejectSignatureInvalid, ErrSignatureInvalid)
 	}
 	if err := verifyClaims(canonical, signedAt, now, options); err != nil {
@@ -391,17 +397,15 @@ func PayloadDigest(raw []byte) (string, error) {
 }
 
 func canonicalJSON(raw []byte) ([]byte, error) {
-	if len(raw) == 0 || len(raw) > 1<<20 {
+	// The map used for canonicalization would otherwise silently merge
+	// duplicate names before the integrity object can be inspected.
+	if len(raw) == 0 || len(raw) > 1<<20 || !jsontext.Value(raw).IsValid() {
 		return nil, ErrInvalidPayload
 	}
 	var value any
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	if err := decoder.Decode(&value); err != nil {
-		return nil, ErrInvalidPayload
-	}
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
 		return nil, ErrInvalidPayload
 	}
 	var out bytes.Buffer
@@ -444,14 +448,5 @@ func validID(value string) bool {
 }
 
 func decodeStrict(raw []byte, out any) error {
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(out); err != nil {
-		return err
-	}
-	var trailing any
-	if err := decoder.Decode(&trailing); err != io.EOF {
-		return fmt.Errorf("trailing JSON")
-	}
-	return nil
+	return jsonv2.Unmarshal(raw, out, jsonv2.RejectUnknownMembers(true))
 }

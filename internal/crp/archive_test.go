@@ -136,3 +136,24 @@ func TestParseArchiveDoesNotWriteOrExecute(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestCRPRejectsAmbiguousSignedFields(t *testing.T) {
+	for _, raw := range []string{
+		`null`,
+		`[{"algorithm":"legacy","algorithm":"ml-dsa-65"}]`,
+		`[{"algorithm":"ml-dsa-65","Algorithm":"legacy"}]`,
+		`[{"signed_at":"2026-10-12T12:00:00Z","signed_at":"2026-10-12T12:00:00Z"}]`,
+		`[{"key_id":"\udc00"}]`,
+	} {
+		if _, err := parseArchiveSignatures([]byte(raw)); !errors.Is(err, ErrSignature) {
+			t.Errorf("accepted ambiguous signature fields: %s", raw)
+		}
+	}
+	manifest := validArchiveEntries(t)["manifest.json"]
+	for _, prefix := range []string{`{"name":"old",`, `{"Name":"old",`, `{"na\u006de":"old",`} {
+		data := append([]byte(prefix), manifest[1:]...)
+		if _, err := ParseManifest(data); !errors.Is(err, ErrInvalidManifest) {
+			t.Errorf("accepted ambiguous manifest: %s", prefix)
+		}
+	}
+}

@@ -3,7 +3,7 @@ package crp
 import (
 	"archive/zip"
 	"bytes"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
@@ -178,19 +178,13 @@ func readArchiveEntry(f *zip.File, limit int64) ([]byte, error) {
 }
 func parseArchiveSignatures(data []byte) ([]Signature, error) {
 	var signatures []Signature
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&signatures); err != nil {
+	// v2 rejects duplicate members, malformed Unicode and case aliases before
+	// any verification. Signed bytes still use the CRP v1 serializer.
+	if err := jsonv2.Unmarshal(data, &signatures, jsonv2.RejectUnknownMembers(true)); err != nil {
 		return nil, fmt.Errorf("%w: signatures: %v", ErrSignature, err)
 	}
-	var trailing any
-	if err := dec.Decode(&trailing); err != io.EOF {
-		if err == nil {
-			return nil, fmt.Errorf("%w: signatures trailing JSON", ErrSignature)
-		}
-		return nil, fmt.Errorf("%w: signatures trailing data: %v", ErrSignature, err)
+	if signatures == nil {
+		return nil, fmt.Errorf("%w: expected a signature array", ErrSignature)
 	}
-	out := make([]Signature, len(signatures))
-	copy(out, signatures)
-	return out, nil
+	return signatures, nil
 }

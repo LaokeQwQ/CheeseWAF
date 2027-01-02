@@ -2,10 +2,8 @@ package cli
 
 import (
 	"context"
-	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/base64"
 	"errors"
 	"fmt"
 	"os"
@@ -20,6 +18,7 @@ import (
 	"github.com/LaokeQwQ/CheeseWAF/internal/cwedp/consumer"
 	cwedppostgres "github.com/LaokeQwQ/CheeseWAF/internal/cwedp/postgres"
 	"github.com/LaokeQwQ/CheeseWAF/internal/cwedp/transport"
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 )
 
 var (
@@ -47,7 +46,7 @@ type ProductionCWEDPAdmission struct {
 }
 
 type productionCWEDPIntentVerifier struct {
-	keys map[string]ed25519.PublicKey
+	keys map[string][]byte
 }
 
 func (v productionCWEDPIntentVerifier) Verify(intent cwedp.DistributionIntent) error {
@@ -59,12 +58,12 @@ func (v productionCWEDPIntentVerifier) Verify(intent cwedp.DistributionIntent) e
 	if !ok {
 		return cwedp.ErrIntentSignature
 	}
-	signature, err := base64.StdEncoding.DecodeString(parts[1])
-	if err != nil || len(signature) != ed25519.SignatureSize {
+	signature, err := pqsign.DecodeSignature(parts[1])
+	if err != nil {
 		return cwedp.ErrIntentSignature
 	}
 	payload, err := cwedp.SigningBytes(intent)
-	if err != nil || !ed25519.Verify(key, payload, signature) {
+	if err != nil || !pqsign.Verify(key, payload, signature) {
 		return cwedp.ErrIntentSignature
 	}
 	return nil
@@ -91,6 +90,7 @@ type productionCWEDPIntentKeysFile struct {
 }
 
 type productionCWEDPIntentKey struct {
+	Algorithm string `json:"algorithm"`
 	ID        string `json:"id"`
 	PublicKey string `json:"public_key"`
 }
@@ -255,19 +255,21 @@ func openProductionCWEDPIntentVerifier(path string) (cwedp.IntentSignatureVerifi
 	if err := readStrictJSON(path, &document); err != nil {
 		return nil, fmt.Errorf("read CWEDP intent keys: %w", err)
 	}
-	keys := make(map[string]ed25519.PublicKey, len(document.Keys))
+	keys := make(map[string][]byte, len(document.Keys))
+	seen := make(map[string]bool, len(document.Keys))
 	for _, item := range document.Keys {
-		if item.ID == "" || item.ID != strings.TrimSpace(item.ID) || item.PublicKey == "" {
-			return nil, fmt.Errorf("%w: intent key ID and public key are required", ErrProductionCWEDPConfig)
+		if item.ID == "" || item.ID != strings.TrimSpace(item.ID) || strings.Contains(item.ID, ":") || item.Algorithm != pqsign.Algorithm {
+			return nil, fmt.Errorf("%w: intent key ID and ML-DSA-65 algorithm are required", ErrProductionCWEDPConfig)
 		}
-		raw, err := base64.StdEncoding.DecodeString(item.PublicKey)
-		if err != nil || len(raw) != ed25519.PublicKeySize {
+		raw, err := pqsign.DecodePublicKey(item.PublicKey)
+		if err != nil {
 			return nil, fmt.Errorf("%w: invalid intent public key %q", ErrProductionCWEDPConfig, item.ID)
 		}
-		if _, exists := keys[item.ID]; exists {
+		if _, exists := keys[item.ID]; exists || seen[item.PublicKey] {
 			return nil, fmt.Errorf("%w: duplicate intent key %q", ErrProductionCWEDPConfig, item.ID)
 		}
-		keys[item.ID] = append(ed25519.PublicKey(nil), raw...)
+		seen[item.PublicKey] = true
+		keys[item.ID] = raw
 	}
 	if len(keys) == 0 {
 		return nil, fmt.Errorf("%w: at least one intent public key is required", ErrProductionCWEDPConfig)

@@ -3,7 +3,7 @@ package extensions
 import (
 	"bytes"
 	"context"
-	"crypto/ed25519"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
@@ -25,7 +25,7 @@ func TestOutputHTTPHandlerAuthenticatesAndSubmitsBoundOutput(t *testing.T) {
 	now := fixture.now
 	private := fixture.private
 	ingress, err := NewIngress(IngressOptions{
-		Keys:     map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.Public().(ed25519.PublicKey)}},
+		Keys:     map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.PublicKey().Bytes()}},
 		PluginID: "jev", PluginVersion: "1.2.3", TenantRef: "tenant:demo", SiteRef: "site:demo", PolicyEpoch: 7,
 		StreamID: "extensions", Now: func() time.Time { return now }, Sink: OutputSinkFunc(func(_ context.Context, _ audit.Event) (audit.Record, error) { return audit.Record{}, nil }),
 	})
@@ -117,7 +117,7 @@ func TestOutputHTTPHandlerBoundsBodyAndMapsIngressErrors(t *testing.T) {
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("large status=%d", rec.Code)
 	}
-	closed, err := NewIngress(IngressOptions{Keys: map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: fixture.private.Public().(ed25519.PublicKey)}}, PluginID: "jev", PluginVersion: "1.2.3", TenantRef: "tenant:demo", SiteRef: "site:demo", PolicyEpoch: 7, StreamID: "extensions", Now: func() time.Time { return fixture.now }, Sink: OutputSinkFunc(func(context.Context, audit.Event) (audit.Record, error) { return audit.Record{}, nil })})
+	closed, err := NewIngress(IngressOptions{Keys: map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: fixture.private.PublicKey().Bytes()}}, PluginID: "jev", PluginVersion: "1.2.3", TenantRef: "tenant:demo", SiteRef: "site:demo", PolicyEpoch: 7, StreamID: "extensions", Now: func() time.Time { return fixture.now }, Sink: OutputSinkFunc(func(context.Context, audit.Event) (audit.Record, error) { return audit.Record{}, nil })})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -141,24 +141,24 @@ type outputTransportFixture struct {
 	now     time.Time
 	ca      *x509.CertPool
 	leaf    *x509.Certificate
-	private ed25519.PrivateKey
+	private *mldsa.PrivateKey
 	certDER []byte
 }
 
 func newOutputTransportFixture(t *testing.T) outputTransportFixture {
 	t.Helper()
 	now := time.Date(2026, 10, 4, 12, 0, 0, 0, time.UTC)
-	public, private, err := ed25519.GenerateKey(rand.Reader)
+	private, err := mldsa.GenerateKey(mldsa.MLDSA65())
 	if err != nil {
 		t.Fatal(err)
 	}
 	caTemplate := &x509.Certificate{SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "test-ca"}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature}
-	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, public, private)
+	caDER, err := x509.CreateCertificate(rand.Reader, caTemplate, caTemplate, private.PublicKey(), private)
 	if err != nil {
 		t.Fatal(err)
 	}
 	leafTemplate := &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "jev"}, DNSNames: []string{"jev"}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour), ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}, KeyUsage: x509.KeyUsageDigitalSignature}
-	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, caTemplate, public, private)
+	leafDER, err := x509.CreateCertificate(rand.Reader, leafTemplate, caTemplate, private.PublicKey(), private)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -195,7 +195,7 @@ func setOutputTransportHeaders(r *http.Request) {
 
 func newOutputTransportIngress(t *testing.T, f outputTransportFixture, plugin, tenant, site string) *Ingress {
 	t.Helper()
-	ingress, err := NewIngress(IngressOptions{Keys: map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: f.private.Public().(ed25519.PublicKey)}}, PluginID: plugin, PluginVersion: "1.2.3", TenantRef: tenant, SiteRef: site, PolicyEpoch: 7, StreamID: "extensions", Now: func() time.Time { return f.now }, Sink: OutputSinkFunc(func(context.Context, audit.Event) (audit.Record, error) { return audit.Record{}, nil })})
+	ingress, err := NewIngress(IngressOptions{Keys: map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: f.private.PublicKey().Bytes()}}, PluginID: plugin, PluginVersion: "1.2.3", TenantRef: tenant, SiteRef: site, PolicyEpoch: 7, StreamID: "extensions", Now: func() time.Time { return f.now }, Sink: OutputSinkFunc(func(context.Context, audit.Event) (audit.Record, error) { return audit.Record{}, nil })})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -2,8 +2,7 @@ package audit
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 )
 
 func testEvent(id string, class EventClass) Event {
@@ -23,12 +24,20 @@ func testEvent(id string, class EventClass) Event {
 	}
 }
 
-func testSigner() Ed25519Signer {
-	seed := make([]byte, ed25519.SeedSize)
+func testCheckpointPrivateKey(seed []byte) *mldsa.PrivateKey {
+	key, err := mldsa.NewPrivateKey(mldsa.MLDSA65(), seed)
+	if err != nil {
+		panic(err)
+	}
+	return key
+}
+
+func testSigner() MLDSA65Signer {
+	seed := make([]byte, pqsign.SeedSize)
 	for i := range seed {
 		seed[i] = byte(i + 1)
 	}
-	return Ed25519Signer{ID: "audit-test-key", PrivateKey: ed25519.NewKeyFromSeed(seed)}
+	return MLDSA65Signer{ID: "audit-test-key", PrivateKey: testCheckpointPrivateKey(seed)}
 }
 
 func TestMemoryJournalEnforcesAppendOnlyHashChainAndIdempotentReplay(t *testing.T) {
@@ -72,11 +81,11 @@ func TestMemoryJournalEnforcesAppendOnlyHashChainAndIdempotentReplay(t *testing.
 }
 
 func TestCheckpointSignatureVerificationAndCorruptionDetection(t *testing.T) {
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	pub, priv, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	signer := Ed25519Signer{ID: "audit-key-1", PrivateKey: priv}
+	signer := MLDSA65Signer{ID: "audit-key-1", PrivateKey: priv}
 	j := NewMemoryJournalWithDurability(true)
 	rt, err := NewRuntime(RuntimeOptions{Journal: j, StreamID: "control", Signer: signer, CheckpointEvery: 1})
 	if err != nil {
@@ -97,10 +106,10 @@ func TestCheckpointSignatureVerificationAndCorruptionDetection(t *testing.T) {
 	if err != nil || cp == nil {
 		t.Fatalf("checkpoint=%+v err=%v", cp, err)
 	}
-	if err := VerifyCheckpoint("control", rows[0], *cp, map[string]ed25519.PublicKey{"audit-key-1": pub}); err != nil {
+	if err := VerifyCheckpoint("control", rows[0], *cp, map[string][]byte{"audit-key-1": pub}); err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifyCheckpoint("control", rows[0], Checkpoint{Sequence: cp.Sequence, Hash: strings.Repeat("a", 64), KeyID: cp.KeyID, Signature: cp.Signature, At: cp.At}, map[string]ed25519.PublicKey{"audit-key-1": pub}); !errors.Is(err, ErrCheckpointInvalid) {
+	if err := VerifyCheckpoint("control", rows[0], Checkpoint{Sequence: cp.Sequence, Hash: strings.Repeat("a", 64), KeyID: cp.KeyID, Signature: cp.Signature, At: cp.At}, map[string][]byte{"audit-key-1": pub}); !errors.Is(err, ErrCheckpointInvalid) {
 		t.Fatalf("tampered checkpoint err=%v", err)
 	}
 	if err := corruptJournalForTest(j, "control", 0, func(r *Record) { r.Event.Action = "tampered" }); err != nil {
@@ -450,11 +459,11 @@ func TestRuntimeRestoresWithForeignCheckpoints(t *testing.T) {
 	ctx := context.Background()
 	journal := NewMemoryJournalWithDurability(true)
 	signerA := testSigner()
-	seedB := make([]byte, ed25519.SeedSize)
+	seedB := make([]byte, pqsign.SeedSize)
 	for i := range seedB {
 		seedB[i] = byte(i + 101)
 	}
-	signerB := Ed25519Signer{ID: "peer-key", PrivateKey: ed25519.NewKeyFromSeed(seedB)}
+	signerB := MLDSA65Signer{ID: "peer-key", PrivateKey: testCheckpointPrivateKey(seedB)}
 	nodeA, err := NewRuntime(RuntimeOptions{Journal: journal, StreamID: "control", Signer: signerA})
 	if err != nil {
 		t.Fatal(err)

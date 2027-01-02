@@ -1,21 +1,22 @@
 package crp
 
 import (
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"errors"
 	"testing"
 	"time"
+
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 )
 
-func signatureFixture(t *testing.T) (Manifest, []ed25519.PrivateKey, time.Time) {
+func signatureFixture(t *testing.T) (Manifest, []*mldsa.PrivateKey, time.Time) {
 	t.Helper()
 	data := []byte("signed-crp")
 	m := testManifest(data)
 	now := time.Date(2026, 9, 5, 12, 0, 0, 0, time.UTC)
-	keys := make([]ed25519.PrivateKey, 5)
+	keys := make([]*mldsa.PrivateKey, 5)
 	for i := range keys {
-		_, private, err := ed25519.GenerateKey(rand.Reader)
+		_, private, err := pqsign.GenerateKey()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -24,15 +25,15 @@ func signatureFixture(t *testing.T) (Manifest, []ed25519.PrivateKey, time.Time) 
 	return m, keys, now
 }
 
-func officialRoot(keys []ed25519.PrivateKey) TrustRoot {
+func officialRoot(keys []*mldsa.PrivateKey) TrustRoot {
 	registered := make([]TrustKey, len(keys))
 	for i, key := range keys {
-		registered[i] = TrustKey{ID: "official-" + string(rune('a'+i)), PublicKey: key.Public().(ed25519.PublicKey), Class: SignerOfficial}
+		registered[i] = TrustKey{ID: "official-" + string(rune('a'+i)), Algorithm: pqsign.Algorithm, PublicKey: key.PublicKey().Bytes(), Class: SignerOfficial}
 	}
 	return TrustRoot{ID: "vendor-root-v1", Class: SignerOfficial, NamespacePrefixes: []string{"official/"}, Keys: registered}
 }
 
-func signFor(t *testing.T, m Manifest, key ed25519.PrivateKey, id string, at time.Time) Signature {
+func signFor(t *testing.T, m Manifest, key *mldsa.PrivateKey, id string, at time.Time) Signature {
 	t.Helper()
 	sig, err := SignManifestWithKeyID(m, id, key, at)
 	if err != nil {
@@ -56,14 +57,20 @@ func TestOfficialThresholdAndHighRiskPolicy(t *testing.T) {
 	if !errors.Is(err, ErrThresholdNotMet) {
 		t.Fatalf("high-risk quorum report=%+v err=%v, want ErrThresholdNotMet", highReport, err)
 	}
+	high := append(valid, signFor(t, m, private[2], "official-c", now))
+	if _, err := store.VerifyManifest(m, high, VerificationOptions{Now: now, HighRisk: true}); !errors.Is(err, ErrThresholdNotMet) {
+		t.Fatalf("3-of-3 must not authorize a 3-of-5 release: %v", err)
+	}
 	rotated, err := store.Rotate("vendor-root-v1", []TrustKey{
-		{ID: "official-d", PublicKey: private[3].Public().(ed25519.PublicKey), Class: SignerOfficial},
-		{ID: "official-e", PublicKey: private[4].Public().(ed25519.PublicKey), Class: SignerOfficial},
+		{ID: "official-d", Algorithm: pqsign.Algorithm, PublicKey: private[3].PublicKey().Bytes(), Class: SignerOfficial},
+		{ID: "official-e", Algorithm: pqsign.Algorithm, PublicKey: private[4].PublicKey().Bytes(), Class: SignerOfficial},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	high := append(valid, signFor(t, m, private[2], "official-c", now))
+	if _, err := rotated.VerifyManifest(m, high, VerificationOptions{Now: now, HighRisk: true}); err != nil {
+		t.Fatalf("3-of-5 release rejected: %v", err)
+	}
 	high = append(high, signFor(t, m, private[3], "official-d", now), signFor(t, m, private[4], "official-e", now))
 	report, err = rotated.VerifyManifest(m, high, VerificationOptions{Now: now, HighRisk: true})
 	if err != nil || report.Status != VerificationTrusted || report.ValidSignatures != 5 {
@@ -77,11 +84,11 @@ func TestEnterpriseDefaultsToPlatformThresholds(t *testing.T) {
 		ID: "enterprise-default", Class: SignerEnterprise,
 		NamespacePrefixes: []string{"enterprise/acme/"},
 		Keys: []TrustKey{
-			{ID: "k1", PublicKey: private[0].Public().(ed25519.PublicKey)},
-			{ID: "k2", PublicKey: private[1].Public().(ed25519.PublicKey)},
-			{ID: "k3", PublicKey: private[2].Public().(ed25519.PublicKey)},
-			{ID: "k4", PublicKey: private[3].Public().(ed25519.PublicKey)},
-			{ID: "k5", PublicKey: private[4].Public().(ed25519.PublicKey)},
+			{ID: "k1", Algorithm: pqsign.Algorithm, PublicKey: private[0].PublicKey().Bytes()},
+			{ID: "k2", Algorithm: pqsign.Algorithm, PublicKey: private[1].PublicKey().Bytes()},
+			{ID: "k3", Algorithm: pqsign.Algorithm, PublicKey: private[2].PublicKey().Bytes()},
+			{ID: "k4", Algorithm: pqsign.Algorithm, PublicKey: private[3].PublicKey().Bytes()},
+			{ID: "k5", Algorithm: pqsign.Algorithm, PublicKey: private[4].PublicKey().Bytes()},
 		},
 	}})
 	if err != nil {
@@ -98,7 +105,7 @@ func TestEnterpriseDefaultsToPlatformThresholds(t *testing.T) {
 
 func TestUnknownUntrustedAndRevokedSigners(t *testing.T) {
 	m, private, now := signatureFixture(t)
-	store, err := NewTrustStore([]TrustRoot{{ID: "community-root", Class: SignerUntrusted, NamespacePrefixes: []string{"community/alice/"}, Keys: []TrustKey{{ID: "alice", PublicKey: private[0].Public().(ed25519.PublicKey), Class: SignerUntrusted}}, MaxValidity: 365 * 24 * time.Hour}})
+	store, err := NewTrustStore([]TrustRoot{{ID: "community-root", Class: SignerUntrusted, NamespacePrefixes: []string{"community/alice/"}, Keys: []TrustKey{{ID: "alice", Algorithm: pqsign.Algorithm, PublicKey: private[0].PublicKey().Bytes(), Class: SignerUntrusted}}, MaxValidity: 365 * 24 * time.Hour}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -145,15 +152,21 @@ func TestSignerValidityWindowAndRotationImmutability(t *testing.T) {
 	if _, err := store.VerifyManifest(m, []Signature{valid, valid2}, VerificationOptions{Now: now}); err != nil {
 		t.Fatalf("valid enterprise signature rejected: %v", err)
 	}
+	if _, err := store.VerifyManifest(m, []Signature{valid, valid2}, VerificationOptions{Now: after}); err != nil {
+		t.Fatalf("key expiry is inclusive: %v", err)
+	}
+	if _, err := store.VerifyManifest(m, []Signature{valid, valid2}, VerificationOptions{Now: after.Add(time.Nanosecond)}); !errors.Is(err, ErrExpiredSigner) {
+		t.Fatalf("past-expiry verification: %v", err)
+	}
 	late := signFor(t, m, private[0], "official-a", before.Add(-time.Second))
 	if _, err := store.VerifyManifest(m, []Signature{late}, VerificationOptions{Now: now}); !errors.Is(err, ErrExpiredSigner) {
 		t.Fatalf("expired signature err=%v", err)
 	}
-	_, rotationKey, err := ed25519.GenerateKey(rand.Reader)
+	_, rotationKey, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
-	rotated, err := store.Rotate("enterprise-acme", []TrustKey{{ID: "replacement", PublicKey: rotationKey.Public().(ed25519.PublicKey)}})
+	rotated, err := store.Rotate("enterprise-acme", []TrustKey{{ID: "replacement", Algorithm: pqsign.Algorithm, PublicKey: rotationKey.PublicKey().Bytes()}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -182,7 +195,7 @@ func TestDefaultRootValidityPolicies(t *testing.T) {
 			store, err := NewTrustStore([]TrustRoot{{
 				ID: "root-" + string(tc.class), Class: tc.class,
 				NamespacePrefixes: []string{tc.ns},
-				Keys:              []TrustKey{{ID: "k1", PublicKey: private[0].Public().(ed25519.PublicKey)}},
+				Keys:              []TrustKey{{ID: "k1", Algorithm: pqsign.Algorithm, PublicKey: private[0].PublicKey().Bytes()}},
 			}})
 			if err != nil {
 				t.Fatal(err)

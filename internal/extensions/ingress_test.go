@@ -2,8 +2,7 @@ package extensions
 
 import (
 	"context"
-	"crypto/ed25519"
-	"crypto/rand"
+	"crypto/mldsa"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -15,6 +14,7 @@ import (
 	"time"
 
 	"github.com/LaokeQwQ/CheeseWAF/internal/audit"
+	"github.com/LaokeQwQ/CheeseWAF/internal/pqsign"
 )
 
 type ingressSink struct {
@@ -51,13 +51,13 @@ func (s *ingressSink) snapshot() []audit.Event {
 
 func TestIngressAcceptsOnlyVerifiedMetadataAndDeduplicates(t *testing.T) {
 	now := time.Date(2026, 10, 4, 12, 0, 0, 0, time.UTC)
-	_, private, err := ed25519.GenerateKey(rand.Reader)
+	_, private, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
 	sink := &ingressSink{}
 	ingress, err := NewIngress(IngressOptions{
-		Keys:     map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.Public().(ed25519.PublicKey)}},
+		Keys:     map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.PublicKey().Bytes()}},
 		PluginID: "jev", PluginVersion: "1.2.3", TenantRef: "tenant:demo", SiteRef: "site:demo", PolicyEpoch: 7,
 		StreamID: "extensions", MaxTTL: 10 * time.Minute, Now: func() time.Time { return now }, Sink: sink,
 	})
@@ -91,12 +91,12 @@ func TestIngressAcceptsOnlyVerifiedMetadataAndDeduplicates(t *testing.T) {
 
 func TestIngressRejectsScopeIdentityAndReplayConflict(t *testing.T) {
 	now := time.Date(2026, 10, 4, 12, 0, 0, 0, time.UTC)
-	_, private, err := ed25519.GenerateKey(rand.Reader)
+	_, private, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
 	ingress, err := NewIngress(IngressOptions{
-		Keys:     map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.Public().(ed25519.PublicKey)}},
+		Keys:     map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.PublicKey().Bytes()}},
 		PluginID: "edr", PluginVersion: "0.3.0", TenantRef: "tenant:demo", SiteRef: "site:demo", PolicyEpoch: 9,
 		StreamID: "extensions", MaxTTL: 10 * time.Minute, Now: func() time.Time { return now }, Sink: OutputSinkFunc(func(context.Context, audit.Event) (audit.Record, error) { return audit.Record{}, nil }),
 	})
@@ -133,14 +133,14 @@ func TestIngressRejectsScopeIdentityAndReplayConflict(t *testing.T) {
 
 func TestIngressQueueIsBoundedAndRetriesAuditFailure(t *testing.T) {
 	now := time.Date(2026, 10, 4, 12, 0, 0, 0, time.UTC)
-	_, private, err := ed25519.GenerateKey(rand.Reader)
+	_, private, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
 	started := make(chan struct{})
 	release := make(chan struct{})
 	sink := &ingressSink{started: started, block: release}
-	ingress, err := NewIngress(IngressOptions{Keys: map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.Public().(ed25519.PublicKey)}}, PluginID: "duckdb", PluginVersion: "1.0.0", TenantRef: "tenant:demo", SiteRef: "site:demo", PolicyEpoch: 3, StreamID: "extensions", MaxTTL: time.Minute, QueueCapacity: 1, Now: func() time.Time { return now }, Sink: sink})
+	ingress, err := NewIngress(IngressOptions{Keys: map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.PublicKey().Bytes()}}, PluginID: "duckdb", PluginVersion: "1.0.0", TenantRef: "tenant:demo", SiteRef: "site:demo", PolicyEpoch: 3, StreamID: "extensions", MaxTTL: time.Minute, QueueCapacity: 1, Now: func() time.Time { return now }, Sink: sink})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,7 +172,7 @@ func TestIngressQueueIsBoundedAndRetriesAuditFailure(t *testing.T) {
 		}
 		return audit.Record{}, nil
 	})
-	retryIngress, err := NewIngress(IngressOptions{Keys: map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.Public().(ed25519.PublicKey)}}, PluginID: "duckdb", PluginVersion: "1.0.0", TenantRef: "tenant:demo", SiteRef: "site:demo", PolicyEpoch: 3, StreamID: "retry", MaxTTL: time.Minute, Now: func() time.Time { return now }, Sink: failedSink})
+	retryIngress, err := NewIngress(IngressOptions{Keys: map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.PublicKey().Bytes()}}, PluginID: "duckdb", PluginVersion: "1.0.0", TenantRef: "tenant:demo", SiteRef: "site:demo", PolicyEpoch: 3, StreamID: "retry", MaxTTL: time.Minute, Now: func() time.Time { return now }, Sink: failedSink})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,11 +199,11 @@ func outputClaims(eventID string, sequence uint64) OutputClaims {
 	return OutputClaims{APIVersion: AnalysisRecordAPIVersion, PluginID: "duckdb", PluginVersion: "1.0.0", EventID: eventID, Sequence: sequence, TenantRef: "tenant:demo", SiteRef: "site:demo", PolicyEpoch: 3, ObservedAt: now, ExpiresAt: now.Add(time.Minute)}
 }
 
-func signedIngressOutput(t *testing.T, private ed25519.PrivateKey, now time.Time, eventID string, sequence uint64, data string) []byte {
+func signedIngressOutput(t *testing.T, private *mldsa.PrivateKey, now time.Time, eventID string, sequence uint64, data string) []byte {
 	return signedIngressOutputWith(t, private, now, OutputClaims{APIVersion: RiskHintAPIVersion, PluginID: "jev", PluginVersion: "1.2.3", EventID: eventID, Sequence: sequence, TenantRef: "tenant:demo", SiteRef: "site:demo", PolicyEpoch: 7, ObservedAt: now, ExpiresAt: now.Add(5 * time.Minute)}, data)
 }
 
-func signedIngressOutputWith(t *testing.T, private ed25519.PrivateKey, now time.Time, claims OutputClaims, data string) []byte {
+func signedIngressOutputWith(t *testing.T, private *mldsa.PrivateKey, now time.Time, claims OutputClaims, data string) []byte {
 	t.Helper()
 	claims.Data = json.RawMessage(data)
 	payload, err := json.Marshal(claims)
@@ -225,7 +225,7 @@ func signedIngressOutputWith(t *testing.T, private ed25519.PrivateKey, now time.
 // A successful entry must not clear the failure reported for a different one.
 func TestIngressFlushKeepsFailuresFromOtherEntries(t *testing.T) {
 	now := time.Date(2026, 10, 4, 12, 0, 0, 0, time.UTC)
-	_, private, err := ed25519.GenerateKey(rand.Reader)
+	_, private, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -241,7 +241,7 @@ func TestIngressFlushKeepsFailuresFromOtherEntries(t *testing.T) {
 		return audit.Record{Event: event}, nil
 	})
 	ingress, err := NewIngress(IngressOptions{
-		Keys:     map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.Public().(ed25519.PublicKey)}},
+		Keys:     map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.PublicKey().Bytes()}},
 		PluginID: "jev", PluginVersion: "1.2.3", TenantRef: "tenant:demo", SiteRef: "site:demo", PolicyEpoch: 7,
 		StreamID: "extensions", MaxTTL: 10 * time.Minute, Now: func() time.Time { return now }, Sink: sink,
 	})
@@ -266,12 +266,12 @@ func TestIngressFlushKeepsFailuresFromOtherEntries(t *testing.T) {
 // The replay map must stay bounded; successes are evicted oldest-first.
 func TestIngressSeenMapStaysBounded(t *testing.T) {
 	now := time.Date(2026, 10, 4, 12, 0, 0, 0, time.UTC)
-	_, private, err := ed25519.GenerateKey(rand.Reader)
+	_, private, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
 	ingress, err := NewIngress(IngressOptions{
-		Keys:     map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.Public().(ed25519.PublicKey)}},
+		Keys:     map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.PublicKey().Bytes()}},
 		PluginID: "jev", PluginVersion: "1.2.3", TenantRef: "tenant:demo", SiteRef: "site:demo", PolicyEpoch: 7,
 		StreamID: "extensions", MaxTTL: 10 * time.Minute, Now: func() time.Time { return now }, QueueCapacity: 8,
 		Sink: OutputSinkFunc(func(_ context.Context, event audit.Event) (audit.Record, error) {
@@ -313,7 +313,7 @@ func TestIngressSeenMapStaysBounded(t *testing.T) {
 // sequence, so the next submission fails with a gap.
 func TestIngressQueueFullAdmissionIsRetriable(t *testing.T) {
 	now := time.Date(2026, 10, 4, 12, 0, 0, 0, time.UTC)
-	_, private, err := ed25519.GenerateKey(rand.Reader)
+	_, private, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -329,7 +329,7 @@ func TestIngressQueueFullAdmissionIsRetriable(t *testing.T) {
 		return audit.Record{Event: event}, nil
 	})
 	ingress, err := NewIngress(IngressOptions{
-		Keys:     map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.Public().(ed25519.PublicKey)}},
+		Keys:     map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.PublicKey().Bytes()}},
 		PluginID: "jev", PluginVersion: "1.2.3", TenantRef: "tenant:demo", SiteRef: "site:demo", PolicyEpoch: 7,
 		StreamID: "extensions", MaxTTL: 10 * time.Minute, Now: func() time.Time { return now }, QueueCapacity: 1, Sink: sink,
 	})
@@ -368,7 +368,7 @@ func TestIngressQueueFullAdmissionIsRetriable(t *testing.T) {
 // otherwise reject outputs the caller already handed over.
 func TestIngressCloseDrainsQueuedOutputs(t *testing.T) {
 	now := time.Date(2026, 10, 4, 12, 0, 0, 0, time.UTC)
-	_, private, err := ed25519.GenerateKey(rand.Reader)
+	_, private, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -384,7 +384,7 @@ func TestIngressCloseDrainsQueuedOutputs(t *testing.T) {
 		return audit.Record{Event: event}, nil
 	})
 	ingress, err := NewIngress(IngressOptions{
-		Keys:     map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.Public().(ed25519.PublicKey)}},
+		Keys:     map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.PublicKey().Bytes()}},
 		PluginID: "jev", PluginVersion: "1.2.3", TenantRef: "tenant:demo", SiteRef: "site:demo", PolicyEpoch: 7,
 		StreamID: "extensions", MaxTTL: 10 * time.Minute, Now: func() time.Time { return now }, QueueCapacity: 8, Sink: sink,
 	})
@@ -410,7 +410,7 @@ func TestIngressCloseDrainsQueuedOutputs(t *testing.T) {
 // retained state cannot grow without bound.
 func TestIngressRejectsNewWorkWhenRetainedStateIsFull(t *testing.T) {
 	now := time.Date(2026, 10, 4, 12, 0, 0, 0, time.UTC)
-	_, private, err := ed25519.GenerateKey(rand.Reader)
+	_, private, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -418,7 +418,7 @@ func TestIngressRejectsNewWorkWhenRetainedStateIsFull(t *testing.T) {
 		return audit.Record{}, errors.New("audit down")
 	})
 	ingress, err := NewIngress(IngressOptions{
-		Keys:     map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.Public().(ed25519.PublicKey)}},
+		Keys:     map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.PublicKey().Bytes()}},
 		PluginID: "jev", PluginVersion: "1.2.3", TenantRef: "tenant:demo", SiteRef: "site:demo", PolicyEpoch: 7,
 		StreamID: "extensions", MaxTTL: 10 * time.Minute, Now: func() time.Time { return now }, QueueCapacity: 8, Sink: sink,
 	})
@@ -450,12 +450,12 @@ func TestIngressRejectsNewWorkWhenRetainedStateIsFull(t *testing.T) {
 // Close must report queued outputs that could not be saved.
 func TestIngressCloseReportsFailedAppends(t *testing.T) {
 	now := time.Date(2026, 10, 4, 12, 0, 0, 0, time.UTC)
-	_, private, err := ed25519.GenerateKey(rand.Reader)
+	_, private, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
 	ingress, err := NewIngress(IngressOptions{
-		Keys:     map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.Public().(ed25519.PublicKey)}},
+		Keys:     map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.PublicKey().Bytes()}},
 		PluginID: "jev", PluginVersion: "1.2.3", TenantRef: "tenant:demo", SiteRef: "site:demo", PolicyEpoch: 7,
 		StreamID: "extensions", MaxTTL: 10 * time.Minute, Now: func() time.Time { return now },
 		Sink: OutputSinkFunc(func(context.Context, audit.Event) (audit.Record, error) {
@@ -485,12 +485,12 @@ func TestIngressBacklogFullMapsToTooManyRequests(t *testing.T) {
 // not remove a saved receipt.
 func TestIngressRejectsGapWithoutEvictingSavedReceipt(t *testing.T) {
 	now := time.Date(2026, 10, 4, 12, 0, 0, 0, time.UTC)
-	_, private, err := ed25519.GenerateKey(rand.Reader)
+	_, private, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
 	ingress, err := NewIngress(IngressOptions{
-		Keys:     map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.Public().(ed25519.PublicKey)}},
+		Keys:     map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.PublicKey().Bytes()}},
 		PluginID: "jev", PluginVersion: "1.2.3", TenantRef: "tenant:demo", SiteRef: "site:demo", PolicyEpoch: 7,
 		StreamID: "extensions", MaxTTL: 10 * time.Minute, Now: func() time.Time { return now },
 		Sink: OutputSinkFunc(func(_ context.Context, e audit.Event) (audit.Record, error) { return audit.Record{Event: e}, nil }),
@@ -518,7 +518,7 @@ func TestIngressRejectsGapWithoutEvictingSavedReceipt(t *testing.T) {
 // An evicted success must come back when the queue refuses the new entry.
 func TestIngressRestoresEvictedReceiptWhenQueueRejects(t *testing.T) {
 	now := time.Date(2026, 10, 4, 12, 0, 0, 0, time.UTC)
-	_, private, err := ed25519.GenerateKey(rand.Reader)
+	_, private, err := pqsign.GenerateKey()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -526,7 +526,7 @@ func TestIngressRestoresEvictedReceiptWhenQueueRejects(t *testing.T) {
 	started := make(chan struct{})
 	var once sync.Once
 	ingress, err := NewIngress(IngressOptions{
-		Keys:     map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.Public().(ed25519.PublicKey)}},
+		Keys:     map[string]TrustKey{"host-v1": {ID: "host-v1", PublicKey: private.PublicKey().Bytes()}},
 		PluginID: "jev", PluginVersion: "1.2.3", TenantRef: "tenant:demo", SiteRef: "site:demo", PolicyEpoch: 7,
 		StreamID: "extensions", MaxTTL: 10 * time.Minute, Now: func() time.Time { return now }, QueueCapacity: 1,
 		Sink: OutputSinkFunc(func(ctx context.Context, e audit.Event) (audit.Record, error) {
